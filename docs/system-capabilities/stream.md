@@ -89,7 +89,7 @@ validated before any row is written:
     the same transaction as the write it accompanies, so this is the first place loom
     commits a mirror row that a later failure will not roll back.
   - **The committed mode is also what ROUTING is chosen from (#624).** `land_parquet`
-    dispatches on `claim_stream_mode`'s committed answer (`iceberg_landing.rs:1013`): a
+    dispatches on `claim_stream_mode`'s committed answer (`iceberg_landing.rs:1032`): a
     plain batch land (`decl = None`) whose claim observes a CONCURRENT stream declaration
     now takes `land_parquet_stream` and stamps framing, where the old pre-transaction probe
     would instead have committed to `append_parquet_snapshot` — which never calls
@@ -110,10 +110,13 @@ validated before any row is written:
   `write_steps` creates each target before its own transaction opens, and that
   transaction's stream refusal can roll the transaction back without undoing the
   pre-tx create), and a table that diverged before the mode claim existed (#623).
-  `assert_physical_schema_agrees` (`iceberg_landing.rs:732`) closes this: it compares the
-  loaded Iceberg schema's field names, in order, against the write's column view, called
-  from both Parquet landing paths (`append_parquet_snapshot`, `land_parquet_stream`) and
-  both of `flush_locked_cdc`'s loaded tables (`iceberg_flush.rs:322-323` — the base and the
+  `assert_physical_schema_agrees` (`iceberg_landing.rs:730`) closes this: it compares the
+  loaded Iceberg schema's field names, in order, against the write's column view. Every
+  Parquet path derives that field-id-bearing arrow schema AND runs the check through one
+  shared helper, `checked_arrow_schema` (`iceberg_landing.rs:759`), so a new load-then-write
+  path cannot pick up the schema without also picking up the check — called from both
+  Parquet landing paths (`append_parquet_snapshot`, `land_parquet_stream`) and both of
+  `flush_locked_cdc`'s loaded tables (`iceberg_flush.rs:301-302` — the base and the
   `__changelog`: the changelog's name is *computed* (`changelog_table_ref`), not reserved,
   so its own create-if-absent adopts the same kind of bare/unframed leftover the base table
   can — a refused CDC declare is NOT such a source, since `land_cdc` hardcodes framing on
@@ -143,7 +146,7 @@ validated before any row is written:
     earlier, no orphan Parquet.
 - **A direct batch land at a CDC table's changelog target is now refused (#624) — a
   behaviour change.** `land_parquet`'s batch branch now calls `pg_refuse_stream_target`
-  (`iceberg_landing.rs:1032`), completing the set of write paths that already take this
+  (`iceberg_landing.rs:1052`), completing the set of write paths that already take this
   guard (`write_steps`, `IcebergTx::commit`, `overwrite_with_cap`); it was the one write
   path that never did. A plain batch land addressed directly at `<base>__changelog` —
   which `land_cdc` creates WITH framing — previously took the batch branch and **wrote
@@ -989,7 +992,7 @@ from the continuous-query slice.
   NULL-`loom_offset`-stat hold in `iceberg_gc::victim_data_files`/
   `delete_end_capped_inline_rows` remains only as a fail-safe for genuinely
   corrupt or absent stats.
-- **#700** — `allocate_row_framing` (`iceberg_landing.rs:1221`, the direct-write stream
+- **#700** — `allocate_row_framing` (`iceberg_landing.rs:1234`, the direct-write stream
   path) buckets CDC rows round-robin (`row % bucket_count`), while `inline_append`
   hashes the declared identity (`stable_hash(identity_cell) % bucket_count`, see
   *Framing columns and bucket assignment* above). A CDC land above `inline_byte_limit`
