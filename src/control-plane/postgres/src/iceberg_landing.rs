@@ -19,6 +19,7 @@ use control_plane_core::{
     SnapshotId, TableRef,
 };
 use iceberg::spec::{ListType, NestedField, PrimitiveType, Schema as IceSchema, Type};
+use iceberg::table::Table;
 use iceberg::{Catalog as IceCatalog, NamespaceIdent, TableCreation, TableIdent};
 use sqlx::PgPool;
 
@@ -337,15 +338,10 @@ pub(crate) async fn append_parquet_snapshot(
     // field-id-bearing schema. Positional alignment is safe here because `batches`
     // were already projected to `full_columns` order (= the table schema order) by
     // `align_to_columns` upstream (batch path) or by the physical mirror read
-    // (stream flush path).
-    let ice_arrow = Arc::new(
-        iceberg::arrow::schema_to_arrow_schema(ice_table.metadata().current_schema())
-            .map_err(backend)?,
-    );
-    // `ensure_iceberg_table` above no-ops on a pre-existing table, so the schema just
-    // loaded need not be the one this write's framing decision implies — refuse the
-    // disagreement instead of silently dropping or over-indexing columns below.
-    assert_physical_schema_agrees(table, &ice_arrow, &full_columns)?;
+    // (stream flush path). `checked_arrow_schema` also refuses a loaded table that
+    // disagrees with `full_columns` — `ensure_iceberg_table` above no-ops on a
+    // pre-existing table, so the schema just loaded need not be this write's.
+    let ice_arrow = checked_arrow_schema(table, &ice_table, &full_columns)?;
     let batches = batches
         .into_iter()
         .map(|b| coerce_batch_to_ice(&b, &ice_arrow, &full_columns))
@@ -724,12 +720,14 @@ pub(crate) fn augment_with_framing(
 /// index past the batch's columns and PANIC. Name equality (not just arity) so a reordered
 /// or renamed schema is caught too.
 ///
-/// `pub(crate)` for [`crate::iceberg_flush::flush_table`]'s CDC branch, which loads the base
-/// AND the `__changelog` table and coerces against both — the same exposure, twice, at a
-/// site neither Parquet landing path covers. The changelog's name is computed
-/// ([`changelog_table_ref`]), so its create-if-absent adopts whatever already exists under
-/// it, framed or not.
-pub(crate) fn assert_physical_schema_agrees(
+/// [`crate::iceberg_flush::flush_table`]'s CDC branch has the same exposure twice over, at a
+/// site neither Parquet landing path covers: it loads the base AND the `__changelog` table
+/// and coerces against both. The changelog's name is computed ([`changelog_table_ref`]), not
+/// reserved, so its create-if-absent adopts whatever already exists under it, framed or not
+/// — with one carve-out: a CDC declare refused by the mode claim is NOT such a producer,
+/// because [`land_cdc`] creates the changelog with framing hardcoded on, so that orphan is
+/// already correct (see the NOTE at its create site above).
+fn assert_physical_schema_agrees(
     table: &TableRef,
     ice_arrow: &Schema,
     full_columns: &[ColumnSpec],
@@ -748,6 +746,27 @@ pub(crate) fn assert_physical_schema_agrees(
         )));
     }
     Ok(())
+}
+
+/// Derive `table`'s field-id-bearing arrow schema from the loaded Iceberg table, and verify it
+/// agrees with the column view about to be written before any batch is coerced against it.
+///
+/// Every Parquet write path needs both halves together — the field-id schema is what
+/// [`coerce_batch_to_ice`] rewraps against, and that rewrap is exactly what silently drops or
+/// over-indexes columns when the loaded table disagrees (the failure mode
+/// [`assert_physical_schema_agrees`] documents). Keeping them in one place means a new
+/// load-then-write path cannot pick up the schema without also picking up the check.
+pub(crate) fn checked_arrow_schema(
+    table: &TableRef,
+    ice_table: &Table,
+    full_columns: &[ColumnSpec],
+) -> Result<Arc<Schema>> {
+    let ice_arrow = Arc::new(
+        iceberg::arrow::schema_to_arrow_schema(ice_table.metadata().current_schema())
+            .map_err(backend)?,
+    );
+    assert_physical_schema_agrees(table, &ice_arrow, full_columns)?;
+    Ok(ice_arrow)
 }
 
 /// The durable changelog table's `TableRef` for a CDC base table: same schema,
@@ -1099,16 +1118,10 @@ async fn land_parquet_stream(
     let ns = NamespaceIdent::new(table.schema.clone());
     let ident = TableIdent::new(ns, table.name.clone());
     let mut ice_table = catalog.load_table(&ident).await.map_err(backend)?;
-    let ice_arrow = Arc::new(
-        iceberg::arrow::schema_to_arrow_schema(ice_table.metadata().current_schema())
-            .map_err(backend)?,
-    );
     let full_columns = augment_with_framing(columns, true);
-    // BEFORE the attempt loop: a table whose physical schema lacks the framing fields
-    // would otherwise have its stamped framing silently dropped by `coerce_batch_to_ice`
-    // — and refusing here means no offset run is ever reserved for a write that cannot
-    // be correct.
-    assert_physical_schema_agrees(table, &ice_arrow, &full_columns)?;
+    // Checked BEFORE the attempt loop, so no offset run is ever reserved for a write whose
+    // stamped framing `coerce_batch_to_ice` would silently drop.
+    let ice_arrow = checked_arrow_schema(table, &ice_table, &full_columns)?;
 
     // Atomic attempt loop, reusing the batch path's retry budget/backoff.
     let mut attempt: u32 = 0;
