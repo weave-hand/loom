@@ -1014,7 +1014,19 @@ async fn land_parquet(
             .await;
     }
 
-    // BATCH path — unchanged.
+    // BATCH path. `effective == None` means this table has no `stream.stream_table` row, so
+    // the only way `pg_refuse_stream_target` can fire here is the `changelog_table_id` arm: a
+    // direct write addressed at a CDC table's `<base>__changelog`, which `land_cdc` created
+    // WITH framing and which this path cannot frame. Every other write path already takes
+    // this guard (`write_steps`, `IcebergTx::commit`, `overwrite_with_cap`); `land_parquet`
+    // was the one omission. The legitimate changelog writer is
+    // `iceberg_flush::flush_locked_cdc`, which commits both the base and changelog tables
+    // through `append_batches_on_tx` directly and never through `land_parquet`.
+    {
+        let mut conn = pool.acquire().await.map_err(backend)?;
+        crate::stream::pg_refuse_stream_target(&mut conn, table).await?;
+    }
+
     append_parquet_snapshot(
         pool,
         catalog,

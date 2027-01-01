@@ -11,10 +11,14 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use control_plane_core::{Catalog as _, ColumnSpec, ControlPlaneError, PageReq, TableRef};
+use control_plane_core::{
+    Catalog as _, ColumnSpec, ControlPlaneError, MergeEngine, PageReq, TableRef,
+};
 use control_plane_postgres::fixture::PgFixture;
 use control_plane_postgres::iceberg_catalog::IcebergCatalog;
-use control_plane_postgres::iceberg_landing::{framing_column_specs, land};
+use control_plane_postgres::iceberg_landing::{
+    CdcDecl, changelog_table_ref, framing_column_specs, land, land_cdc,
+};
 use control_plane_postgres::iceberg_sql_catalog::SqlCatalog;
 use iceberg::spec::{NestedField, PrimitiveType, Schema as IceSchema, Type};
 use iceberg::{Catalog, NamespaceIdent, TableCreation};
@@ -172,5 +176,70 @@ async fn a_batch_land_into_a_framed_table_is_refused() {
                  if msg.contains("physical schema disagrees:")),
         "a batch land into a framed table must be refused with a Validation error, not panic \
          indexing past the batch's columns; got {res:?} against iceberg fields {fields:?}"
+    );
+}
+
+/// A direct BATCH land addressed at a CDC table's durable changelog (`<base>__changelog`).
+/// `land_cdc` creates the changelog table WITH framing, and the registry's
+/// `changelog_table_id` points `s.t`'s `stream.stream_table` row at it — but the
+/// changelog table carries no `stream_table` row of its OWN, so `claim_stream_mode`
+/// reads `effective == None` for it and a plain `land` at that ref takes the batch
+/// branch. Before this fix `land_parquet`'s batch branch was the one write path that
+/// never called `pg_refuse_stream_target` (`write_steps`, `IcebergTx::commit`, and
+/// `overwrite_with_cap` all do), so this landed straight into framed storage. Must be
+/// refused with the registry's `stream-table target refused:` prefix, not silently
+/// accepted (Task 4's `physical schema disagrees:` guard would otherwise have been the
+/// only thing standing between this write and a panic/silent-drop in
+/// `coerce_batch_to_ice`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_land_direct_at_a_cdc_changelog_table_is_refused() {
+    let fx = PgFixture::shared();
+    let (_cp, _db, _wh, catalog, pool) = harness(fx).await;
+    let table = table_ref();
+
+    // Establish the CDC declaration on the base table: this creates `s.t__changelog`
+    // WITH framing and points `s.t`'s registry row at it via `changelog_table_id`.
+    let (schema, batches) = body(3);
+    land_cdc(
+        &pool,
+        &catalog,
+        &table,
+        &columns(),
+        schema,
+        batches,
+        never_inline(),
+        lineage(),
+        None,
+        Some(CdcDecl {
+            buckets: 2,
+            bucket_key: "id".into(),
+            merge_engine: MergeEngine::LastRow,
+        }),
+        &[],
+    )
+    .await
+    .expect("land cdc");
+
+    // A plain BATCH land addressed directly at the changelog table.
+    let clog = changelog_table_ref(&table);
+    let (schema, batches) = body(3);
+    let res = land(
+        &pool,
+        &catalog,
+        &clog,
+        &columns(),
+        schema,
+        batches,
+        never_inline(),
+        lineage(),
+        None,
+    )
+    .await;
+
+    assert!(
+        matches!(&res, Err(ControlPlaneError::Validation(msg))
+                 if msg.contains("stream-table target refused:")),
+        "a direct batch land at a CDC changelog table must be refused with the stream-table \
+         refusal, not accepted; got {res:?}"
     );
 }
