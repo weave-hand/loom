@@ -13,11 +13,7 @@ use service_runtime::{AuthState, hash_password, login_routes};
 use tower::ServiceExt;
 
 fn state(cp: Arc<MemoryControlPlane>, lockout: LockoutPolicy) -> AuthState {
-    AuthState {
-        auth: cp,
-        session_ttl: Duration::from_secs(3600),
-        lockout,
-    }
+    AuthState::new(cp, Duration::from_secs(3600), lockout)
 }
 
 async fn seed(cp: &MemoryControlPlane, user: &str, pw: &str) {

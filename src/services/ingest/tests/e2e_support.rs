@@ -144,11 +144,11 @@ pub async fn app_state(
 
 /// The `AuthState` the binary builds (session TTL + default lockout policy).
 fn auth_state(pg: Arc<PgControlPlane>) -> AuthState {
-    AuthState {
-        auth: pg,
-        session_ttl: Duration::from_secs(3600),
-        lockout: service_runtime::LockoutPolicy::default(),
-    }
+    AuthState::new(
+        pg,
+        Duration::from_secs(3600),
+        service_runtime::LockoutPolicy::default(),
+    )
 }
 
 /// Wrap the router with the auth gate, exactly as the binary does.

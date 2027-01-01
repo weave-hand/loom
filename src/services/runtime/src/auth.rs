@@ -36,6 +36,22 @@ pub struct AuthState {
     pub lockout: LockoutPolicy,
 }
 
+impl AuthState {
+    /// Build the auth state for a service's routers.
+    #[must_use]
+    pub fn new(
+        auth: Arc<dyn Auth + Send + Sync>,
+        session_ttl: Duration,
+        lockout: LockoutPolicy,
+    ) -> Self {
+        Self {
+            auth,
+            session_ttl,
+            lockout,
+        }
+    }
+}
+
 /// Map a control-plane error to an HTTP status. Centralised so the reserved
 /// `Unauthorized` variant has exactly one producer path.
 pub fn status_for(e: &ControlPlaneError) -> StatusCode {

@@ -29,11 +29,11 @@ use e2e_support::{StubAction, grant_read, session_token, setup_iceberg, subject_
 
 /// Build the full query-api app: protected object routes + public /auth/login.
 fn app(cp: Arc<PgControlPlane>, eng: Arc<dyn query_api::serving::ServingEngine>) -> axum::Router {
-    let auth = AuthState {
-        auth: cp.clone() as Arc<dyn Auth + Send + Sync>,
-        session_ttl: Duration::from_secs(3600),
-        lockout: service_runtime::LockoutPolicy::default(),
-    };
+    let auth = AuthState::new(
+        cp.clone(),
+        Duration::from_secs(3600),
+        service_runtime::LockoutPolicy::default(),
+    );
     protect(
         query_api::http::router(query_api::http::AppState {
             cp: cp as Arc<dyn ControlPlane>,

@@ -504,11 +504,7 @@ pub async fn bootstrap(vars: &HashMap<String, String>) -> Result<Boot, RuntimeEr
     let max_ttl = auth::service_token_max_ttl(vars)?;
     let (pool, embedded) = build_pool_managed(&cfg).await?;
     let pg = Arc::new(control_plane(pool.clone(), cfg.lock_timeout));
-    let auth = AuthState {
-        auth: pg.clone(),
-        session_ttl,
-        lockout,
-    };
+    let auth = AuthState::new(pg.clone(), session_ttl, lockout);
     Ok(Boot::Ready(ServiceContext {
         cfg,
         pool,

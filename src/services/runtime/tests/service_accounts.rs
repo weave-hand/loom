@@ -16,11 +16,11 @@ const ADMIN: &str = "root";
 const MAX_TTL: Duration = Duration::from_secs(90 * 24 * 3600);
 
 fn state(cp: Arc<MemoryControlPlane>) -> AuthState {
-    AuthState {
-        auth: cp,
-        session_ttl: Duration::from_secs(3600),
-        lockout: service_runtime::LockoutPolicy::default(),
-    }
+    AuthState::new(
+        cp,
+        Duration::from_secs(3600),
+        service_runtime::LockoutPolicy::default(),
+    )
 }
 
 /// Seed a session token for `subject` and return the bearer value.

@@ -100,11 +100,7 @@ async fn serve_composite(
         pool.clone(),
         cfg.lock_timeout,
     ));
-    let auth = service_runtime::AuthState {
-        auth: pg.clone(),
-        session_ttl: tuning.session_ttl,
-        lockout: tuning.lockout,
-    };
+    let auth = service_runtime::AuthState::new(pg.clone(), tuning.session_ttl, tuning.lockout);
     let max_ttl = tuning.max_ttl;
     // `StandaloneTuning` is no longer `Copy` (it carries a `WriteConfig`), so take
     // the engine's tuning out before the spawn below moves `tuning`.
