@@ -382,7 +382,7 @@ fn workspace(props: &WorkspaceProps) -> Html {
     // plus whether the Lineage tab is showing the full-canvas stub.
     #[allow(
         clippy::type_complexity,
-        reason = "small local (up, down) closure pair"
+        reason = "(upstream, downstream) lineage edge lists"
     )]
     let lineage = use_state(|| Option::<(Vec<(String, String)>, Vec<(String, String)>)>::None);
     let show_full_lineage = use_state(|| false);
@@ -973,7 +973,7 @@ struct CatalogPanes {
     preview_error: Option<String>,
     #[allow(
         clippy::type_complexity,
-        reason = "small local (up, down) closure pair"
+        reason = "(upstream, downstream) lineage edge lists"
     )]
     lineage: UseStateHandle<Option<(Vec<(String, String)>, Vec<(String, String)>)>>,
     show_full_lineage: UseStateHandle<bool>,
@@ -1175,103 +1175,154 @@ fn transforms_panes(p: &TransformsPanes) -> (Html, Html) {
             reload_list.clone(),
         )
     } else if let Some(def) = (*p.def).clone() {
-        let on_tab = {
-            let (route, navigate) = (p.route.clone(), p.navigate.clone());
-            Callback::from(move |id: AttrValue| {
-                navigate.replace(route.with_tab(id.as_str()));
-            })
-        };
-        // Edit: seed the form from the def, record the edit target name.
-        let on_edit = {
-            let editing = p.editing.clone();
-            let edit_name = p.edit_name.clone();
-            let errors = p.errors.clone();
-            let server_error = p.server_error.clone();
-            let def = def.clone();
-            Callback::from(move |()| {
-                errors.set(Vec::new());
-                server_error.set(None);
-                edit_name.set(Some(def.name.clone()));
-                editing.set(Some(form_from_def(&def)));
-            })
-        };
-        // Run saved now → on success clear tf_runs + bump the runs epoch (so the runs
-        // effect refires even if the Runs tab is already active) + open Runs tab; on a
-        // non-401 failure surface the message beside the buttons and stay on Definition.
-        let on_run = {
-            let name = def.name.clone();
-            let tf_runs = p.runs.clone();
-            let tf_runs_epoch = p.runs_epoch.clone();
-            let tf_runs_epoch_ref = p.runs_epoch_ref.clone();
-            let navigate = p.navigate.clone();
-            let server_error = p.server_error.clone();
-            let on_logout = p.on_logout.clone();
-            let token = p.token.clone();
-            let base = net::api_base();
-            Callback::from(move |()| {
-                server_error.set(None);
-                let (name, tf_runs, tf_runs_epoch, navigate) = (
-                    name.clone(),
-                    tf_runs.clone(),
-                    tf_runs_epoch.clone(),
-                    navigate.clone(),
-                );
-                let tf_runs_epoch_ref = tf_runs_epoch_ref.clone();
-                let (server_error, on_logout) = (server_error.clone(), on_logout.clone());
-                let (token, base) = (token.clone(), base.clone());
-                wasm_bindgen_futures::spawn_local(run_saved_transform(
-                    base,
-                    token,
-                    name,
-                    tf_runs,
-                    tf_runs_epoch,
-                    tf_runs_epoch_ref,
-                    navigate,
-                    server_error,
-                    on_logout,
-                ));
-            })
-        };
-        // Delete → on success clear selection + refetch list; on a non-401 failure
-        // surface the message beside the buttons (row + drawer stay put).
-        let on_delete = {
-            let name = def.name.clone();
-            let tf_def = p.def.clone();
-            let navigate = p.navigate.clone();
-            let server_error = p.server_error.clone();
-            let on_logout = p.on_logout.clone();
-            let token = p.token.clone();
-            let base = net::api_base();
-            let reload_list = reload_list.clone();
-            Callback::from(move |()| {
-                server_error.set(None);
-                let (name, tf_def, navigate) = (name.clone(), tf_def.clone(), navigate.clone());
-                let (server_error, on_logout) = (server_error.clone(), on_logout.clone());
-                let (token, base) = (token.clone(), base.clone());
-                let reload_list = reload_list.clone();
-                wasm_bindgen_futures::spawn_local(delete_saved_transform(
-                    base,
-                    token,
-                    name,
-                    tf_def,
-                    navigate,
-                    server_error,
-                    on_logout,
-                    reload_list,
-                ));
-            })
-        };
-        html! {
-            <TransformDrawer def={def} active_tab={p.tab.clone()}
-                on_tab={on_tab}
-                runs={(*p.runs).clone()} runs_status={(*p.runs_status).clone()}
-                action_error={(*p.server_error).clone()}
-                on_edit={on_edit} on_run={on_run} on_delete={on_delete} />
-        }
+        transform_def_drawer(&TransformDefPanes {
+            def,
+            tab: p.tab.clone(),
+            runs: p.runs.clone(),
+            runs_status: p.runs_status.clone(),
+            runs_epoch: p.runs_epoch.clone(),
+            runs_epoch_ref: p.runs_epoch_ref.clone(),
+            def_handle: p.def.clone(),
+            editing: p.editing.clone(),
+            edit_name: p.edit_name.clone(),
+            errors: p.errors.clone(),
+            server_error: p.server_error.clone(),
+            on_logout: p.on_logout.clone(),
+            token: p.token.clone(),
+            route: p.route.clone(),
+            navigate: p.navigate.clone(),
+            reload_list: reload_list.clone(),
+        })
     } else {
         Html::default()
     };
     (list, drawer)
+}
+
+/// Everything the Transforms surface's "selected definition" drawer
+/// (view/Edit/Run/Delete) needs. Generic over `reload_list`'s anonymous
+/// closure type — the same `impl Fn() + Clone + 'static` shape
+/// `transform_editor_drawer` uses for the same capture, just carried as a
+/// struct field instead of a trailing parameter.
+struct TransformDefPanes<F: Fn() + Clone + 'static> {
+    def: TransformDefView,
+    tab: AttrValue,
+    runs: UseStateHandle<Vec<RunRow>>,
+    runs_status: UseStateHandle<LoadStatus>,
+    runs_epoch: UseStateHandle<u64>,
+    runs_epoch_ref: Rc<RefCell<u64>>,
+    def_handle: UseStateHandle<Option<TransformDefView>>,
+    editing: UseStateHandle<Option<TransformForm>>,
+    edit_name: UseStateHandle<Option<String>>,
+    errors: UseStateHandle<Vec<FieldError>>,
+    server_error: UseStateHandle<Option<AttrValue>>,
+    on_logout: Callback<()>,
+    token: String,
+    route: Route,
+    navigate: Navigator,
+    reload_list: F,
+}
+
+/// The Transforms surface's "selected definition" drawer: view the saved
+/// definition plus its Edit/Run/Delete actions. Lifted out of
+/// `transforms_panes`'s drawer `if let` chain whole — the same #687 repayment
+/// trade as `catalog_panes`, needed a second time because extracting the
+/// whole Transforms arm out of `workspace` alone left `transforms_panes`
+/// itself over the complexity register's thresholds.
+fn transform_def_drawer<F: Fn() + Clone + 'static>(p: &TransformDefPanes<F>) -> Html {
+    let on_tab = {
+        let (route, navigate) = (p.route.clone(), p.navigate.clone());
+        Callback::from(move |id: AttrValue| {
+            navigate.replace(route.with_tab(id.as_str()));
+        })
+    };
+    // Edit: seed the form from the def, record the edit target name.
+    let on_edit = {
+        let editing = p.editing.clone();
+        let edit_name = p.edit_name.clone();
+        let errors = p.errors.clone();
+        let server_error = p.server_error.clone();
+        let def = p.def.clone();
+        Callback::from(move |()| {
+            errors.set(Vec::new());
+            server_error.set(None);
+            edit_name.set(Some(def.name.clone()));
+            editing.set(Some(form_from_def(&def)));
+        })
+    };
+    // Run saved now → on success clear tf_runs + bump the runs epoch (so the runs
+    // effect refires even if the Runs tab is already active) + open Runs tab; on a
+    // non-401 failure surface the message beside the buttons and stay on Definition.
+    let on_run = {
+        let name = p.def.name.clone();
+        let tf_runs = p.runs.clone();
+        let tf_runs_epoch = p.runs_epoch.clone();
+        let tf_runs_epoch_ref = p.runs_epoch_ref.clone();
+        let navigate = p.navigate.clone();
+        let server_error = p.server_error.clone();
+        let on_logout = p.on_logout.clone();
+        let token = p.token.clone();
+        let base = net::api_base();
+        Callback::from(move |()| {
+            server_error.set(None);
+            let (name, tf_runs, tf_runs_epoch, navigate) = (
+                name.clone(),
+                tf_runs.clone(),
+                tf_runs_epoch.clone(),
+                navigate.clone(),
+            );
+            let tf_runs_epoch_ref = tf_runs_epoch_ref.clone();
+            let (server_error, on_logout) = (server_error.clone(), on_logout.clone());
+            let (token, base) = (token.clone(), base.clone());
+            wasm_bindgen_futures::spawn_local(run_saved_transform(
+                base,
+                token,
+                name,
+                tf_runs,
+                tf_runs_epoch,
+                tf_runs_epoch_ref,
+                navigate,
+                server_error,
+                on_logout,
+            ));
+        })
+    };
+    // Delete → on success clear selection + refetch list; on a non-401 failure
+    // surface the message beside the buttons (row + drawer stay put).
+    let on_delete = {
+        let name = p.def.name.clone();
+        let tf_def = p.def_handle.clone();
+        let navigate = p.navigate.clone();
+        let server_error = p.server_error.clone();
+        let on_logout = p.on_logout.clone();
+        let token = p.token.clone();
+        let base = net::api_base();
+        let reload_list = p.reload_list.clone();
+        Callback::from(move |()| {
+            server_error.set(None);
+            let (name, tf_def, navigate) = (name.clone(), tf_def.clone(), navigate.clone());
+            let (server_error, on_logout) = (server_error.clone(), on_logout.clone());
+            let (token, base) = (token.clone(), base.clone());
+            let reload_list = reload_list.clone();
+            wasm_bindgen_futures::spawn_local(delete_saved_transform(
+                base,
+                token,
+                name,
+                tf_def,
+                navigate,
+                server_error,
+                on_logout,
+                reload_list,
+            ));
+        })
+    };
+    html! {
+        <TransformDrawer def={p.def.clone()} active_tab={p.tab.clone()}
+            on_tab={on_tab}
+            runs={(*p.runs).clone()} runs_status={(*p.runs_status).clone()}
+            action_error={(*p.server_error).clone()}
+            on_edit={on_edit} on_run={on_run} on_delete={on_delete} />
+    }
 }
 
 /// The Ontology surface's `(list, drawer)` pair. Lifted out of `workspace`'s surface
@@ -1375,15 +1426,25 @@ struct ObjectsPanes {
     navigate: Navigator,
 }
 
-/// The Objects surface's `(list, drawer)` pair. Lifted out of `workspace`'s surface
-/// `match` whole — that function already regressed the complexity gate once (#681),
-/// and a seventh inline surface would re-break it.
-///
-/// The identity property name comes from the type's eagerly-loaded `TypeDetail`, so a
-/// type whose detail has not arrived (or which declares no identity) renders rows
-/// that cannot be opened — the same "gate on what has loaded" stance as the Ontology
-/// drawer, rather than a permanent "Loading…".
-fn objects_panes(p: &ObjectsPanes) -> (Html, Html) {
+/// `objects_panes`'s derived per-render state: the selected type's identity
+/// property name, the table columns/rows built from the loaded page, which
+/// row (if any) is the open object, and the load state split into the pure
+/// selectors' `(loading, error)` shape.
+struct ObjectsRowState {
+    identity: Option<String>,
+    columns: Vec<String>,
+    rows: Vec<ObjectTableRow>,
+    selected_idx: Option<usize>,
+    loading: bool,
+    error: Option<String>,
+}
+
+/// Computes `ObjectsRowState`. Lifted out of `objects_panes` whole — pure reads
+/// of `ObjectsPanes`' loaded page/status, no navigation and no closures — the
+/// same #687 repayment trade as `catalog_panes`, needed a second time because
+/// extracting the whole Objects arm out of `workspace` alone left
+/// `objects_panes` itself over the complexity register's thresholds.
+fn objects_row_state(p: &ObjectsPanes) -> ObjectsRowState {
     let identity: Option<String> = p
         .selected_type
         .as_deref()
@@ -1408,6 +1469,58 @@ fn objects_panes(p: &ObjectsPanes) -> (Html, Html) {
         LoadStatus::Error(m) => (false, Some(m.clone())),
         LoadStatus::Idle => (false, None),
     };
+    ObjectsRowState {
+        identity,
+        columns,
+        rows,
+        selected_idx,
+        loading,
+        error,
+    }
+}
+
+/// The Objects "Load more" callback: folds the next page onto the live
+/// accumulator, a no-op without a forward cursor or a picked type. Lifted out
+/// of `objects_panes` — the largest of its four closures.
+fn objects_on_more(p: &ObjectsPanes) -> Callback<()> {
+    let (page, status, obj_gen) = (p.page.clone(), p.status.clone(), p.obj_gen.clone());
+    let (token, on_logout) = (p.token.clone(), p.on_logout.clone());
+    let selected_type = p.selected_type.clone();
+    Callback::from(move |()| {
+        let (Some(ty), Some(cursor)) = (selected_type.clone(), page.next.clone()) else {
+            return;
+        };
+        status.set(LoadStatus::Loading);
+        spawn_objects_load(
+            page.clone(),
+            status.clone(),
+            obj_gen.clone(),
+            token.clone(),
+            on_logout.clone(),
+            ty,
+            (*page).clone(),
+            Some(cursor),
+        );
+    })
+}
+
+/// The Objects surface's `(list, drawer)` pair. Lifted out of `workspace`'s surface
+/// `match` whole — that function already regressed the complexity gate once (#681),
+/// and a seventh inline surface would re-break it.
+///
+/// The identity property name comes from the type's eagerly-loaded `TypeDetail`, so a
+/// type whose detail has not arrived (or which declares no identity) renders rows
+/// that cannot be opened — the same "gate on what has loaded" stance as the Ontology
+/// drawer, rather than a permanent "Loading…".
+fn objects_panes(p: &ObjectsPanes) -> (Html, Html) {
+    let ObjectsRowState {
+        identity,
+        columns,
+        rows,
+        selected_idx,
+        loading,
+        error,
+    } = objects_row_state(p);
 
     // Picking a type IS a navigation → push, so Back returns to the previous type.
     // `Route::with_selection` drops `?obj=` (an identity from the old type means
@@ -1433,29 +1546,7 @@ fn objects_panes(p: &ObjectsPanes) -> (Html, Html) {
         let (route, navigate) = (p.route.clone(), p.navigate.clone());
         Callback::from(move |t: AttrValue| navigate.replace(route.with_tab(t.as_str())))
     };
-    // Load more: fold the next page onto the live accumulator. No-op without a
-    // forward cursor or a picked type.
-    let on_more = {
-        let (page, status, obj_gen) = (p.page.clone(), p.status.clone(), p.obj_gen.clone());
-        let (token, on_logout) = (p.token.clone(), p.on_logout.clone());
-        let selected_type = p.selected_type.clone();
-        Callback::from(move |()| {
-            let (Some(ty), Some(cursor)) = (selected_type.clone(), page.next.clone()) else {
-                return;
-            };
-            status.set(LoadStatus::Loading);
-            spawn_objects_load(
-                page.clone(),
-                status.clone(),
-                obj_gen.clone(),
-                token.clone(),
-                on_logout.clone(),
-                ty,
-                (*page).clone(),
-                Some(cursor),
-            );
-        })
-    };
+    let on_more = objects_on_more(p);
 
     let list = html! {
         <ObjectsList
