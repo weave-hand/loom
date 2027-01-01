@@ -149,7 +149,7 @@ pub async fn require_auth(State(st): State<AuthState>, mut req: Request, next: N
         return unauthorized();
     };
     let hash = token_sha256(&token);
-    match resolve_bearer(st.auth.as_ref(), &hash, OffsetDateTime::now_utc()).await {
+    match resolve_bearer(st.auth.as_ref(), &hash, st.clock.now()).await {
         Ok(Some(sid)) => {
             req.extensions_mut().insert(Subject(sid));
             next.run(req).await
@@ -369,6 +369,7 @@ struct ServiceAccountState {
     auth: Arc<dyn Auth + Send + Sync>,
     cp: Arc<dyn ControlPlane>,
     max_ttl: Duration,
+    clock: Arc<dyn crate::Clock + Send + Sync>,
 }
 
 /// 403 unless the verified subject holds the reserved `admin` role. Matches the
@@ -536,7 +537,7 @@ async fn mint_token(
     let Ok(ttl_time) = time::Duration::try_from(ttl) else {
         return (StatusCode::BAD_REQUEST, "ttl_secs too large").into_response();
     };
-    let expires = OffsetDateTime::now_utc() + ttl_time;
+    let expires = st.clock.now() + ttl_time;
     let token = crate::generate_session_token();
     let hash = token_sha256(&token);
     match st
@@ -655,6 +656,7 @@ pub fn service_account_routes(
         auth: auth.auth.clone(),
         cp,
         max_ttl,
+        clock: auth.clock.clone(),
     };
     protect(
         Router::new()

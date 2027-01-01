@@ -51,6 +51,13 @@ fn app(cp: Arc<MemoryControlPlane>) -> Router {
     service_account_routes(state(cp), cp_dyn, MAX_TTL)
 }
 
+/// The same service-account router, on a clock the test drives.
+fn app_at(cp: Arc<MemoryControlPlane>, clock: &service_runtime::TestClock) -> Router {
+    let cp_dyn: Arc<dyn ControlPlane> = cp.clone();
+    let auth = state(cp).with_clock(Arc::new(clock.clone()));
+    service_account_routes(auth, cp_dyn, MAX_TTL)
+}
+
 async fn send(
     app: Router,
     method: &str,
@@ -122,6 +129,44 @@ async fn admin_creates_account_and_mints_token_once() {
     assert!(
         !list.contains(token),
         "list must not leak the plaintext token"
+    );
+}
+
+/// `mint_token` stamps the token's expiry from the injected clock, so the
+/// returned `expires_at` is exactly `clock.now() + ttl` — no wall-clock slack.
+#[tokio::test]
+async fn mint_token_expiry_comes_from_the_injected_clock() {
+    let cp = Arc::new(MemoryControlPlane::new(Duration::from_millis(300)));
+    admin_session_for(&cp, ADMIN, "admin-tok").await;
+    // A fixed instant in the past: the admin's session (seeded at wall-clock
+    // now + 1h) is still live against it, so only the mint assertion is at stake.
+    let t0 = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+    let clock = service_runtime::TestClock::new(t0);
+
+    let (st, _) = send(
+        app_at(cp.clone(), &clock),
+        "POST",
+        "/auth/service-accounts",
+        Some("admin-tok"),
+        r#"{"name":"etl"}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, body) = send(
+        app_at(cp, &clock),
+        "POST",
+        "/auth/service-accounts/etl/tokens",
+        Some("admin-tok"),
+        r#"{"label":"primary","ttl_secs":3600}"#,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        v["expires_at"].as_i64().unwrap(),
+        (t0 + time::Duration::hours(1)).unix_timestamp(),
+        "expiry is stamped from the injected clock, not wall time"
     );
 }
 
