@@ -4,7 +4,7 @@
 # git history: 2026-06-30-yew-wasm-ui-experiment-design.
 
 load("//tools:wasm_bindgen.bzl", "WASM_BINDGEN_VERSION")
-load("//src:loom_test.bzl", "rust_test")
+load("//src:loom_rust.bzl", "rust_binary", "rust_library", "rust_test")
 
 rust_library(
     name = "ui-core",

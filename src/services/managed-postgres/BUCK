@@ -1,6 +1,5 @@
-load("//src:loom_test.bzl", "rust_test")
+load("//src:loom_rust.bzl", "cargo", "rust_test")
 load("//src/control-plane/postgres:defs.bzl", "loom_fixture_test")
-load("@prelude//rust:cargo_package.bzl", "cargo")
 
 cargo.rust_library(
     name = "managed-postgres",

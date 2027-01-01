@@ -1,3 +1,5 @@
+load("//src:loom_rust.bzl", "rust_library")
+
 rust_library(
     name = "testkit",
     crate = "control_plane_testkit",

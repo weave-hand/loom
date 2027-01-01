@@ -1,0 +1,4 @@
+# Support scripts for the lint-as-tests rules in defs.bzl.
+export_file(name = "lint_report.sh", visibility = ["PUBLIC"])
+
+export_file(name = "lint_check.sh", visibility = ["PUBLIC"])

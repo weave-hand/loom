@@ -202,13 +202,18 @@ Production code carries the **whole** `clippy::pedantic` and `clippy::restrictio
 groups, configured once on the toolchain, with a large reasoned allowlist; the
 enforced core is the panic-safety/error set (`unwrap_used`, `expect_used`,
 `indexing_slicing`, `panic`, `map_err_ignore`, …). Test code is exempted from the
-panic-safety lints only, via the `loom_rust_test` wrapper. The `map_err_ignore`
+panic-safety lints only, via the `rust_test` wrapper (`src/loom_rust.bzl`). The `map_err_ignore`
 debt taken on during adoption was fully paid down — all 18 production
 `map_err(|_| …)` sites now carry their source errors, with no suppressions left
 (#200; resolution log in `docs/error-handling-debt.md`).
 
-prek hooks are the gate mechanism, spanning all three git stages: formatting,
-clippy-all, file hygiene, `no-inline-tests`, Conventional-Commits enforcement, reindeer drift
+Lint is a buck2 test: every first-party Rust target has a `<name>-lint` test
+(clippy diagnostics + rustfmt), declared automatically by the `src/loom_rust.bzl`
+wrappers and run by `buck2 test //src/...` and the `affected` CI action like any
+other test (rules in `tools/lint/defs.bzl`).
+
+prek hooks are the remaining gate mechanism, spanning all three git stages:
+formatting (in-place fix), file hygiene, `no-inline-tests`, Conventional-Commits enforcement, reindeer drift
 (`reindeer-check`), and pre-push build/test. The CI `lint` action runs exactly
 these hooks, so local and CI enforcement cannot diverge.
 

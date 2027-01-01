@@ -94,6 +94,27 @@ http_archive(
     visibility = ["PUBLIC"],
 )
 
+# For the format check (//tools/lint:defs.bzl): rustfmt, and the compiler
+# distribution whose libraries it is linked against, for the machine the check
+# runs on (they are exec deps, so the select resolves on the executor's arch).
+alias(
+    name = "rustfmt-dist",
+    actual = select({
+        "prelude//cpu/constraints:arm64": ":rustfmt-aarch64-linux",
+        "DEFAULT": ":rustfmt-x86_64-linux",
+    }),
+    visibility = ["PUBLIC"],
+)
+
+alias(
+    name = "rustc-dist",
+    actual = select({
+        "prelude//cpu/constraints:arm64": ":rustc-aarch64-linux",
+        "DEFAULT": ":rustc-x86_64-linux",
+    }),
+    visibility = ["PUBLIC"],
+)
+
 # rust-analyzer — the language server from the same pinned nightly, consumed by
 # the rust-analyzer-lsp editor/agent integration (see DEVELOPING.md's
 # `rust-project develop` flow). Ships as the `rust-analyzer-preview` component

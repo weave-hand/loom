@@ -1,4 +1,4 @@
-load("//src:loom_test.bzl", "rust_test")
+load("//src:loom_rust.bzl", "rust_library", "rust_test")
 
 # Process lifecycle shared by every loom binary: tracing init, the SIGINT/SIGTERM
 # signal source, and the bounded drain. Deliberately tiny and Postgres-free —

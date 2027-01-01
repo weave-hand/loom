@@ -294,8 +294,8 @@ WRAPPER
 #      toolchain (toolchains/BUCK). Run it as a sub-target on any Rust rule:
 #          buck2 build '//src/hello:hello[clippy.txt]'   # diagnostics, text
 #          buck2 build '//src/hello:hello[clippy.json]'  # diagnostics, json
-#      To lint all first-party Rust at once, use tools/clippy-all.sh (buck2 has
-#      no `//...[clippy.txt]` syntax).
+#      Every first-party Rust target also has a `<name>-lint` buck2 test that
+#      fails on those diagnostics (tools/lint/defs.bzl, src/loom_rust.bzl).
 #
 #   2. `buck2 run //tools:clippy` — a standalone `cargo clippy` for the ad-hoc
 #      Cargo workflow (and prek hooks), built below.

@@ -160,8 +160,10 @@ actions:
             echo "No first-party targets impacted by this diff — nothing to build/test."
           fi
 
-  # prek hooks (rustfmt, clippy, file checks, reindeer-in-sync) on all events, so CI
+  # prek hooks (rustfmt, file checks, reindeer-in-sync) on all events, so CI
   # enforces exactly what local pre-commit does. Fully hermetic via buck2.
+  # clippy is NOT here: every Rust target has a `<name>-lint` buck2 test (clippy +
+  # rustfmt, tools/lint/defs.bzl) that build-test and affected run with the rest.
   - name: lint
     triggers:
       push:

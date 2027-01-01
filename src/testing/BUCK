@@ -1,4 +1,4 @@
-load("//src:loom_test.bzl", "rust_test")
+load("//src:loom_rust.bzl", "rust_binary", "rust_library", "rust_test")
 load("//src/control-plane/postgres:defs.bzl", "loom_fixture_test")
 
 # Cross-crate vector/wire test harness (road-test-wire-harness): the shared

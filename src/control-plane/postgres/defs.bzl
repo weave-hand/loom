@@ -1,3 +1,4 @@
+load("//src:loom_rust.bzl", "loom_rust_lint")
 load("//src:loom_test.bzl", "LOOM_TEST_LINT_ALLOWS")
 
 # Single source of truth for the pinned PostgreSQL version, shared by the
@@ -65,3 +66,4 @@ def loom_fixture_test(
         rustc_flags = kwargs.pop("rustc_flags", []) + LOOM_TEST_LINT_ALLOWS,
         **kwargs
     )
+    loom_rust_lint(name, srcs)
