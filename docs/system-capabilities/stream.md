@@ -88,6 +88,68 @@ validated before any row is written:
     but it is a real, observable change: every other `ensure_table` call site runs in
     the same transaction as the write it accompanies, so this is the first place loom
     commits a mirror row that a later failure will not roll back.
+  - **The committed mode is also what ROUTING is chosen from (#624).** `land_parquet`
+    dispatches on `claim_stream_mode`'s committed answer (`iceberg_landing.rs:1013`): a
+    plain batch land (`decl = None`) whose claim observes a CONCURRENT stream declaration
+    now takes `land_parquet_stream` and stamps framing, where the old pre-transaction probe
+    would instead have committed to `append_parquet_snapshot` — which never calls
+    `reconcile_stream_mode` and never stamps framing — appending **unframed rows into a
+    declared stream table**. Because the claim precedes all physical work, the re-route
+    costs nothing: no rewrite, no user-visible failure, just the other branch taken. Pinned
+    by `//src/control-plane/postgres:stream-batch-land-reroute`, which asserts the framing
+    columns read back **out of the written Parquet** — a commit-only assertion passed under
+    the old code too, with unframed rows, which was the whole bug.
+- **The Parquet write is refused outright if the physical Iceberg schema disagrees with
+  the write's column view (#624).** `ensure_iceberg_table` is create-if-absent and
+  **no-ops on an existing table**, so the committed mode claim above makes the *mirror*
+  decision honest but cannot make a table's *physical* schema honest — a table whose
+  physical schema was created by something else is silently accepted. Two sources are
+  reachable, both of which the tree already documents: a bare table left behind by a
+  rolled-back multi-target write (`iceberg_control_plane.rs`'s held-tx create comment:
+  "a bare empty table is the only artifact if the held tx later rolls back" —
+  `write_steps` creates each target before its own transaction opens, and that
+  transaction's stream refusal can roll the transaction back without undoing the
+  pre-tx create), and a table that diverged before the mode claim existed (#623).
+  `assert_physical_schema_agrees` (`iceberg_landing.rs:732`) closes this: it compares the
+  loaded Iceberg schema's field names, in order, against the write's column view, called
+  from both Parquet landing paths (`append_parquet_snapshot`, `land_parquet_stream`) and
+  both of `flush_locked_cdc`'s loaded tables (`iceberg_flush.rs:322-323` — the base and the
+  `__changelog`: the changelog's name is *computed* (`changelog_table_ref`), not reserved,
+  so its own create-if-absent adopts the same kind of bare/unframed leftover the base table
+  can — a refused CDC declare is NOT such a source, since `land_cdc` hardcodes framing on
+  for the changelog it creates). Without it, the disagreement was invisible:
+  `coerce_batch_to_ice` iterates the ICEBERG field list, so too few fields silently
+  **dropped** the stamped framing columns while the offset run still committed (#624's
+  failure mode with no race at all), and too many fields **panicked** indexing
+  `batch.column(i)` past the batch's column count. Both are now a `Validation` error.
+  Three limits are known and deliberate, not omissions:
+  - it compares names and order only, **not** types or nullability — a `long`→`string`
+    divergence still slips past this guard and fails later in `RecordBatch::try_new` as a
+    `Backend` error, not a `Validation` one;
+  - `land_additive` is not guarded by it at all: `write_object_data_files` builds the
+    Parquet schema it writes from `ice_schema(columns)` — the write's own column view —
+    rather than from the table's loaded physical schema, so it has nothing to disagree
+    with and cannot drop a column or index past the batch;
+  - correspondingly, a table an additive land has evolved is left with its physical
+    Iceberg schema permanently behind the mirror's tracked columns (`land_additive`'s own
+    doc comment: "the real Iceberg metadata schema is intentionally not evolved", the
+    accepted `iss-iceberg-inline-visibility` gap) — a later plain land that resubmits that
+    wider column view now hits `assert_physical_schema_agrees` and is refused, where the
+    old code had no check at this point at all and would have silently written a Parquet
+    file missing the additively-added column's data.
+- **A direct batch land at a CDC table's changelog target is now refused (#624) — a
+  behaviour change.** `land_parquet`'s batch branch now calls `pg_refuse_stream_target`
+  (`iceberg_landing.rs:1032`), completing the set of write paths that already take this
+  guard (`write_steps`, `IcebergTx::commit`, `overwrite_with_cap`); it was the one write
+  path that never did. A plain batch land addressed directly at `<base>__changelog` —
+  which `land_cdc` creates WITH framing — previously took the batch branch and **wrote
+  into framed storage**; it is now refused with `stream-table target refused:`. The guard
+  is a pre-flight read on a pooled connection, the same shape `overwrite_with_cap` already
+  uses and documents, not an in-transaction check — so the residual race window (a
+  concurrent CDC declare committing the changelog between the refusal's read and the
+  write) is backstopped by `assert_physical_schema_agrees` above, which re-reads the real
+  Iceberg schema immediately before the write: a lost race still yields a `Validation`
+  error rather than silent corruption.
 - **The same "no retroactive conversion" policy is now also enforced
   structurally at the primitive (#625).** `pg_declare_stream`/`pg_declare_cdc`
   (`postgres/src/stream.rs`) each call a shared guard,
@@ -901,13 +963,16 @@ from the continuous-query slice.
   bulk landing (a batch over `inline_byte_limit`) commits no notify, so a
   blocked `await_changelog` catches those writes only on its poll-fallback
   timer, not sub-second.
-- `#iss-iceberg-create-outside-tx-framing` — `ensure_iceberg_table`'s
-  create-if-absent runs outside and before the landing transaction, so a
-  batch land and a stream-declaring land racing to create the same brand-new
-  table can leave the winner's (batch) mirror row pointing at a table whose
-  physical Iceberg schema carries the loser's framing columns; the mirror-row
-  race itself is correctly guarded (see *Declaration* above), only the
-  Iceberg-create race is not.
+- `#iss-iceberg-create-outside-tx-framing` / `#iss-batch-land-routes-blind-to-concurrent-declare`
+  — **both halves closed** (#623 by PR #679, #624 by this PR). The mirror-row race was
+  already guarded; #623 closed the Iceberg-create race by committing the mode claim
+  before any physical work, and #624 closed the remaining gap — a batch land whose
+  claim observes a concurrent declaration now re-routes onto the stream path instead of
+  baking in a stale batch-vs-stream decision (see *Declaration* above). What remains
+  true: `ensure_iceberg_table`'s create still runs outside the landing transaction — an
+  object-store create cannot join one — but it no longer encodes a contested decision,
+  because `claim_stream_mode` commits the mode first and the route is chosen from that
+  committed answer.
 - `#iss-mv-cdc-declare-register-race` — the MV/CDC mutual exclusion is guarded
   from both sides; `define_transform` now takes the source's per-table lock, but
   the ingest declaration path does not yet, so a concurrent `?mode=cdc` write and
@@ -920,6 +985,19 @@ from the continuous-query slice.
   NULL-`loom_offset`-stat hold in `iceberg_gc::victim_data_files`/
   `delete_end_capped_inline_rows` remains only as a fail-safe for genuinely
   corrupt or absent stats.
+- **#700** — `allocate_row_framing` (`iceberg_landing.rs:1221`, the direct-write stream
+  path) buckets CDC rows round-robin (`row % bucket_count`), while `inline_append`
+  hashes the declared identity (`stable_hash(identity_cell) % bucket_count`, see
+  *Framing columns and bucket assignment* above). A CDC land above `inline_byte_limit`
+  can therefore scatter one identity's events across buckets; because `loom_offset` is a
+  per-bucket sequence and the consolidate fold (`engine-serving/src/consolidate.rs`) is
+  `partition by <identity> order by loom_offset`, that can fold to the wrong current row.
+  `allocate_row_framing`'s own doc comment claims parity with `inline_append` — true for
+  log tables, wrong for CDC.
+- **#701** — `SqlCatalog::drop_table` takes no lock against an in-flight land, and the
+  landing commit re-resolves its target by name (`commit_mirror.rs:212` calls
+  `ensure_table`, not `ensure_table_witnessed`), so a land that began before a drop can
+  have its files projected under a later, possibly stream-declared, `table_id`.
 
 Two residuals noted during review, not yet tracked as separate register
 items: `consolidate_stream`'s pre-lock metadata reads (`stream_meta`,
