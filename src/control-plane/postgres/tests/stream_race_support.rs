@@ -5,12 +5,14 @@
     clippy::panic,
     reason = "shared fixture-test support library, not a production path"
 )]
-//! Shared fixture-test support for the direct-write (Parquet) stream-vs-batch RACE
-//! test family — `tests/stream_declare_vs_concurrent_create.rs` (the conversion guard
-//! under a lost mirror-row create race) and `tests/stream_create_race_schema.rs`
-//! (#623: the Iceberg physical schema must agree with the committed mirror mode).
+//! Shared fixture-test support for the direct-write (Parquet) stream-vs-batch test
+//! family — `tests/stream_declare_vs_concurrent_create.rs` (the conversion guard
+//! under a lost mirror-row create race), `tests/stream_create_race_schema.rs`
+//! (#623: the Iceberg physical schema must agree with the committed mirror mode),
+//! and `tests/stream_batch_land_reroute.rs`, plus `tests/stream_parquet_atomic.rs`
+//! as the read-back consumer of the Parquet framing helpers below.
 //!
-//! Both tests arrange the *same* race: connection A holds an uncommitted
+//! The first two tests arrange the *same* race: connection A holds an uncommitted
 //! `iceberg_mirror.table` insert for `s.t`, a stream-declaring `land` blocks on it,
 //! and A commits once the lander is observably blocked — so the lander takes exactly
 //! the lost-race path. Only the assertions differ. That arrangement plus the tiny
@@ -20,18 +22,24 @@
 //! reason `gc_test_support.rs` records: the copy-paste-then-extract round trip is
 //! more expensive than extracting at the moment the second copy appears.
 
+use std::collections::HashMap;
+use std::fs::File;
 use std::sync::Arc;
 
-use arrow_array::{Int64Array, RecordBatch};
+use arrow_array::{Int32Array, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
-use control_plane_core::{ColumnSpec, ControlPlaneError, LineageEvent, SnapshotId, TableRef};
+use control_plane_core::{
+    Catalog as _, ColumnSpec, ControlPlaneError, LineageEvent, PageReq, SnapshotId, TableRef,
+};
 use control_plane_postgres::PgControlPlane;
 use control_plane_postgres::fixture::PgFixture;
+use control_plane_postgres::iceberg_catalog::IcebergCatalog;
 use control_plane_postgres::iceberg_landing::{InlineLimits, land};
 use control_plane_postgres::iceberg_mirror::next_snapshot;
 use control_plane_postgres::iceberg_sql_catalog::SqlCatalog;
 use iceberg::{Catalog, NamespaceIdent, TableIdent};
 use loom_test_seed::local_sql_catalog;
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use sqlx::PgPool;
 
 /// The single `long` user column every test in this family lands.
@@ -43,15 +51,25 @@ pub fn columns() -> Vec<ColumnSpec> {
     }]
 }
 
-/// One non-empty row. Non-empty MATTERS: `never_inline` forces the Parquet path by
-/// setting `inline_byte_limit = 0`, and `land` routes inline iff
-/// `bytes <= inline_byte_limit` — an empty batch has `bytes == 0` and would flip
-/// back to the inline path, silently testing the wrong code path.
-pub fn batch() -> (Arc<Schema>, Vec<RecordBatch>) {
+/// A schema + single batch of `rows` rows with one `id: long` column.
+///
+/// Non-empty MATTERS: `never_inline` forces the Parquet path by setting
+/// `inline_byte_limit = 0`, and `land` routes inline iff `bytes <= inline_byte_limit` — an
+/// empty batch has `bytes == 0` and would flip back to the inline path, silently testing
+/// the wrong code path.
+pub fn body(rows: i64) -> (Arc<Schema>, Vec<RecordBatch>) {
     let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
-    let b = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vec![1]))])
-        .expect("batch");
-    (schema, vec![b])
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(Int64Array::from((0..rows).collect::<Vec<_>>()))],
+    )
+    .expect("batch");
+    (schema, vec![batch])
+}
+
+/// One non-empty row — `body(1)`. See [`body`] for why non-empty matters.
+pub fn batch() -> (Arc<Schema>, Vec<RecordBatch>) {
+    body(1)
 }
 
 pub fn lineage() -> LineageEvent {
@@ -205,4 +223,70 @@ pub async fn iceberg_field_names(catalog: &SqlCatalog, table: &TableRef) -> Opti
             .map(|f| f.name.clone())
             .collect(),
     )
+}
+
+/// Read every live Parquet file's `(loom_bucket, loom_offset)` rows at `at`, via the real
+/// parquet reader — proving the framing is IN the written files. Also asserts the
+/// `loom_change_kind` framing column is present and always `"+I"`.
+pub async fn parquet_framing(
+    ice: &IcebergCatalog,
+    table: &TableRef,
+    at: SnapshotId,
+) -> Vec<(i32, i64)> {
+    let files = ice
+        .files(table, at, PageReq::unbounded())
+        .await
+        .expect("files");
+    let mut out = Vec::new();
+    for f in files.items {
+        let path = f.path.strip_prefix("file://").unwrap_or(&f.path);
+        let reader =
+            ParquetRecordBatchReaderBuilder::try_new(File::open(path).expect("open parquet"))
+                .expect("parquet reader")
+                .build()
+                .expect("build reader");
+        for b in reader {
+            let b = b.expect("batch");
+            let kind_idx = b
+                .schema()
+                .index_of("loom_change_kind")
+                .expect("loom_change_kind col");
+            let bucket_idx = b.schema().index_of("loom_bucket").expect("loom_bucket col");
+            let offset_idx = b.schema().index_of("loom_offset").expect("loom_offset col");
+            let kcol = b
+                .column(kind_idx)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("loom_change_kind is Utf8");
+            let bcol = b
+                .column(bucket_idx)
+                .as_any()
+                .downcast_ref::<Int32Array>()
+                .expect("loom_bucket is Int32");
+            let ocol = b
+                .column(offset_idx)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("loom_offset is Int64");
+            for i in 0..b.num_rows() {
+                assert_eq!(kcol.value(i), "+I", "insert change kind");
+                out.push((bcol.value(i), ocol.value(i)));
+            }
+        }
+    }
+    out
+}
+
+/// Each bucket's offsets, sorted, must be exactly `0..n` (gapless, no duplicates).
+pub fn assert_gapless_per_bucket(offsets: &[(i32, i64)]) {
+    assert!(!offsets.is_empty(), "expected some framed rows");
+    let mut by_bucket: HashMap<i32, Vec<i64>> = HashMap::new();
+    for (b, o) in offsets {
+        by_bucket.entry(*b).or_default().push(*o);
+    }
+    for (bucket, mut os) in by_bucket {
+        os.sort_unstable();
+        let want: Vec<i64> = (0..os.len() as i64).collect();
+        assert_eq!(os, want, "bucket {bucket} offsets must be gapless: {os:?}");
+    }
 }
