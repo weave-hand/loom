@@ -134,9 +134,13 @@ validated before any row is written:
     Iceberg schema permanently behind the mirror's tracked columns (`land_additive`'s own
     doc comment: "the real Iceberg metadata schema is intentionally not evolved", the
     accepted `iss-iceberg-inline-visibility` gap) — a later plain land that resubmits that
-    wider column view now hits `assert_physical_schema_agrees` and is refused, where the
-    old code had no check at this point at all and would have silently written a Parquet
-    file missing the additively-added column's data.
+    wider column view now hits `assert_physical_schema_agrees` and is refused before any
+    Parquet is written, where the old code wrote the Parquet first and only then failed at
+    commit, via `reconcile_and_project`'s own `classify_schema_change` call, with
+    `schema evolution unsupported: column "c" was dropped` — so the "stable, matchable"
+    marker (`iceberg_schema_evolution.rs:18`) a caller matched on now reads
+    `physical schema disagrees:` instead; same `Validation` variant, same status, strictly
+    earlier, no orphan Parquet.
 - **A direct batch land at a CDC table's changelog target is now refused (#624) — a
   behaviour change.** `land_parquet`'s batch branch now calls `pg_refuse_stream_target`
   (`iceberg_landing.rs:1032`), completing the set of write paths that already take this
