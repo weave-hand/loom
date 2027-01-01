@@ -282,15 +282,16 @@ pub fn cell_to_string(v: &Value) -> String {
     }
 }
 
-/// One of the app's six top-level surfaces (nav order). Backend-live surfaces are
-/// Catalog, Transforms, Query, and Ontology; the others render an honest "not
-/// available" stub.
+/// One of the app's seven top-level surfaces (nav order). Backend-live surfaces are
+/// Catalog, Transforms, Query, Ontology, and Objects; the others render an honest
+/// "not available" stub.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Surface {
     Catalog,
     Transforms,
     Query,
     Ontology,
+    Objects,
     Workbooks,
     Dashboards,
 }
@@ -298,12 +299,13 @@ pub enum Surface {
 impl Surface {
     /// Nav order, left to right.
     #[must_use]
-    pub fn all() -> [Surface; 6] {
+    pub fn all() -> [Surface; 7] {
         [
             Surface::Catalog,
             Surface::Transforms,
             Surface::Query,
             Surface::Ontology,
+            Surface::Objects,
             Surface::Workbooks,
             Surface::Dashboards,
         ]
@@ -317,6 +319,7 @@ impl Surface {
             Surface::Transforms => "Transforms",
             Surface::Query => "Query",
             Surface::Ontology => "Ontology",
+            Surface::Objects => "Objects",
             Surface::Workbooks => "Workbooks",
             Surface::Dashboards => "Dashboards",
         }
@@ -330,6 +333,7 @@ impl Surface {
             Surface::Transforms => "#2bb0a0",
             Surface::Query => "#e06c75",
             Surface::Ontology => "#8b5cf6",
+            Surface::Objects => "#56b6c2",
             Surface::Workbooks => "#2da44e",
             Surface::Dashboards => "#d29922",
         }
@@ -340,7 +344,11 @@ impl Surface {
     pub fn is_live(self) -> bool {
         matches!(
             self,
-            Surface::Catalog | Surface::Ontology | Surface::Transforms | Surface::Query
+            Surface::Catalog
+                | Surface::Ontology
+                | Surface::Transforms
+                | Surface::Query
+                | Surface::Objects
         )
     }
 
@@ -353,6 +361,7 @@ impl Surface {
             Surface::Transforms => "transforms",
             Surface::Query => "query",
             Surface::Ontology => "ontology",
+            Surface::Objects => "objects",
             Surface::Workbooks => "workbooks",
             Surface::Dashboards => "dashboards",
         }
@@ -373,6 +382,7 @@ impl Surface {
             Surface::Catalog => &["schema", "preview", "lineage", "history"],
             Surface::Ontology => &["properties", "links"],
             Surface::Transforms => &["definition", "runs"],
+            Surface::Objects => &["object"],
             Surface::Query | Surface::Workbooks | Surface::Dashboards => &[],
         }
     }
