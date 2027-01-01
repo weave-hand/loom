@@ -16,10 +16,12 @@ use loom_ui_components::{Badge, Button, GlobalStyles, Shell, StubView};
 use loom_ui_core::{
     AuthError, BadgeTone, ButtonVariant, CatalogQuery, CatalogSortDir, CompletionSchema,
     DatasetDetail, DatasetRow, DatasetRunRow, DatasetSort, FetchGeneration, FieldError,
-    PreviewData, Route, RunRow, Surface, TableRef, TransformDefView, TransformForm, TransformIo,
-    TransformKind, TransformSummary, TypeDetail, bump_epoch, dataset_index, dataset_route_id,
-    delete_action_effect, distinct_projects, form_to_body, form_to_def, project_chip_options,
-    run_action_effect, schema_from_dataset_details, schema_from_types, split_dataset_id,
+    ObjectsPage, PreviewData, Route, RunRow, Surface, TableRef, TransformDefView, TransformForm,
+    TransformIo, TransformKind, TransformSummary, TypeDetail, bump_epoch, columns_from_objects,
+    dataset_index, dataset_route_id, delete_action_effect, distinct_projects, form_to_body,
+    form_to_def, object_fields, object_index, object_ref, object_row_cells, objects_footer,
+    objects_list_state, project_chip_options, run_action_effect, schema_from_dataset_details,
+    schema_from_types, split_dataset_id,
 };
 use net::FetchError;
 use router::{Navigator, use_route};
@@ -28,8 +30,9 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use stylist::yew::styled_component;
 use surfaces::{
-    CatalogControls, CatalogDrawer, CatalogList, LoadStatus, OntologyDrawer, OntologyList,
-    OntologyTypeRow, QueryView, TransformDrawer, TransformEditor, TransformsList,
+    CatalogControls, CatalogDrawer, CatalogList, LoadStatus, ObjectTableRow, ObjectsDrawer,
+    ObjectsList, OntologyDrawer, OntologyList, OntologyTypeRow, QueryView, TransformDrawer,
+    TransformEditor, TransformsList,
 };
 use yew::prelude::*;
 
@@ -91,6 +94,60 @@ fn spawn_catalog_load(
             Err(e) => {
                 if catalog_gen.borrow().is_current(my_gen) {
                     catalog_status.set(LoadStatus::Error(e.to_string()));
+                }
+            }
+        }
+    });
+}
+
+/// The Objects list page size. One request per "Load more"; the endpoint clamps to
+/// [1, 200] server-side.
+const OBJECTS_PAGE_SIZE: u32 = 50;
+
+/// Fetch one page of `type_name`'s objects and commit it under the generation guard:
+/// the response is applied only if `obj_gen` has not advanced since this fetch was
+/// spawned, so switching types mid-flight cannot stale the table.
+///
+/// `acc` is the accumulator the page folds into — passed in, NOT read from `page`,
+/// because the first-page effect resets that state in the same commit and a
+/// `UseStateHandle` deref would still yield the pre-reset rows (the stale-snapshot
+/// trap documented on `tf_runs_epoch`). Page one passes `ObjectsPage::default()`;
+/// `Load more` passes the live accumulator.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mechanical extraction of the load-effect's closure captures; each param is a distinct piece of Yew state the async body needs (#687)"
+)]
+fn spawn_objects_load(
+    page: UseStateHandle<ObjectsPage>,
+    status: UseStateHandle<LoadStatus>,
+    obj_gen: Rc<RefCell<FetchGeneration>>,
+    token: String,
+    on_logout: Callback<()>,
+    type_name: String,
+    acc: ObjectsPage,
+    cursor: Option<String>,
+) {
+    let my_gen = obj_gen.borrow_mut().bump();
+    wasm_bindgen_futures::spawn_local(async move {
+        match net::fetch_objects(
+            &net::api_base(),
+            &token,
+            &type_name,
+            OBJECTS_PAGE_SIZE,
+            cursor.as_deref(),
+        )
+        .await
+        {
+            Ok(p) => {
+                if obj_gen.borrow().is_current(my_gen) {
+                    page.set(acc.appended(&p));
+                    status.set(LoadStatus::Idle);
+                }
+            }
+            Err(FetchError::Unauthorized) => on_logout.emit(()),
+            Err(e) => {
+                if obj_gen.borrow().is_current(my_gen) {
+                    status.set(LoadStatus::Error(e.to_string()));
                 }
             }
         }
@@ -280,12 +337,31 @@ fn workspace(props: &WorkspaceProps) -> Html {
             .to_owned(),
     );
 
+    // Objects location, read out of the URL. Two levels: the selection is the TYPE,
+    // and `?obj=` is the open instance within it.
+    let objects_sel: Option<String> = route.selection_on(Surface::Objects).map(str::to_owned);
+    let objects_obj: Option<String> = route.obj_on(Surface::Objects).map(str::to_owned);
+    let objects_tab: AttrValue = AttrValue::from(
+        route
+            .tab_on(Surface::Objects)
+            .or_else(|| Surface::Objects.default_tab())
+            .unwrap_or_default()
+            .to_owned(),
+    );
+
     // Ontology surface state: the list of type names and each type's loaded
     // `TypeDetail` (schema) keyed by name. The selection and drawer tab live on the
     // route (`onto_sel`/`onto_tab`, above).
     let types = use_state(Vec::<String>::new);
     let onto_status = use_state(|| LoadStatus::Idle);
     let type_details = use_state(HashMap::<String, TypeDetail>::new);
+
+    // Objects surface state: the accumulated instance pages (rows + forward cursor)
+    // for the picked type, its load status, and a generation guard so switching types
+    // mid-flight cannot stale the table.
+    let obj_page = use_state(ObjectsPage::default);
+    let obj_status = use_state(|| LoadStatus::Idle);
+    let obj_gen = use_mut_ref(FetchGeneration::default);
 
     // Catalog surface state: the dataset list plus the selected dataset's detail
     // and lazily-loaded preview.
@@ -577,6 +653,36 @@ fn workspace(props: &WorkspaceProps) -> Html {
         });
     }
 
+    // Picking a type resets the accumulated pages and loads page one. Keyed on the
+    // type alone: `Load more` appends through its own callback and must not
+    // re-trigger this. The reset and the fetch's `acc` are both explicit, because a
+    // `UseStateHandle` read in this same commit would still see the old rows.
+    {
+        let obj_page = obj_page.clone();
+        let obj_status = obj_status.clone();
+        let obj_gen = obj_gen.clone();
+        let token = props.token.to_string();
+        let on_logout = props.on_logout.clone();
+        use_effect_with(objects_sel.clone(), move |sel| {
+            obj_page.set(ObjectsPage::default());
+            let Some(ty) = sel.clone() else {
+                obj_status.set(LoadStatus::Idle);
+                return;
+            };
+            obj_status.set(LoadStatus::Loading);
+            spawn_objects_load(
+                obj_page,
+                obj_status,
+                obj_gen,
+                token,
+                on_logout,
+                ty,
+                ObjectsPage::default(),
+                None,
+            );
+        });
+    }
+
     // Transforms list: load once on mount. A 403 (non-admin) flips `tf_forbidden` so
     // the list renders the admin-only empty state instead of an error.
     {
@@ -855,6 +961,20 @@ fn workspace(props: &WorkspaceProps) -> Html {
             &route,
             &navigate,
         ),
+        Surface::Objects => objects_panes(&ObjectsPanes {
+            types: types.clone(),
+            type_details: type_details.clone(),
+            page: obj_page.clone(),
+            status: obj_status.clone(),
+            obj_gen: obj_gen.clone(),
+            token: props.token.to_string(),
+            on_logout: props.on_logout.clone(),
+            selected_type: objects_sel.clone(),
+            obj: objects_obj.clone(),
+            tab: objects_tab.clone(),
+            route: route.clone(),
+            navigate: navigate.clone(),
+        }),
         Surface::Transforms => {
             // The list highlight is derived: the route holds the transform name, the
             // table wants the row's position in the currently loaded list.
@@ -1116,6 +1236,142 @@ fn ontology_panes(
                     name={AttrValue::from(name)}
                     detail={detail}
                     active_tab={onto_tab.clone()}
+                    on_tab={on_tab}
+                />
+            }
+        })
+        .unwrap_or_default();
+    (list, drawer)
+}
+
+/// Everything the Objects surface's `(list, drawer)` pair needs. A props struct
+/// rather than a dozen parameters: the pane owns its own type/row/`Load more`
+/// callbacks, so it needs the state handles AND the token — and bundling them keeps
+/// `workspace`'s match arm a single delegating line.
+struct ObjectsPanes {
+    types: UseStateHandle<Vec<String>>,
+    type_details: UseStateHandle<HashMap<String, TypeDetail>>,
+    page: UseStateHandle<ObjectsPage>,
+    status: UseStateHandle<LoadStatus>,
+    obj_gen: Rc<RefCell<FetchGeneration>>,
+    token: String,
+    on_logout: Callback<()>,
+    /// The picked type (the route's selection, scoped to this surface).
+    selected_type: Option<String>,
+    /// The open object's identity value (the route's `?obj=`).
+    obj: Option<String>,
+    tab: AttrValue,
+    route: Route,
+    navigate: Navigator,
+}
+
+/// The Objects surface's `(list, drawer)` pair. Lifted out of `workspace`'s surface
+/// `match` whole — that function already regressed the complexity gate once (#681),
+/// and a seventh inline surface would re-break it.
+///
+/// The identity property name comes from the type's eagerly-loaded `TypeDetail`, so a
+/// type whose detail has not arrived (or which declares no identity) renders rows
+/// that cannot be opened — the same "gate on what has loaded" stance as the Ontology
+/// drawer, rather than a permanent "Loading…".
+fn objects_panes(p: &ObjectsPanes) -> (Html, Html) {
+    let identity: Option<String> = p
+        .selected_type
+        .as_deref()
+        .and_then(|t| p.type_details.get(t))
+        .and_then(|d| d.identity.clone());
+    let columns = columns_from_objects(&p.page.rows);
+    let rows: Vec<ObjectTableRow> = p
+        .page
+        .rows
+        .iter()
+        .map(|r| ObjectTableRow {
+            values: object_row_cells(r, &columns),
+        })
+        .collect();
+    let selected_idx = match (identity.as_deref(), p.obj.as_deref()) {
+        (Some(id), Some(obj)) => object_index(&p.page.rows, id, obj),
+        _ => None,
+    };
+    // The pane's surface-agnostic load state, split for the pure selectors.
+    let (loading, error) = match &*p.status {
+        LoadStatus::Loading => (true, None),
+        LoadStatus::Error(m) => (false, Some(m.clone())),
+        LoadStatus::Idle => (false, None),
+    };
+
+    // Picking a type IS a navigation → push, so Back returns to the previous type.
+    // `Route::with_selection` drops `?obj=` (an identity from the old type means
+    // nothing in the new one) and resets the drawer tab.
+    let on_type = {
+        let (route, navigate) = (p.route.clone(), p.navigate.clone());
+        Callback::from(move |name: String| navigate.push(route.with_selection(name)))
+    };
+    // Opening an object IS a navigation → push, so Back closes the drawer.
+    let on_row = {
+        let (route, navigate) = (p.route.clone(), p.navigate.clone());
+        let (page, identity) = (p.page.clone(), identity.clone());
+        Callback::from(move |i: usize| {
+            let Some(id) = identity.as_deref() else {
+                return;
+            };
+            if let Some(obj) = page.rows.get(i).and_then(|r| object_ref(r, id)) {
+                navigate.push(route.with_obj(Some(obj)));
+            }
+        })
+    };
+    let on_tab = {
+        let (route, navigate) = (p.route.clone(), p.navigate.clone());
+        Callback::from(move |t: AttrValue| navigate.replace(route.with_tab(t.as_str())))
+    };
+    // Load more: fold the next page onto the live accumulator. No-op without a
+    // forward cursor or a picked type.
+    let on_more = {
+        let (page, status, obj_gen) = (p.page.clone(), p.status.clone(), p.obj_gen.clone());
+        let (token, on_logout) = (p.token.clone(), p.on_logout.clone());
+        let selected_type = p.selected_type.clone();
+        Callback::from(move |()| {
+            let (Some(ty), Some(cursor)) = (selected_type.clone(), page.next.clone()) else {
+                return;
+            };
+            status.set(LoadStatus::Loading);
+            spawn_objects_load(
+                page.clone(),
+                status.clone(),
+                obj_gen.clone(),
+                token.clone(),
+                on_logout.clone(),
+                ty,
+                (*page).clone(),
+                Some(cursor),
+            );
+        })
+    };
+
+    let list = html! {
+        <ObjectsList
+            types={(*p.types).clone()}
+            active_type={p.selected_type.clone()}
+            on_type={on_type}
+            columns={columns}
+            rows={rows}
+            state={objects_list_state(
+                p.selected_type.is_some(), loading, error.as_deref(), p.page.rows.len())}
+            footer={objects_footer(loading, error.as_deref(), p.page.next.is_some())}
+            on_more={on_more}
+            selected={selected_idx}
+            on_row={on_row}
+        />
+    };
+    // Drawer contract: a real drawer only when the open object is in the loaded
+    // pages; otherwise Html::default() so the Shell hides the drawer region.
+    let drawer = selected_idx
+        .and_then(|i| p.page.rows.get(i))
+        .map(|row| {
+            html! {
+                <ObjectsDrawer
+                    title={AttrValue::from(p.obj.clone().unwrap_or_default())}
+                    fields={object_fields(row)}
+                    active_tab={p.tab.clone()}
                     on_tab={on_tab}
                 />
             }

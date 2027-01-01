@@ -17,7 +17,10 @@ fn row(v: Value) -> Map<String, Value> {
 #[test]
 fn the_list_query_carries_the_limit_and_an_encoded_cursor() {
     assert_eq!(objects_page_query(50, None), "?limit=50");
-    assert_eq!(objects_page_query(1, Some("cur42")), "?limit=1&cursor=cur42");
+    assert_eq!(
+        objects_page_query(1, Some("cur42")),
+        "?limit=1&cursor=cur42"
+    );
     // The cursor is opaque server data arriving back through the URL: it must not be
     // able to inject another parameter into loom's own request.
     assert_eq!(
@@ -41,8 +44,14 @@ fn load_more_appends_rather_than_replaces() {
     }));
     let merged = first.appended(&second);
     assert_eq!(merged.rows.len(), 2, "the first page's rows are kept");
-    assert_eq!(merged.rows.first().and_then(|r| r.get("id")), Some(&json!(1)));
-    assert_eq!(merged.rows.get(1).and_then(|r| r.get("id")), Some(&json!(2)));
+    assert_eq!(
+        merged.rows.first().and_then(|r| r.get("id")),
+        Some(&json!(1))
+    );
+    assert_eq!(
+        merged.rows.get(1).and_then(|r| r.get("id")),
+        Some(&json!(2))
+    );
     assert_eq!(merged.next, None, "the newest page's cursor wins");
     assert_eq!(
         first.rows.len(),
