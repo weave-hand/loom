@@ -32,11 +32,12 @@
 #    test-run actions on the LOCAL executor by default (it only goes to RE when told).
 #    The fixture tests boot initdb/postgres/duckdb, which refuse to run as root — so a
 #    plain `buck2 test //src/...` here is 88 pass / 82 fail (local-as-root), while the
-#    same run with --unstable-allow-all-tests-on-re is 170/170 (RE runs them as the
+#    same run on RE is 170/170 (RE runs them as the
 #    non-root `buildbuddy` worker). RE itself is fully working in cloud sessions; this
-#    is purely test-EXECUTION PLACEMENT. There is NO buckconfig key for it and NO remote
-#    test-result cache — the flag is the only lever, so we inject it for `test`
-#    invocations. Gated on BUILDBUDDY_API_KEY so it degrades to local if RE is absent;
+#    is purely test-EXECUTION PLACEMENT. The lever is the buckconfig key
+#    `project.tests_on_re` (platforms/defs.bzl: it makes RE the default test profile;
+#    the old --unstable-allow-all-tests-on-re flag does nothing on the current prelude),
+#    so we inject `--config project.tests_on_re=true` for `test` invocations. Gated on BUILDBUDDY_API_KEY so it degrades to local if RE is absent;
 #    cloud-only, so local dev / a developer's `buck2 test` is unaffected. (The flag is
 #    `--unstable-*`; it is stable for the pinned buck2 and should be re-checked on bump.)
 #
@@ -79,8 +80,8 @@ if [ -n "${BUILDBUDDY_API_KEY:-}" ]; then
       *) sub="$a"; subi="$i"; break ;;
     esac
   done
-  if [ "$sub" = "test" ] && [[ " $* " != *" --unstable-allow-all-tests-on-re "* ]]; then
-    args=("${args[@]:0:$((subi + 1))}" --unstable-allow-all-tests-on-re "${args[@]:$((subi + 1))}")
+  if [ "$sub" = "test" ] && [[ " $* " != *"project.tests_on_re="* ]]; then
+    args=("${args[@]:0:$((subi + 1))}" --config project.tests_on_re=true "${args[@]:$((subi + 1))}")
   fi
 fi
 

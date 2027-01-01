@@ -37,10 +37,12 @@ actions:
       - run: buck2 build -M none //src/... //third-party/python/...
       # Builds run on RE. Test-RUN actions default to the LOCAL executor (buck2/tpx),
       # so the postgres/duckdb fixtures only run as the runner user unless routed to RE
-      # — green today only because the runner is non-root. --unstable-allow-all-tests-on-re
-      # dispatches the test runs to RE (non-root `buildbuddy` worker) explicitly, so this
-      # no longer depends on the runner's user. (No buckconfig key for it; no result cache.)
-      - run: buck2 test //src/... --unstable-allow-all-tests-on-re
+      # and the runner's disk is too small to materialize every test binary.
+      # `--config project.tests_on_re=true` makes RE the default test profile
+      # (platforms/defs.bzl, toolchains//:remote_test_execution), so test runs go to
+      # the non-root `buildbuddy` workers. (--unstable-allow-all-tests-on-re, used
+      # before, does nothing on the current prelude.)
+      - run: buck2 test --config project.tests_on_re=true //src/...
 
   # On PRs (base = main), build & test only the first-party targets the diff impacts,
   # computed by btd. merge_with_base: false keeps HEAD at the clean PR head (btd diffs
@@ -90,7 +92,7 @@ actions:
           if grep -Eq '^[MAD] (toolchains/|platforms/|prelude$|\.buckconfig|tools/ci/)' changes.txt; then
             echo "=== graph-external change (toolchains/platforms/prelude/buckconfig/ci) — full sweep ==="
             buck2 build -M none //src/... //third-party/python/...
-            buck2 test //src/... --unstable-allow-all-tests-on-re
+            buck2 test --config project.tests_on_re=true //src/...
             exit 0
           fi
 
@@ -151,9 +153,9 @@ actions:
             mapfile -t targets < impacted.txt
             echo "Building/testing: ${targets[*]}"
             buck2 build -M none "${targets[@]}"
-            # --unstable-allow-all-tests-on-re: route test runs to RE so fixtures run
+            # --config project.tests_on_re=true: route test runs to RE so fixtures run
             # as the non-root `buildbuddy` worker, not the runner user. See build-test.
-            buck2 test "${targets[@]}" --unstable-allow-all-tests-on-re
+            buck2 test --config project.tests_on_re=true "${targets[@]}"
           else
             echo "No first-party targets impacted by this diff — nothing to build/test."
           fi

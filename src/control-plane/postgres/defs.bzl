@@ -9,8 +9,7 @@ PG_VERSION = "17.9.0"
 #
 # Fixture tests boot real initdb/postgres processes, which refuse to run as
 # root. buck2/tpx runs the test-RUN action on the LOCAL executor by default (it only
-# dispatches to RE when told, via --unstable-allow-all-tests-on-re — there is no
-# buckconfig key and NO remote test-result cache; tests re-run every invocation). So
+# dispatches to RE when told, via --config project.tests_on_re=true). So
 # WHERE a fixture runs, and whether root rejects it, is decided by the INVOCATION's
 # environment, not by this macro:
 #   - dev machines / the non-root BuildBuddy CI runners: local executor, non-root → pass;

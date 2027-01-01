@@ -56,14 +56,18 @@ avoid.
 
 Separate from build placement. buck2/tpx runs test-*run* actions on the **local
 executor by default** and only dispatches them to RE under
-`--unstable-allow-all-tests-on-re`; there is **no remote test-result cache**, so
-tests re-run on every invocation either way. loom sets no per-target
-`remote_execution` attribute — **placement is an invocation-level choice**:
+`--config project.tests_on_re=true`; there is **no remote test-result cache**, so
+tests re-run on every invocation either way. That key makes RE the default test profile
+(`TESTS_ON_RE` in `platforms/defs.bzl`, applied by
+`toolchains//:remote_test_execution`); the older
+`--unstable-allow-all-tests-on-re` flag does nothing on the current prelude,
+which gives a test with no profile a local-only executor. loom sets no
+per-target `remote_execution` attribute — **placement is an invocation-level choice**:
 
 - **Non-root hosts** (dev machines, the non-root BuildBuddy CI runners): the
   default local run executor is fine, including for hermetic-Postgres fixtures.
 - **Root hosts** (cloud sessions — `initdb`/`postgres` refuse to run as root):
-  pass `--unstable-allow-all-tests-on-re` so test runs go to the RE workers,
+  pass `--config project.tests_on_re=true` so test runs go to the RE workers,
   which execute as the non-root `buildbuddy` user (the platform's `dockerUser`,
   `platforms/defs.bzl`). The cloud buck2 shim (`tools/ci/buck2-proxy-shim.sh`)
   injects the flag for every `buck2 test`; CI passes it explicitly in
@@ -104,7 +108,7 @@ control_plane_postgres`. This failed identically with and without RE, so it is
 fundamental to placing a `rust_test` on a different execution platform than its
 deps; fixing it would mean routing the whole dependency subgraph local, defeating
 RE. Steering only the *run executor* (the retired per-target pin then, the
-invocation-level `--unstable-allow-all-tests-on-re` now) avoids the problem
+invocation-level `--config project.tests_on_re=true` now) avoids the problem
 entirely by never touching the build platform.
 
 ## The CI jobs
@@ -116,8 +120,8 @@ set `BUCK_PREFER_REMOTE: "true"`.
 
 | Action | Trigger | What it runs | Placement |
 | --- | --- | --- | --- |
-| `build-test` | pushes to `main` | `buck2 build -M none //src/...` then `buck2 test //src/... --unstable-allow-all-tests-on-re` | build on RE (no download); test runs on RE (non-root workers, fixtures included) |
-| `affected` | PRs | `//tools:supertd` snapshots the base graph from a persistent `_base` worktree, `//tools:btd` maps the diff to impacted targets, then `buck2 build -M none` + `buck2 test --unstable-allow-all-tests-on-re` on just those | same as above, scoped to impacted targets |
+| `build-test` | pushes to `main` | `buck2 build -M none //src/...` then `buck2 test //src/... --config project.tests_on_re=true` | build on RE (no download); test runs on RE (non-root workers, fixtures included) |
+| `affected` | PRs | `//tools:supertd` snapshots the base graph from a persistent `_base` worktree, `//tools:btd` maps the diff to impacted targets, then `buck2 build -M none` + `buck2 test --config project.tests_on_re=true` on just those | same as above, scoped to impacted targets |
 | `lint` | push + PR | `buck2 run //tools:prek -- run --all-files` (rustfmt, clippy, file hygiene, reindeer-in-sync) | hermetic via buck2 |
 
 Scope is `//src/...` (first-party + their third-party deps). The `//tools`
@@ -137,7 +141,7 @@ for things that must exist locally.
   `local_only`) so the rustc/std dists are not forced local. This took a cached
   build from ~4 GiB down to single-digit MiB.
 - **The CI test job materializes almost nothing.** With
-  `--unstable-allow-all-tests-on-re`, test-run actions execute on the RE
+  `--config project.tests_on_re=true`, test-run actions execute on the RE
   workers, so the runner never downloads the test binaries or the DB tool
   binaries they `exec`.
 - **A *local* fixture run (dev machine, or a deliberate local invocation) pays

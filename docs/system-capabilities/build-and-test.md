@@ -29,7 +29,7 @@ Compute runs on BuildBuddy remote execution. The key capability decision is
 *placement*: builds always go to RE (the RE platform's `dockerUser` is the
 non-root `buildbuddy` user — `platforms/defs.bzl`), while test *runs* land on
 the local executor by default — buck2/tpx only dispatches test-run actions to
-RE under `--unstable-allow-all-tests-on-re`, and there is no remote test-result
+RE under `--config project.tests_on_re=true`, and there is no remote test-result
 cache. Placement is therefore an invocation-level choice, not a per-target
 attribute: non-root dev machines run hermetic-Postgres fixtures locally, and
 root hosts (cloud sessions, where local `initdb` would fail) route test runs to

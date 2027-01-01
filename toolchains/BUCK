@@ -3,7 +3,7 @@ load("@prelude//toolchains:remote_test_execution.bzl", "remote_test_execution_to
 load("@prelude//toolchains:cxx.bzl", "system_cxx_toolchain")
 load("@prelude//toolchains:genrule.bzl", "system_genrule_toolchain")
 load("@prelude//toolchains:python.bzl", "system_python_wheel_toolchain")
-load("@root//platforms:defs.bzl", "REMOTE_ENABLED")
+load("@root//platforms:defs.bzl", "REMOTE_ENABLED", "RE_TEST_PROPS", "TESTS_ON_RE")
 load(":cxx_dist.bzl", "hermetic_cxx_tools", "native_re_cxx_toolchain", "wasm_cxx_toolchain")
 load(":python_dist.bzl", "remote_python_toolchain_no_bytecode")
 load(":rust_dist.bzl", "hermetic_rust_toolchain")
@@ -307,8 +307,15 @@ noop_test_toolchain(
     visibility = ["PUBLIC"],
 )
 
+# Where a test with no `remote_execution` attribute of its own runs. With
+# `project.tests_on_re` (CI, cloud sessions) the default profile sends it to the
+# RE workers; otherwise there is no default and it runs locally. See TESTS_ON_RE
+# in platforms/defs.bzl.
 remote_test_execution_toolchain(
     name = "remote_test_execution",
+    default_profile = "re" if TESTS_ON_RE else None,
+    default_run_as_bundle = False,
+    profiles = {"re": RE_TEST_PROPS},
     visibility = ["PUBLIC"],
 )
 

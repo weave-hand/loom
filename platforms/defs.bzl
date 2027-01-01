@@ -21,7 +21,7 @@ RE_EXECUTION_PROPERTIES = {
 
 # `remote_execution` attr value for tests that must ALWAYS run on RE (the
 # prelude turns it into the test's default executor — no
-# --unstable-allow-all-tests-on-re needed). Today that is every python_test:
+# `project.tests_on_re` needed). Today that is every python_test:
 # the inplace par's shebang bakes the interpreter's absolute path from the
 # par-build action's sandbox (RE), so local test execution cannot work until
 # the prelude bootstrap learns a machine-independent shebang
@@ -41,6 +41,15 @@ def _flag(key):
 # Read when this file loads: config cannot be read later, during analysis.
 REMOTE_ENABLED = _flag("remote_enabled")
 _REMOTE_ONLY = _flag("remote_only")
+
+# Run every test on RE, not just the ones that carry their own
+# `remote_execution` profile. Off by default (a developer's `buck2 test` runs
+# pure-logic tests locally); CI and the cloud buck2 shim pass
+# `--config project.tests_on_re=true`. It becomes the default profile of
+# toolchains//:remote_test_execution -- the only lever: the prelude gives a test
+# with no profile a LOCAL-ONLY executor, so `--unstable-allow-all-tests-on-re`
+# (what this replaced) no longer moves anything.
+TESTS_ON_RE = REMOTE_ENABLED and _flag("tests_on_re")
 
 def _executor_config(arch):
     if REMOTE_ENABLED:
