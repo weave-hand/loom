@@ -2,11 +2,11 @@
 
 use gloo_net::http::Request;
 use loom_ui_core::{
-    AuthError, DatasetDetail, DatasetRow, DatasetRunRow, Diagnostic, PreviewData, QueryResult,
-    RunRow, TransformDefView, TransformSummary, TypeDetail, lineage_closure_path,
-    parse_dataset_detail, parse_dataset_runs, parse_datasets, parse_preview, parse_query_result,
-    parse_runs, parse_server_diagnostics, parse_transform_def, parse_transform_list,
-    parse_type_detail, status_to_error, url,
+    AuthError, DatasetDetail, DatasetRow, DatasetRunRow, Diagnostic, ObjectsPage, PreviewData,
+    QueryResult, RunRow, TransformDefView, TransformSummary, TypeDetail, lineage_closure_path,
+    objects_page_query, parse_dataset_detail, parse_dataset_runs, parse_datasets,
+    parse_objects_page, parse_preview, parse_query_result, parse_runs, parse_server_diagnostics,
+    parse_transform_def, parse_transform_list, parse_type_detail, status_to_error, url,
 };
 use serde_json::Value;
 use wasm_bindgen::JsValue;
@@ -149,6 +149,31 @@ pub async fn fetch_type_detail(
     }
     let body: serde_json::Value = resp.json().await.map_err(|_| FetchError::Network)?;
     Ok(parse_type_detail(&body))
+}
+
+/// GET /objects/{type_name}?limit=&cursor= with the bearer token — one page of a
+/// governed object read. `cursor` continues a previous page (its `next`); `None`
+/// starts at the beginning. Mirrors `fetch_datasets`' error mapping: a 401 fails
+/// closed to `Unauthorized` so the caller logs out, a 403 to `Forbidden` (the type is
+/// not readable by this subject), everything else to `Server`/`Network`.
+pub async fn fetch_objects(
+    base: &str,
+    token: &str,
+    type_name: &str,
+    limit: u32,
+    cursor: Option<&str>,
+) -> Result<ObjectsPage, FetchError> {
+    let query = objects_page_query(limit, cursor);
+    let resp = Request::get(&url(base, &format!("/objects/{type_name}{query}")))
+        .header("Authorization", &format!("Bearer {token}"))
+        .send()
+        .await
+        .map_err(|_| FetchError::Network)?;
+    if resp.status() != 200 {
+        return Err(fetch_status_err(resp.status()));
+    }
+    let body: serde_json::Value = resp.json().await.map_err(|_| FetchError::Network)?;
+    Ok(parse_objects_page(&body))
 }
 
 /// GET /datasets{query} with the bearer token. `query` is a prebuilt query string
