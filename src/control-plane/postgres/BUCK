@@ -1398,7 +1398,8 @@ rust_test(
 # http_archive dependencies (those are needed for actual fixture tests that boot
 # initdb; this test only touches the local filesystem via iceberg's FileIO).
 # remote_execution = "disabled" pins the test-RUN to the local executor, matching
-# the intent of loom_fixture_test (which also keeps fixture tests local).
+# its local-filesystem-only nature (loom_fixture_test, by contrast, runs its
+# tests on RE while remote execution is on).
 rust_test(
     name = "puffin-roundtrip",
     crate = "puffin_roundtrip",

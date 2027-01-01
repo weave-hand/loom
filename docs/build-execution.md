@@ -55,23 +55,32 @@ avoid.
 ### 2. Test-run execution (the test *command*, after it is built)
 
 Separate from build placement. buck2/tpx runs test-*run* actions on the **local
-executor by default** and only dispatches them to RE under
-`--config project.tests_on_re=true`; there is **no remote test-result cache**, so
-tests re-run on every invocation either way. That key makes RE the default test profile
+executor by default**; a test goes to RE when its target carries a
+`remote_execution` profile or the invocation passes
+`--config project.tests_on_re=true`, which makes RE the default test profile
 (`TESTS_ON_RE` in `platforms/defs.bzl`, applied by
-`toolchains//:remote_test_execution`); the older
+`toolchains//:remote_test_execution`). The older
 `--unstable-allow-all-tests-on-re` flag does nothing on the current prelude,
-which gives a test with no profile a local-only executor. loom sets no
-per-target `remote_execution` attribute — **placement is an invocation-level choice**:
+which gives a test with no profile a local-only executor. There is **no remote test-result cache**, so
+tests re-run on every invocation either way.
 
-- **Non-root hosts** (dev machines, the non-root BuildBuddy CI runners): the
-  default local run executor is fine, including for hermetic-Postgres fixtures.
-- **Root hosts** (cloud sessions — `initdb`/`postgres` refuse to run as root):
-  pass `--config project.tests_on_re=true` so test runs go to the RE workers,
-  which execute as the non-root `buildbuddy` user (the platform's `dockerUser`,
-  `platforms/defs.bzl`). The cloud buck2 shim (`tools/ci/buck2-proxy-shim.sh`)
-  injects the flag for every `buck2 test`; CI passes it explicitly in
-  `buildbuddy.yaml`.
+- **Fixture tests are pinned to RE per target while remote execution is on.**
+  `loom_fixture_test` sets `remote_execution = RE_FIXTURE_TEST_PROPS`
+  (`platforms/defs.bzl`). The RE workers run as the non-root `buildbuddy` user
+  (`initdb`/`postgres` refuse root), so a root host such as a cloud session needs
+  no extra flag, and a dev machine no longer boots every fixture's Postgres
+  itself (the cause of the local boot-slot starvation and leaked shared-memory
+  segments).
+- **The profile is `None` — local run — when remote execution is off**
+  (`[project] remote_enabled = false`) **or when `[project] local_fixture_tests
+  = true`** is set (in `.buckconfig.local`, or `--config
+  project.local_fixture_tests=true` for one run), e.g. to debug a fixture
+  locally. This conditional is what makes a per-target profile safe: it never
+  forces RE on an RE-less checkout.
+- **Pure-logic tests** carry no profile and run locally unless the invocation
+  passes `--config project.tests_on_re=true`. CI passes it in `buildbuddy.yaml`
+  and the cloud buck2 shim (`tools/ci/buck2-proxy-shim.sh`) injects it, so there
+  every test runs on RE.
 
 History: the old global `--local-only` ceremony was first replaced by a
 per-target `remote_execution = "disabled"` pin in the fixture macro; that pin
@@ -89,8 +98,7 @@ and mis-wiring — every fixture target, the env lives in one macro:
 injecting the shared fixture `env` block (`POSTGRES_BIN_DIR`,
 `POSTGRES_LD_LIBRARY_PATH` incl. `libxml2`, the boot-throttle
 `LOOM_PG_FIXTURE_SLOT_DIR`, and — with `minio = True` — `MINIO_BIN`) plus the
-test panic-lint allowances. It deliberately sets **no** `remote_execution`
-profile (see axis 2 above). Fixture targets across `src/control-plane/postgres`,
+test panic-lint allowances, and the RE run profile described in axis 2 above. Fixture targets across `src/control-plane/postgres`,
 the services, and the worker use it; pure-logic tests stay plain `rust_test`.
 **A new fixture test must use `loom_fixture_test`** or it runs without the
 fixture env and fails to boot Postgres.
