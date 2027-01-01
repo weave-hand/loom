@@ -7,11 +7,12 @@
 # actions plus prelude submodule init: the runner checks out neither submodules nor
 # the buck2 binary nor the apt packages we need.
 #
-# Mirrors the buck2-install logic in tools/cloud-setup.sh. Keep BUCK2_RELEASE
-# aligned with the prelude submodule pin (see CLAUDE.md / .gitmodules).
+# Mirrors the buck2-install logic in tools/cloud-setup.sh. The buck2 release is
+# read from tools/ci/buck2-release, the single pin (kept aligned with the prelude
+# submodule -- see CLAUDE.md / .gitmodules).
 set -euo pipefail
 
-BUCK2_RELEASE="2026-05-18"   # keep aligned with the prelude submodule pin
+BUCK2_RELEASE="$(tr -d '[:space:]' < "$(dirname "$0")/buck2-release")"
 BUCK2_DIR="$HOME/.cache/loom-buck2/$BUCK2_RELEASE"
 BUCK2_BIN="$BUCK2_DIR/buck2"
 
@@ -54,5 +55,24 @@ git submodule update --init --recursive
 # buck-out while the snapshot restores the buck2 daemon, leaving the daemon pointed
 # at a missing buck-out ("Failed to stat .../buck-out/v2"). Excluding it keeps the
 # warm daemon + cache consistent, which is the point of VM snapshotting. So we do
-# NOT kill the daemon here.
+# NOT kill the daemon here -- except in step 5.
 buck2 --version
+
+# 5. Disk guard. The kept buck-out only grows: a prelude/toolchain bump changes
+#    every action key, so the old outputs become dead weight beside the new ones,
+#    and the runner's small disk then fills mid-test ("No space left on device"
+#    while materializing a test binary -- seen at 99.9% with an 18G buck-out).
+#    `.buckconfig`'s clean_stale only trims outputs unused for three days, too slow
+#    for that. So when the disk is already mostly full, drop buck-out (head and the
+#    `affected` action's _base worktree) and start cold; everything is in the RE
+#    cache, so a cold run re-downloads only what it needs. The daemon is killed
+#    FIRST so it is never left pointing at a missing buck-out.
+used_pct="$(df --output=pcent . | tail -1 | tr -dc '0-9')"
+if [ "${used_pct:-0}" -ge 70 ]; then
+  echo "disk ${used_pct}% used -- clearing buck-out for a cold start"
+  base_dir="${BUILDBUDDY_CI_RUNNER_ROOT_DIR:-$PWD}/_base"
+  buck2 kill || true
+  if [ -d "$base_dir" ]; then ( cd "$base_dir" && buck2 kill ) || true; fi
+  rm -rf buck-out "$base_dir/buck-out"
+  df -h . | tail -1
+fi

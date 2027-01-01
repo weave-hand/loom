@@ -51,13 +51,19 @@
   execution_platforms = root//platforms:default
 
 [project]
+  # On: actions may run on BuildBuddy. Off is `false` (or empty/unset) -- put
+  # `[project] remote_enabled = false` in .buckconfig.local, or pass
+  # `--config project.remote_enabled=false`. Parsed in platforms/defs.bzl.
   remote_enabled = true
   # Exclude the affected-CI job's base-commit checkout (.github/workflows/ci.yml
   # checks the PR base out into _base/) from `root//...`. A .buckconfig change
   # otherwise makes btd validate the whole universe, which descends into that
   # nested copy of the prelude and trips latent errors in its android toolchain
   # test BUCKs. Harmless when _base/ doesn't exist (normal builds).
-  ignore = _base
+  # Also exclude git worktrees kept inside the repository: each is a whole copy
+  # of the project with its own root PACKAGE file, and `//...` fails to parse if
+  # buck2 walks into one. (.watchmanconfig ignores the same directories.)
+  ignore = _base, .claude/worktrees, .worktrees
 
 [buck2]
 digest_algorithms = SHA256
@@ -67,9 +73,19 @@ digest_algorithms = SHA256
   # dir) exhausts fs.inotify.max_user_watches and fails to start. watchman uses
   # a single efficient watch over the tree, so multiple daemons coexist.
   file_watcher = watchman
+  # Delete outputs nothing has used for three days, once a day, while the daemon
+  # is up. Without this buck-out only grows until the disk fills (ENOSPC).
+  # `buck2 clean --stale=3d` does the same on demand.
+  clean_stale_enabled = true
+  clean_stale_artifact_ttl_hours = 72
 
 [buck2_re_client]
   engine_address = remote.buildbuddy.io
   action_cache_address = remote.buildbuddy.io
   cas_address = remote.buildbuddy.io
   http_headers = x-buildbuddy-api-key:$BUILDBUDDY_API_KEY
+  # At most this many actions executing remotely at once. Without a limit a cold
+  # build opens several hundred execution streams in its first seconds, and
+  # BuildBuddy then sometimes drops the connection, which fails every action in
+  # flight (buck2 does not retry).
+  execution_concurrency_limit = 64

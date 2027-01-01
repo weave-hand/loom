@@ -20,11 +20,13 @@ source of confusion.
 Governed by the execution platform's `CommandExecutorConfig`, built in
 `platforms/defs.bzl` from the `project.remote_enabled` buckconfig:
 
-- `project.remote_enabled` set → **limited hybrid**: `local_enabled = True`,
+- `project.remote_enabled` true (`true`/`1`/`yes`) → **limited hybrid**: `local_enabled = True`,
   `remote_enabled = True`, `use_limited_hybrid = not remote_only`. Actions can
   run on BuildBuddy RE (container `rbe-ubuntu24-04`) or locally.
-- unset → **pure local**: `remote_enabled = False`. A secretless, RE-free build
-  (e.g. `buck2 build --config project.remote_enabled= //…`).
+- `false`, empty or unset → **pure local**: `remote_enabled = False`. A
+  secretless, RE-free build (e.g. `buck2 build --config
+  project.remote_enabled=false //…`, or `[project] remote_enabled = false` in
+  `.buckconfig.local`).
 
 Two knobs tune the hybrid case:
 
@@ -33,6 +35,15 @@ Two knobs tune the hybrid case:
 - **`-M none`** (`--materializations=none`) tells buck2 not to download final
   build artifacts to the runner — you only wanted to know it *builds*, not to
   hold the outputs.
+
+**Links run on RE whenever remote execution is on**, for x86_64 as well as
+arm64: `toolchains//:cxx` resolves to `native_re_cxx_toolchain`
+(`toolchains/cxx_dist.bzl`), not the prelude's `system_cxx_toolchain`, which
+forces every link local. A local link materializes all of a binary's rlibs on
+the machine, and on a cold cache (a prelude or toolchain bump invalidates every
+action) hundreds of DataFusion-sized links then run at once — that OOM-killed a
+62 GiB workstation. With remote execution off there is nowhere else to link, so
+the local-linking toolchain is selected instead.
 
 A handful of actions are *pinned local* regardless: genrules labelled `uses_xz`
 (`libxml2`) and the `uses_local_filesystem_abspaths`
@@ -45,14 +56,18 @@ avoid.
 
 Separate from build placement. buck2/tpx runs test-*run* actions on the **local
 executor by default** and only dispatches them to RE under
-`--unstable-allow-all-tests-on-re`; there is **no remote test-result cache**, so
-tests re-run on every invocation either way. loom sets no per-target
-`remote_execution` attribute — **placement is an invocation-level choice**:
+`--config project.tests_on_re=true`; there is **no remote test-result cache**, so
+tests re-run on every invocation either way. That key makes RE the default test profile
+(`TESTS_ON_RE` in `platforms/defs.bzl`, applied by
+`toolchains//:remote_test_execution`); the older
+`--unstable-allow-all-tests-on-re` flag does nothing on the current prelude,
+which gives a test with no profile a local-only executor. loom sets no
+per-target `remote_execution` attribute — **placement is an invocation-level choice**:
 
 - **Non-root hosts** (dev machines, the non-root BuildBuddy CI runners): the
   default local run executor is fine, including for hermetic-Postgres fixtures.
 - **Root hosts** (cloud sessions — `initdb`/`postgres` refuse to run as root):
-  pass `--unstable-allow-all-tests-on-re` so test runs go to the RE workers,
+  pass `--config project.tests_on_re=true` so test runs go to the RE workers,
   which execute as the non-root `buildbuddy` user (the platform's `dockerUser`,
   `platforms/defs.bzl`). The cloud buck2 shim (`tools/ci/buck2-proxy-shim.sh`)
   injects the flag for every `buck2 test`; CI passes it explicitly in
@@ -93,20 +108,20 @@ control_plane_postgres`. This failed identically with and without RE, so it is
 fundamental to placing a `rust_test` on a different execution platform than its
 deps; fixing it would mean routing the whole dependency subgraph local, defeating
 RE. Steering only the *run executor* (the retired per-target pin then, the
-invocation-level `--unstable-allow-all-tests-on-re` now) avoids the problem
+invocation-level `--config project.tests_on_re=true` now) avoids the problem
 entirely by never touching the build platform.
 
 ## The CI jobs
 
 BuildBuddy Workflows, `buildbuddy.yaml`. Each action's first step is the shared
 `tools/ci/buildbuddy-setup.sh`, which installs the pinned buck2 release
-(`BUCK2_RELEASE`, kept aligned with the vendored prelude submodule); the actions
+(`tools/ci/buck2-release`, kept aligned with the vendored prelude submodule); the actions
 set `BUCK_PREFER_REMOTE: "true"`.
 
 | Action | Trigger | What it runs | Placement |
 | --- | --- | --- | --- |
-| `build-test` | pushes to `main` | `buck2 build -M none //src/...` then `buck2 test //src/... --unstable-allow-all-tests-on-re` | build on RE (no download); test runs on RE (non-root workers, fixtures included) |
-| `affected` | PRs | `//tools:supertd` snapshots the base graph from a persistent `_base` worktree, `//tools:btd` maps the diff to impacted targets, then `buck2 build -M none` + `buck2 test --unstable-allow-all-tests-on-re` on just those | same as above, scoped to impacted targets |
+| `build-test` | pushes to `main` | `buck2 build -M none //src/...` then `buck2 test //src/... --config project.tests_on_re=true` | build on RE (no download); test runs on RE (non-root workers, fixtures included) |
+| `affected` | PRs | `//tools:supertd` snapshots the base graph from a persistent `_base` worktree, `//tools:btd` maps the diff to impacted targets, then `buck2 build -M none` + `buck2 test --config project.tests_on_re=true` on just those | same as above, scoped to impacted targets |
 | `lint` | push + PR | `buck2 run //tools:prek -- run --all-files` (rustfmt, clippy, file hygiene, reindeer-in-sync) | hermetic via buck2 |
 
 Scope is `//src/...` (first-party + their third-party deps). The `//tools`
@@ -126,7 +141,7 @@ for things that must exist locally.
   `local_only`) so the rustc/std dists are not forced local. This took a cached
   build from ~4 GiB down to single-digit MiB.
 - **The CI test job materializes almost nothing.** With
-  `--unstable-allow-all-tests-on-re`, test-run actions execute on the RE
+  `--config project.tests_on_re=true`, test-run actions execute on the RE
   workers, so the runner never downloads the test binaries or the DB tool
   binaries they `exec`.
 - **A *local* fixture run (dev machine, or a deliberate local invocation) pays
@@ -197,6 +212,6 @@ So cloud routines follow CI's discipline, applied per-invocation:
 - New `local_only` / `uses_local_*` actions stay **off the common build path**, or
   every CI run pays to materialize their inputs.
 - New fixture-backed tests use **`loom_fixture_test`**, never a bare `rust_test`.
-- `BUCK2_RELEASE` and the vendored prelude submodule are bumped **together**.
+- `tools/ci/buck2-release` and the vendored prelude submodule are bumped **together**.
 - In a cloud routine, build with **`-M none`** and **scope** tests — a bare
   whole-tree `buck2 build`/`test //src/...` ENOSPCs the ~38 GiB container.

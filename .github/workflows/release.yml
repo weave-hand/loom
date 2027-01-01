@@ -31,7 +31,6 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  BUCK2_RELEASE: "2026-05-18"
   BUCK_PREFER_REMOTE: "true"
   REGISTRY: ghcr.io
   INGEST_IMAGE: ghcr.io/weave-hand/loom-ingest
@@ -70,8 +69,6 @@ jobs:
 
       - name: Set up buck2
         uses: ./.github/actions/setup-buck2
-        with:
-          release: ${{ env.BUCK2_RELEASE }}
 
       - name: Log in to ghcr
         env:
@@ -147,8 +144,6 @@ jobs:
 
       - name: Set up buck2
         uses: ./.github/actions/setup-buck2
-        with:
-          release: ${{ env.BUCK2_RELEASE }}
 
       - name: Log in to ghcr
         env:

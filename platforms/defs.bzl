@@ -21,7 +21,7 @@ RE_EXECUTION_PROPERTIES = {
 
 # `remote_execution` attr value for tests that must ALWAYS run on RE (the
 # prelude turns it into the test's default executor — no
-# --unstable-allow-all-tests-on-re needed). Today that is every python_test:
+# `project.tests_on_re` needed). Today that is every python_test:
 # the inplace par's shebang bakes the interpreter's absolute path from the
 # par-build action's sandbox (RE), so local test execution cannot work until
 # the prelude bootstrap learns a machine-independent shebang
@@ -33,9 +33,26 @@ RE_TEST_PROPS = {
     "use_case": "buck2-default",
 }
 
+def _flag(key):
+    # A config value is text, so "false" must not count as on. Unset and empty
+    # (`--config project.remote_enabled=`) are off too.
+    return (read_root_config("project", key, "") or "").lower() in ("true", "1", "yes")
+
+# Read when this file loads: config cannot be read later, during analysis.
+REMOTE_ENABLED = _flag("remote_enabled")
+_REMOTE_ONLY = _flag("remote_only")
+
+# Run every test on RE, not just the ones that carry their own
+# `remote_execution` profile. Off by default (a developer's `buck2 test` runs
+# pure-logic tests locally); CI and the cloud buck2 shim pass
+# `--config project.tests_on_re=true`. It becomes the default profile of
+# toolchains//:remote_test_execution -- the only lever: the prelude gives a test
+# with no profile a LOCAL-ONLY executor, so `--unstable-allow-all-tests-on-re`
+# (what this replaced) no longer moves anything.
+TESTS_ON_RE = REMOTE_ENABLED and _flag("tests_on_re")
+
 def _executor_config(arch):
-    if read_root_config("project", "remote_enabled", None):
-        remote_only = read_root_config("project", "remote_only", None)
+    if REMOTE_ENABLED:
 
         # BuildBuddy executor selection: arm64 is served by self-hosted executors
         # in the default pool; amd64 is the managed pool. Add `Arch` to the shared
@@ -46,7 +63,7 @@ def _executor_config(arch):
         return CommandExecutorConfig(
             local_enabled = True,
             remote_enabled = True,
-            use_limited_hybrid = not remote_only,
+            use_limited_hybrid = not _REMOTE_ONLY,
             remote_execution_properties = props,
             remote_execution_use_case = "buck2-default",
             remote_output_paths = "output_paths",

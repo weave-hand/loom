@@ -3,6 +3,7 @@ load("@prelude//toolchains:remote_test_execution.bzl", "remote_test_execution_to
 load("@prelude//toolchains:cxx.bzl", "system_cxx_toolchain")
 load("@prelude//toolchains:genrule.bzl", "system_genrule_toolchain")
 load("@prelude//toolchains:python.bzl", "system_python_wheel_toolchain")
+load("@root//platforms:defs.bzl", "REMOTE_ENABLED", "RE_TEST_PROPS", "TESTS_ON_RE")
 load(":cxx_dist.bzl", "hermetic_cxx_tools", "native_re_cxx_toolchain", "wasm_cxx_toolchain")
 load(":python_dist.bzl", "remote_python_toolchain_no_bytecode")
 load(":rust_dist.bzl", "hermetic_rust_toolchain")
@@ -220,6 +221,10 @@ wasm_cxx_toolchain(
 native_re_cxx_toolchain(
     name = "cxx-native-re",
     cxx_tools_info = ":cxx-tools",
+    platform_name = select({
+        "prelude//cpu/constraints:arm64": "aarch64",
+        "DEFAULT": "x86_64",
+    }),
     visibility = ["PUBLIC"],
 )
 
@@ -229,9 +234,15 @@ toolchain_alias(
         "root//platforms/constraints:wasm32": ":cxx-wasm",
         # arm64 native build links on the arm64 RE worker (prelude
         # system_cxx_toolchain forces local links, which can't run arm64 from an
-        # x86 host). x86_64 keeps the unchanged local-linking system toolchain.
+        # x86 host).
         "prelude//cpu/constraints:arm64": ":cxx-native-re",
-        "DEFAULT": ":cxx-native",
+        # x86_64 links on RE too whenever remote execution is on. Linking
+        # locally means every binary's inputs are materialized on the dev
+        # machine and, on a cold cache (e.g. after a prelude bump), hundreds of
+        # DataFusion-sized links run at once -- which has OOM-killed a 62 GiB
+        # workstation. With RE off there is no remote to link on, so the
+        # prelude's local-linking toolchain is used.
+        "DEFAULT": ":cxx-native-re" if REMOTE_ENABLED else ":cxx-native",
     }),
     visibility = ["PUBLIC"],
 )
@@ -296,8 +307,15 @@ noop_test_toolchain(
     visibility = ["PUBLIC"],
 )
 
+# Where a test with no `remote_execution` attribute of its own runs. With
+# `project.tests_on_re` (CI, cloud sessions) the default profile sends it to the
+# RE workers; otherwise there is no default and it runs locally. See TESTS_ON_RE
+# in platforms/defs.bzl.
 remote_test_execution_toolchain(
     name = "remote_test_execution",
+    default_profile = "re" if TESTS_ON_RE else None,
+    default_run_as_bundle = False,
+    profiles = {"re": RE_TEST_PROPS},
     visibility = ["PUBLIC"],
 )
 

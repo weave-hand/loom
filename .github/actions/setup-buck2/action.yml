@@ -1,16 +1,17 @@
 name: Set up buck2
 description: >
-  Install a pinned buck2 release, cached by version. Keep the release aligned
-  with the vendored prelude submodule (see CLAUDE.md / .gitmodules).
-
-inputs:
-  release:
-    description: buck2 release tag to install (e.g. "2026-05-18").
-    required: true
+  Install the buck2 release pinned in tools/ci/buck2-release, cached by version.
+  Keep that pin aligned with the vendored prelude submodule (see CLAUDE.md /
+  .gitmodules).
 
 runs:
   using: composite
   steps:
+    - name: Read the pinned buck2 release
+      id: pin
+      shell: bash
+      run: echo "release=$(tr -d '[:space:]' < tools/ci/buck2-release)" >> "$GITHUB_OUTPUT"
+
     # Cache the decompressed binary, keyed on the release tag — stable across
     # runs, so after the first run this is a hit (no download/decompress).
     - name: Cache buck2
@@ -18,7 +19,7 @@ runs:
       uses: actions/cache@v4
       with:
         path: ~/buck2-bin
-        key: buck2-${{ inputs.release }}-x86_64-linux
+        key: buck2-${{ steps.pin.outputs.release }}-x86_64-linux
 
     - name: Download buck2 (cache miss only)
       if: steps.cache.outputs.cache-hit != 'true'
@@ -26,7 +27,7 @@ runs:
       run: |
         set -euo pipefail
         mkdir -p ~/buck2-bin
-        url="https://github.com/facebook/buck2/releases/download/${{ inputs.release }}/buck2-x86_64-unknown-linux-gnu.zst"
+        url="https://github.com/facebook/buck2/releases/download/${{ steps.pin.outputs.release }}/buck2-x86_64-unknown-linux-gnu.zst"
         curl -fsSL "$url" -o /tmp/buck2.zst
         zstd -d /tmp/buck2.zst -o ~/buck2-bin/buck2
         chmod +x ~/buck2-bin/buck2

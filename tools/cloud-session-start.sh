@@ -83,7 +83,7 @@ fi
 # authoritative fix for the "head issue"; (b) defaults BUCK_PREFER_REMOTE=true so hybrid
 # actions keep their inputs on RE (bounding local disk in the ~38 GiB container) even for
 # tool-call `buck2` invocations that skip ~/.bashrc; and (c) injects
-# --unstable-allow-all-tests-on-re for `buck2 test`, so fixture test RUNS go to RE
+# --config project.tests_on_re=true for `buck2 test`, so fixture test RUNS go to RE
 # (non-root `buildbuddy`) instead of the local executor, which here is root and would
 # fail their initdb. Idempotent copy.
 SHIM_SRC="$REPO/tools/ci/buck2-proxy-shim.sh"

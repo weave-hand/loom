@@ -2,6 +2,8 @@
 
 load(
     "@prelude//cxx:cxx_toolchain_types.bzl",
+    "AsCompilerInfo",
+    "AsmCompilerInfo",
     "BinaryUtilitiesInfo",
     "CCompilerInfo",
     "CvtresCompilerInfo",
@@ -10,6 +12,7 @@ load(
     "CxxPlatformInfo",
     "CxxToolchainInfo",
     "DepTrackingMode",
+    "HeaderMode",
     "LinkerInfo",
     "LinkerType",
     "PicBehavior",
@@ -17,10 +20,8 @@ load(
     "RuntimeDependencyHandling",
     "ShlibInterfacesMode",
 )
-load("@prelude//cxx:headers.bzl", "HeaderMode")
 load("@prelude//cxx:linker.bzl", "is_pdb_generated")
-load("@prelude//linking:link_info.bzl", "LinkStyle")
-load("@prelude//linking:lto.bzl", "LtoMode")
+load("@prelude//linking:types.bzl", "LinkStyle", "LtoMode")
 load("@prelude//toolchains:cxx.bzl", "CxxToolsInfo")
 
 def _hermetic_cxx_tools_impl(ctx: AnalysisContext) -> list[Provider]:
@@ -125,7 +126,6 @@ def _wasm_cxx_toolchain_impl(ctx: AnalysisContext) -> list[Provider]:
                 ranlib = RunInfo(args = [cmd_args(llvm, format = "{}/bin/llvm-ranlib")]),
                 strip = RunInfo(args = [cmd_args(llvm, format = "{}/bin/llvm-strip")]),
                 dwp = None,
-                bolt_msdk = None,
             ),
             cxx_compiler_info = CxxCompilerInfo(
                 compiler = clangxx,
@@ -139,11 +139,11 @@ def _wasm_cxx_toolchain_impl(ctx: AnalysisContext) -> list[Provider]:
                 compiler_flags = [],
                 compiler_type = "clang",
             ),
-            as_compiler_info = CCompilerInfo(
+            as_compiler_info = AsCompilerInfo(
                 compiler = clang,
                 compiler_type = "clang",
             ),
-            asm_compiler_info = CCompilerInfo(
+            asm_compiler_info = AsmCompilerInfo(
                 compiler = clang,
                 compiler_type = "clang",
             ),
@@ -252,7 +252,6 @@ def _native_re_cxx_toolchain_impl(ctx: AnalysisContext) -> list[Provider]:
                 ranlib = RunInfo(args = ["ranlib"]),
                 strip = RunInfo(args = ["strip"]),
                 dwp = None,
-                bolt_msdk = None,
             ),
             cxx_compiler_info = CxxCompilerInfo(
                 compiler = run(tools.cxx_compiler),
@@ -266,11 +265,11 @@ def _native_re_cxx_toolchain_impl(ctx: AnalysisContext) -> list[Provider]:
                 compiler_flags = [],
                 compiler_type = tools.compiler_type,
             ),
-            as_compiler_info = CCompilerInfo(
+            as_compiler_info = AsCompilerInfo(
                 compiler = run(tools.compiler),
                 compiler_type = tools.compiler_type,
             ),
-            asm_compiler_info = CCompilerInfo(
+            asm_compiler_info = AsmCompilerInfo(
                 compiler = run(tools.asm_compiler),
                 compiler_type = tools.asm_compiler_type,
             ),
@@ -293,7 +292,7 @@ def _native_re_cxx_toolchain_impl(ctx: AnalysisContext) -> list[Provider]:
             use_dep_files = True,
             runtime_dependency_handling = RuntimeDependencyHandling("no_symlink"),
         ),
-        CxxPlatformInfo(name = "aarch64"),
+        CxxPlatformInfo(name = ctx.attrs.platform_name),
     ]
 
 native_re_cxx_toolchain = rule(
@@ -304,6 +303,7 @@ native_re_cxx_toolchain = rule(
         # platform (the arm64 RE worker). The wrapped hermetic_cxx_tools' llvm_dist
         # select then resolves in the exec (arm64) configuration → aarch64 clang.
         "cxx_tools_info": attrs.exec_dep(providers = [CxxToolsInfo]),
+        "platform_name": attrs.string(),
         "internal_tools": attrs.default_only(attrs.exec_dep(
             providers = [CxxInternalTools],
             default = "prelude//cxx/tools:internal_tools",
