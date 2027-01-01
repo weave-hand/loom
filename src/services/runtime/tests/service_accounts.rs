@@ -34,21 +34,11 @@ async fn session_for(cp: &MemoryControlPlane, subject: &str, token: &str) {
     .unwrap();
 }
 
-/// Seed a session for `subject` AND grant it the reserved `admin` role — the
-/// gate `service_account_routes` now checks (`ADMIN_ROLE`), mirroring
-/// `crate::admin::require_admin`.
-async fn admin_session_for(cp: &MemoryControlPlane, subject: &str, token: &str) {
-    session_for(cp, subject, token).await;
-    let sid = SubjectId(subject.into());
-    cp.define_subject(&sid).await.unwrap();
-    let role = RoleId(ADMIN_ROLE.to_string());
-    cp.define_role(&role).await.unwrap();
-    cp.assign_role(&sid, &role).await.unwrap();
-}
-
 /// Seed an admin session whose expiry is computed from `expires_at` instead of
 /// wall-clock `now` — for tests that run on an injected clock, so the whole
-/// test has one time source.
+/// test has one time source. Grants the reserved `admin` role — the gate
+/// `service_account_routes` now checks (`ADMIN_ROLE`), mirroring
+/// `crate::admin::require_admin`.
 async fn admin_session_at(
     cp: &MemoryControlPlane,
     subject: &str,
@@ -63,6 +53,18 @@ async fn admin_session_at(
     let role = RoleId(ADMIN_ROLE.to_string());
     cp.define_role(&role).await.unwrap();
     cp.assign_role(&sid, &role).await.unwrap();
+}
+
+/// The wall-clock variant of `admin_session_at`: seeds an admin session
+/// expiring one hour from real `now`.
+async fn admin_session_for(cp: &MemoryControlPlane, subject: &str, token: &str) {
+    admin_session_at(
+        cp,
+        subject,
+        token,
+        OffsetDateTime::now_utc() + time::Duration::hours(1),
+    )
+    .await;
 }
 
 fn app(cp: Arc<MemoryControlPlane>) -> Router {
