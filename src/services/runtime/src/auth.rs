@@ -34,10 +34,13 @@ pub struct AuthState {
     pub auth: Arc<dyn Auth + Send + Sync>,
     pub session_ttl: Duration,
     pub lockout: LockoutPolicy,
+    /// Time source for every auth-surface deadline check. `SystemClock` in
+    /// production; tests swap in a `TestClock` via [`AuthState::with_clock`].
+    pub clock: Arc<dyn crate::Clock + Send + Sync>,
 }
 
 impl AuthState {
-    /// Build the auth state for a service's routers.
+    /// Build the auth state for a service's routers, on the system clock.
     #[must_use]
     pub fn new(
         auth: Arc<dyn Auth + Send + Sync>,
@@ -48,7 +51,16 @@ impl AuthState {
             auth,
             session_ttl,
             lockout,
+            clock: Arc::new(crate::SystemClock),
         }
+    }
+
+    /// Replace the time source. Tests only — production never moves off
+    /// `SystemClock`.
+    #[must_use]
+    pub fn with_clock(mut self, clock: Arc<dyn crate::Clock + Send + Sync>) -> Self {
+        self.clock = clock;
+        self
     }
 }
 
@@ -182,7 +194,7 @@ struct LoginResp {
     tag = "auth",
 )]
 async fn login(State(st): State<AuthState>, axum::Json(req): axum::Json<LoginReq>) -> Response {
-    let now = OffsetDateTime::now_utc();
+    let now = st.clock.now();
     let cred = match st.auth.find_password_credential(&req.username).await {
         Ok(Some(c)) => c,
         // Unknown or disabled user: burn comparable time, then the same 401.
