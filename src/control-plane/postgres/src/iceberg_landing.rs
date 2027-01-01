@@ -726,8 +726,9 @@ pub(crate) fn augment_with_framing(
 ///
 /// `pub(crate)` for [`crate::iceberg_flush::flush_table`]'s CDC branch, which loads the base
 /// AND the `__changelog` table and coerces against both — the same exposure, twice, at a
-/// site neither Parquet landing path covers (a refused CDC declare leaves an orphan
-/// changelog table behind, which a later declaration's create-if-absent adopts).
+/// site neither Parquet landing path covers. The changelog's name is computed
+/// ([`changelog_table_ref`]), so its create-if-absent adopts whatever already exists under
+/// it, framed or not.
 pub(crate) fn assert_physical_schema_agrees(
     table: &TableRef,
     ice_arrow: &Schema,

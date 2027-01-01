@@ -287,15 +287,19 @@ async fn a_batch_land_direct_at_a_cdc_changelog_table_is_refused() {
 /// same framed `full_columns` view — so it carries Task 4's exposure twice over, at a site
 /// neither Parquet landing guard covers.
 ///
-/// The arrangement is the one the tree itself documents as reachable: the changelog's
-/// Iceberg metadata is created BEFORE the mode claim (`iceberg_landing.rs`'s comment calls
-/// it "the one piece of physical work the claim does NOT gate"), so a refused CDC declare
-/// leaves an orphan `<base>__changelog` behind. A later legitimate CDC table adopts that
-/// orphan — `ensure_iceberg_table` is create-if-absent and no-ops on it — and every flush
-/// then coerces the full change feed down to the orphan's field list, silently DROPPING
-/// `loom_change_kind`/`loom_bucket`/`loom_offset` from the durable changelog while the
-/// offsets stay allocated and end-capped. Must be refused with the same
-/// `physical schema disagrees:` prefix instead.
+/// The arrangement is the generic one Task 4's guard exists for, applied to the changelog:
+/// `ensure_iceberg_table` is create-if-absent and no-ops on an EXISTING table, and the
+/// changelog's name is COMPUTED (`changelog_table_ref`), not reserved — so a CDC declaration
+/// adopts whatever already sits under that name, framed or not. This test plants an unframed
+/// table there directly, because the mechanism (adoption), not any one producer, is what the
+/// guard has to cover. Every flush then coerces the full change feed down to the adopted
+/// field list, silently DROPPING `loom_change_kind`/`loom_bucket`/`loom_offset` from the
+/// durable changelog while the offsets stay allocated and end-capped. Must be refused with
+/// the same `physical schema disagrees:` prefix instead.
+///
+/// NOT reachable via a refused CDC declare, despite that create preceding the mode claim:
+/// `land_cdc` creates the changelog with `include_framing: true` hardcoded, so such an
+/// orphan is always already correct — exactly as `iceberg_landing.rs`'s note says.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cdc_flush_into_an_unframed_changelog_is_refused() {
     let fx = PgFixture::shared();
@@ -303,9 +307,10 @@ async fn a_cdc_flush_into_an_unframed_changelog_is_refused() {
     let table = table_ref();
     let clog = changelog_table_ref(&table);
 
-    // Plant the orphan changelog with ONLY the user column — the silent-drop direction,
-    // the one that commits bad data rather than erroring. Planted before the declaration
-    // so every later create-if-absent (the declaration's and the flush's) no-ops onto it.
+    // Plant an unframed table under the computed changelog name, with ONLY the user column
+    // — the silent-drop direction, the one that commits bad data rather than erroring.
+    // Planted before the declaration so every later create-if-absent (the declaration's and
+    // the flush's) no-ops onto it, which is the adoption this guard has to survive.
     create_iceberg_table(&catalog, &clog, &columns()).await;
 
     // Declare `s.t` CDC keyed on `id`, exactly as `stream_cdc_dual_flush.rs` does:

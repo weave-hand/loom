@@ -304,15 +304,21 @@ async fn flush_locked_cdc(
                 .map_err(backend)?,
         );
         // Both loaded tables must physically agree with `full_columns` BEFORE either coerce:
-        // `ensure_iceberg_table` above is create-if-absent and no-ops on an existing table,
+        // `ensure_iceberg_table` above is create-if-absent and no-ops on an EXISTING table,
         // so neither load can assume the table it got was created with this flush's framing.
-        // A changelog table orphaned by a refused CDC declare (its Iceberg metadata is
-        // created BEFORE the mode claim — see `iceberg_landing`'s note, the one piece of
-        // physical work the claim does not gate) is adopted here, and `coerce_batch_to_ice`
-        // would then silently DROP the framing columns from the durable change feed (too
-        // few fields) or PANIC indexing past the batch (too many). Inside the retry loop,
-        // next to the arrow derivation: a lost CAS reloads both tables, so a reload must be
-        // re-checked rather than trusted from before the loop.
+        // The changelog's name is COMPUTED (`changelog_table_ref`), not reserved, so the
+        // create-if-absent adopts whatever already sits under it — including a bare or
+        // unframed table some other path left there (`iceberg_control_plane`'s held-tx
+        // create and `write_steps`' pre-tx create each leave a bare table behind when their
+        // tx rolls back). Unchecked, `coerce_batch_to_ice` iterates the ICEBERG field list:
+        // too few fields silently DROP the framing columns from the durable change feed, too
+        // many PANIC indexing past the batch. Inside the retry loop, next to the arrow
+        // derivation: a lost CAS reloads both tables, so a reload must be re-checked rather
+        // than trusted from before the loop.
+        //
+        // (A CDC declare refused by the mode claim is NOT such a producer: `land_cdc`
+        // creates the changelog with framing hardcoded on, so that orphan is already
+        // correct — see the note at its create site in `iceberg_landing`.)
         assert_physical_schema_agrees(table, &base_arrow, &full_columns)?;
         assert_physical_schema_agrees(&clog_ref, &clog_arrow, &full_columns)?;
 
