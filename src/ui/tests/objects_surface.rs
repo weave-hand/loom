@@ -148,6 +148,16 @@ fn the_list_pane_reports_every_state() {
 }
 
 #[test]
+fn rows_from_a_previous_type_are_not_shown_once_the_selection_is_gone() {
+    // Leaving the surface clears the selection; a page that was already loaded (or
+    // one whose response lands late) must not render as a table belonging to nothing.
+    assert_eq!(
+        objects_list_state(false, false, None, 50),
+        ObjectsListState::NoType
+    );
+}
+
+#[test]
 fn loaded_rows_are_never_replaced_by_a_load_more_failure_or_spinner() {
     // The whole point of accumulating pages: a failed or in-flight `Load more` must
     // not blank the table the user already has.

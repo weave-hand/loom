@@ -665,6 +665,10 @@ fn workspace(props: &WorkspaceProps) -> Html {
         let on_logout = props.on_logout.clone();
         use_effect_with(objects_sel.clone(), move |sel| {
             obj_page.set(ObjectsPage::default());
+            // Any page still in flight for the previous type is now stale — including
+            // when the new dep is `None` (the user left the surface), where there is no
+            // fresh spawn to bump the generation for us.
+            obj_gen.borrow_mut().bump();
             let Some(ty) = sel.clone() else {
                 obj_status.set(LoadStatus::Idle);
                 return;

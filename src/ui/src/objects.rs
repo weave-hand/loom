@@ -156,10 +156,11 @@ pub enum ObjectsListState {
     Rows,
 }
 
-/// Decide what the list pane shows. **Loaded rows win over everything**: once a page
-/// has arrived, a later `Load more` that is in flight or has failed must not blank
-/// the table the user already has — that state is reported by [`objects_footer`]
-/// underneath it instead.
+/// Decide what the list pane shows. `NoType` wins first — rows left over from a
+/// previously selected type belong to nothing once the selection is gone. After that,
+/// **loaded rows win**: once a page has arrived, a later `Load more` that is in flight
+/// or has failed must not blank the table the user already has — that state is
+/// reported by [`objects_footer`] underneath it instead.
 #[must_use]
 pub fn objects_list_state(
     has_type: bool,
@@ -167,10 +168,10 @@ pub fn objects_list_state(
     error: Option<&str>,
     row_count: usize,
 ) -> ObjectsListState {
-    if row_count > 0 {
-        ObjectsListState::Rows
-    } else if !has_type {
+    if !has_type {
         ObjectsListState::NoType
+    } else if row_count > 0 {
+        ObjectsListState::Rows
     } else if let Some(e) = error {
         ObjectsListState::Error(e.to_string())
     } else if loading {
