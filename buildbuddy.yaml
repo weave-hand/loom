@@ -293,3 +293,76 @@ actions:
             buck2 run deploy//chart:chart.push
             echo "published chart $cv (appVersion sha-$short) to $CHART_OCI"
           fi
+
+  # Dev-image preview on every PR commit: the four service images + the chart,
+  # tagged as SemVer prereleases (0.0.0-pr<N>.sha<short>, sorting below releases)
+  # plus a moving pr-<N>. Ported from the release.yml `dev-image` job: the same
+  # pushes took ~2 minutes on a fresh GitHub runner and take seconds here, on a warm
+  # runner beside the cache.
+  #
+  # Credentials: the same GITHUB_TOKEN org secret as publish-images. Secrets are only
+  # exposed to trusted runs, so a fork PR gets none and is skipped (as it was on
+  # GitHub Actions, where fork PRs got a read-only token).
+  - name: dev-image
+    triggers:
+      pull_request:
+        branches: [main]
+        # HEAD stays the PR head commit, so the sha in the tag names what was built.
+        merge_with_base: false
+    os: linux
+    arch: amd64
+    container_image: ubuntu-24.04
+    git_clean_exclude: ["buck-out"]
+    env:
+      BUCK_PREFER_REMOTE: "true"
+      CHART_OCI: ghcr.io/weave-hand/charts/loom
+    steps:
+      - run: ./tools/ci/buildbuddy-setup.sh
+      - run: |
+          set -euo pipefail
+          if [ -z "${GITHUB_TOKEN:-}" ]; then
+            echo "GITHUB_TOKEN is not available to this run (untrusted/fork PR) — skipping dev images."
+            exit 0
+          fi
+          user="${GHCR_USER:-weave-hand}"
+          sha="$(git rev-parse HEAD)"
+          short="${sha:0:7}"
+
+          # The PR number. BuildBuddy documents no variable for it, so take one if
+          # the runner happens to set it and otherwise ask GitHub which open PR has
+          # this commit as its head (the repository is public; no token needed).
+          pr="${GIT_PR_NUMBER:-}"
+          if [ -z "$pr" ]; then
+            pr="$(curl -fsSL -H 'Accept: application/vnd.github+json' \
+              "https://api.github.com/repos/weave-hand/loom/commits/$sha/pulls" \
+              | jq -r --arg sha "$sha" '[.[] | select(.state == "open" and .head.sha == $sha)][0].number // empty')"
+          fi
+          if ! [[ "$pr" =~ ^[0-9]+$ ]]; then
+            echo "could not determine the PR number for $sha" >&2
+            exit 1
+          fi
+
+          # `sha` prefix keeps the identifier alphanumeric — an all-digit short SHA
+          # with a leading zero would be an invalid SemVer numeric identifier.
+          dev="0.0.0-pr${pr}.sha${short}"
+          moving="pr-${pr}"
+
+          printf '%s' "$GITHUB_TOKEN" | buck2 run deploy//buck2/bin:crane -- auth login ghcr.io -u "$user" --password-stdin
+          printf '%s' "$GITHUB_TOKEN" | buck2 run deploy//buck2/bin:helm  -- registry login ghcr.io -u "$user" --password-stdin
+
+          buck2 run deploy//images/ingest:image.push    -- "$dev" "$moving"
+          buck2 run deploy//images/query-api:image.push -- "$dev" "$moving"
+          buck2 run deploy//images/engine:image.push    -- "$dev" "$moving"
+          buck2 run deploy//images/worker:image.push    -- "$dev" "$moving"
+
+          # Chart stamped to the dev version, digest-pinned to the dev images.
+          sed -i -E "s/^version:.*/version: $dev/; s/^appVersion:.*/appVersion: \"$dev\"/" \
+            deploy/chart/chart/Chart.yaml
+          buck2 run deploy//chart:chart.push
+          git checkout -- deploy/chart/chart/Chart.yaml
+
+          echo "=== loom dev images (PR #${pr}) ==="
+          for image in ingest query-api engine worker; do
+            echo "ghcr.io/weave-hand/loom-${image}:${dev} (also :${moving})"
+          done
+          echo "chart oci://${CHART_OCI%/loom}/loom:${dev}"

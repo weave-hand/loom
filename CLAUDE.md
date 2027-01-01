@@ -150,9 +150,11 @@ submodule init) is near-instant on warm runs. **Prerequisite:** an org secret na
 reads `$BUILDBUDDY_API_KEY`, which the runner does not otherwise expose to buck2.
 
 (The previous GitHub Actions *CI* workflow `ci.yml` and the `install-bsdtar` composite
-action were removed once the BuildBuddy workflow was proven green. `release.yml` — image
-and Helm publishing — and `claude.yml` (the Claude bot) remain on GitHub Actions, so
-`setup-buck2` stays.)
+action were removed once the BuildBuddy workflow was proven green. `release.yml` — now only
+the manual versioned release (`workflow_dispatch`) — and `claude.yml` (the Claude bot)
+remain on GitHub Actions, so `setup-buck2` stays. Main-push publishing
+(`publish-images`, `publish-wheel`) and the per-PR dev images (`dev-image`) are
+BuildBuddy actions.)
 
 For the *execution model* behind these actions — RE-vs-local placement, fixture-test local routing, and the materialization cost model (incl. why we don't cache buck-out) — see **`docs/build-execution.md`**. The three actions run, respectively:
 - **`build-test`** (pushes to `main` only) — full `buck2 build //src/...` + `buck2 test //src/...`; `main` must always be fully green.
