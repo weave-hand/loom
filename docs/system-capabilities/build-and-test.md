@@ -10,7 +10,7 @@ test estate provides, why each piece is shaped the way it is, and where the know
 gaps are. Design docs live in git history; planning history in the GitHub
 issue tracker (labels `roadmap`, `idea`, `bug`).
 
-_As of 1f831467._
+_As of ab469be1._
 
 ## Hermetic build, toolchains, and remote execution
 
@@ -141,6 +141,18 @@ design (flush-threshold tuning and real-runtime-connect divergence,
 respectively) (#595). The `#[traced_test]`/`logs_contain` error-path-logging
 standard — assert the logged fault content, not just the HTTP status — is now
 recorded in CLAUDE.md's Testing section.
+
+**Deterministic clock injection.** `service_runtime` exposes a `Clock` seam
+(`SystemClock` in production, an `Arc`-shared `TestClock` with `set`/`advance`
+for tests, clones sharing one frozen instant) that `AuthState` carries and is
+built through via `AuthState::new` (with a test-only `AuthState::with_clock`
+builder) across every construction site. All three auth-surface wall-clock
+reads — bearer resolution in `require_auth`, the lockout-deadline/
+failed-login/session-expiry checks in `login`, and service-token expiry in
+`mint_token` — go through `st.clock.now()` instead of reading the wall clock
+directly. `runtime:lockout`'s `lock_auto_expires_after_duration` is now
+deterministic — no `sleep`, no wall-clock budget, advancing the injected
+clock instead of waiting on the real one — closing the `-j 8` flake in #675.
 
 **End-to-end layers.** Three complementary e2e layers exist. In-process `oneshot`
 suites carry behavioral breadth. An over-the-wire layer boots the real routers on
