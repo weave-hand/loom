@@ -19,6 +19,9 @@ use control_plane_postgres::iceberg_control_plane::IcebergControlPlane;
 use control_plane_postgres::iceberg_inline::set_has_shadow;
 use control_plane_postgres::iceberg_landing::{InlineLimits, land};
 use control_plane_postgres::iceberg_mirror::{ensure_table, live_table_id, next_snapshot};
+use control_plane_postgres::iceberg_sql_catalog::{CommitExtras, SqlCatalog};
+use control_plane_postgres::iceberg_writer::append_batches_with_extras;
+use iceberg::{Catalog as IceCatalog, NamespaceIdent, TableIdent};
 use loom_test_seed::local_sql_catalog;
 
 fn columns() -> Vec<control_plane_core::ColumnSpec> {
@@ -90,6 +93,62 @@ async fn land_n_small(
         )
         .await
         .expect("land");
+    }
+}
+
+/// Count the `available` `compact_table` jobs whose payload names exactly
+/// `table` — `available_jobs` above counts the whole queue, which cannot tell a
+/// skipped table apart from a sibling table's enqueue when one test seeds both.
+async fn jobs_for(pool: &sqlx::PgPool, table: &TableRef) -> i64 {
+    let payload = serde_json::to_value(CompactJob {
+        schema: table.schema.clone(),
+        name: table.name.clone(),
+    })
+    .unwrap();
+    sqlx::query_scalar::<_, i64>(
+        "select count(*) from queue.jobs \
+         where kind = $1 and state = 'available' and payload = $2",
+    )
+    .bind(COMPACT_JOB_KIND)
+    .bind(payload)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// Append `n` one-row Parquet files onto an ALREADY-CREATED `table` via
+/// [`append_batches_with_extras`] — the writer primitive
+/// `iceberg_landing::append_parquet_snapshot` (and hence `land`) uses internally,
+/// minus `land_parquet`'s `pg_refuse_stream_target` gate.
+///
+/// Why this exists: `land` now REFUSES a direct batch write addressed at a CDC
+/// table's `<base>__changelog` (#624), so the changelog-skip test below can no
+/// longer seed its subject through `land_n_small`. This helper writes the same
+/// bytes one layer down while still committing through
+/// `SqlCatalog::do_update_table` — i.e. through `commit_mirror_in_tx`, whose tail
+/// is one of the only two places `maybe_enqueue_compact` is evaluated (the other
+/// is `IcebergControlPlane`'s transform-commit seam, covered by
+/// `transform_commit_triggers`). A mirror-only seed (`register_files` on a bare
+/// tx) would bypass both and make the skip assertion vacuous.
+///
+/// The table is RELOADED per append so each `fast_append` starts from the current
+/// pointer instead of burning a commit-conflict retry/backoff.
+async fn append_n_small(catalog: &SqlCatalog, table: &TableRef, n: i64) {
+    let ident = TableIdent::new(
+        NamespaceIdent::new(table.schema.clone()),
+        table.name.clone(),
+    );
+    for id in 0..n {
+        let ice = catalog.load_table(&ident).await.expect("load_table");
+        let arrow = Arc::new(
+            iceberg::arrow::schema_to_arrow_schema(ice.metadata().current_schema())
+                .expect("arrow schema"),
+        );
+        let batch =
+            RecordBatch::try_new(arrow, vec![Arc::new(Int64Array::from(vec![id]))]).expect("batch");
+        append_batches_with_extras(catalog, &ice, vec![batch], CommitExtras::default())
+            .await
+            .expect("append_batches_with_extras");
     }
 }
 
@@ -398,6 +457,25 @@ async fn shadow_flagged_table_skips() {
     assert_eq!(available_jobs(&pool).await, 0, "shadow-flagged tables skip");
 }
 
+/// A table a CDC base's `changelog_table_id` points at is skipped by the trigger
+/// (`maybe_enqueue_compact`'s `s.changelog_table_id = $1` arm) — the durable
+/// change feed's own flush owns that data.
+///
+/// The subject's files can no longer be seeded with `land_n_small`: since #624 a
+/// direct batch `land` addressed at a CDC table's changelog is REFUSED
+/// (`pg_refuse_stream_target`), and the legitimate changelog writer
+/// (`iceberg_flush::flush_locked_cdc`) commits through `append_batches_on_tx`,
+/// never through `land_parquet`. So the threshold-crossing write goes through
+/// [`append_n_small`], one layer below the refusal but still through the same
+/// `do_update_table` commit tail — the trigger IS evaluated.
+///
+/// NOT VACUOUS: `available_jobs == 0` is trivially satisfied by any seed that
+/// never reaches a trigger evaluation point, so this test carries a POSITIVE
+/// CONTROL — an ordinary table, `wh.plain`, seeded by the very same two calls
+/// (`land_n_small(2)` then `append_n_small(1)`) — and asserts it DOES enqueue.
+/// The control failing would mean `append_n_small` stopped reaching the trigger
+/// and the skip assertion had gone self-satisfying; the subject failing means
+/// the skip predicate regressed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn changelog_table_skips() {
     let fx = PgFixture::shared();
@@ -414,6 +492,12 @@ async fn changelog_table_skips() {
     let changelog = TableRef {
         schema: "wh".into(),
         name: "base__changelog".into(),
+    };
+    // The positive control: an ordinary table, in no way stream/CDC/shadow
+    // related, driven through the identical seed mechanism.
+    let plain = TableRef {
+        schema: "wh".into(),
+        name: "plain".into(),
     };
 
     // `base` must be declared CDC at GENESIS — before any data lands on it.
@@ -432,9 +516,21 @@ async fn changelog_table_skips() {
         .await
         .expect("declare_cdc");
 
-    // `changelog` accrues the small files; `base`'s stream_table row (declared
-    // above) points its changelog_table_id at `changelog`'s tid.
-    land_n_small(&pool, &catalog, &changelog, 1).await;
+    // Seed BOTH tables to 2 live small files — one under N=3, so nothing has
+    // fired yet. The changelog land is still legal here: `changelog_table_id` is
+    // NULL until the call below, so `pg_refuse_stream_target` has nothing to
+    // match. These lands also CREATE each Iceberg table, which `append_n_small`
+    // then loads.
+    land_n_small(&pool, &catalog, &changelog, 2).await;
+    land_n_small(&pool, &catalog, &plain, 2).await;
+    assert_eq!(
+        available_jobs(&pool).await,
+        0,
+        "both tables below threshold before the pointer is set"
+    );
+
+    // Point `base`'s stream_table row at `changelog`: from here the changelog is
+    // a refused landing target, and the trigger must skip it.
     let mut conn = pool.acquire().await.expect("acquire");
     let changelog_tid = live_table_id(&mut conn, &changelog.schema, &changelog.name)
         .await
@@ -445,11 +541,28 @@ async fn changelog_table_skips() {
         .await
         .expect("set_changelog_table_id");
 
-    land_n_small(&pool, &catalog, &changelog, 2).await;
+    // The threshold-crossing write (2 -> 3 live small files), same mechanism on
+    // both tables, AFTER the pointer is set.
+    append_n_small(&catalog, &changelog, 1).await;
+    append_n_small(&catalog, &plain, 1).await;
+
+    // Control first: if this is not 1 the mechanism never reached the trigger and
+    // the skip assertion below would be meaningless.
     assert_eq!(
-        available_jobs(&pool).await,
+        jobs_for(&pool, &plain).await,
+        1,
+        "positive control: the same append mechanism on an ordinary table DOES \
+         reach the trigger and enqueue"
+    );
+    assert_eq!(
+        jobs_for(&pool, &changelog).await,
         0,
         "a changelog_table_id target skips"
+    );
+    assert_eq!(
+        available_jobs(&pool).await,
+        1,
+        "exactly one job queue-wide: the control table's"
     );
 }
 

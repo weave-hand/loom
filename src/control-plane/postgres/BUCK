@@ -1911,6 +1911,7 @@ loom_fixture_test(
         "//src/control-plane/core:core",
         "//third-party:arrow-array",
         "//third-party:arrow-schema",
+        "//third-party:iceberg",
         "//third-party:serde_json",
         "//third-party:sqlx",
         "//third-party:tempfile",
