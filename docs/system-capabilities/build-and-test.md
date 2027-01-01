@@ -146,12 +146,15 @@ recorded in CLAUDE.md's Testing section.
 (`SystemClock` in production, an `Arc`-shared `TestClock` with `set`/`advance`
 for tests, clones sharing one frozen instant) that `AuthState` carries and is
 built through via `AuthState::new` (with a test-only `AuthState::with_clock`
-builder) across every construction site. All three auth-surface wall-clock
+builder) across every construction site. The HTTP auth surface's wall-clock
 reads — bearer resolution in `require_auth`, the lockout-deadline/
 failed-login/session-expiry checks in `login`, and service-token expiry in
 `mint_token` — go through `st.clock.now()` instead of reading the wall clock
-directly. `runtime:lockout`'s `lock_auto_expires_after_duration` is now
-deterministic — no `sleep`, no wall-clock budget, advancing the injected
+directly. The Flight surfaces resolve bearers through the same `resolve_bearer`
+seam but still pass wall-clock time (`query-api::flight_auth`), because they
+carry an `Arc<dyn Auth>` rather than an `AuthState` — equivalent in production,
+not yet injectable for tests. `runtime:lockout`'s `lock_auto_expires_after_duration`
+is now deterministic — no `sleep`, no wall-clock budget, advancing the injected
 clock instead of waiting on the real one — closing the `-j 8` flake in #675.
 
 **End-to-end layers.** Three complementary e2e layers exist. In-process `oneshot`

@@ -6,7 +6,7 @@
 //! any real time passing (see issue #675 — a 200 ms lock window lost a race with
 //! an argon2id verify under `-j 8`).
 
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use time::OffsetDateTime;
 
@@ -33,7 +33,7 @@ impl Clock for SystemClock {
 /// is visible to both.
 #[derive(Clone, Debug)]
 pub struct TestClock {
-    now: std::sync::Arc<Mutex<OffsetDateTime>>,
+    now: Arc<Mutex<OffsetDateTime>>,
 }
 
 impl TestClock {
@@ -41,7 +41,7 @@ impl TestClock {
     #[must_use]
     pub fn new(start: OffsetDateTime) -> Self {
         Self {
-            now: std::sync::Arc::new(Mutex::new(start)),
+            now: Arc::new(Mutex::new(start)),
         }
     }
 

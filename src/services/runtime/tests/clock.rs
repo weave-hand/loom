@@ -24,12 +24,10 @@ fn system_clock_tracks_wall_time() {
 fn clock_is_frozen_while_real_time_passes() {
     let clock = TestClock::new(t0());
     assert_eq!(clock.now(), t0());
-    // Burn real wall-clock time; the injected clock must not move. A busy wait,
-    // not a tokio sleep — this is a plain `#[test]` with no runtime.
-    let spin_until = std::time::Instant::now() + std::time::Duration::from_millis(20);
-    while std::time::Instant::now() < spin_until {
-        std::hint::spin_loop();
-    }
+    // Burn real wall-clock time; the injected clock must not move. A plain
+    // `std::thread::sleep` — this is a plain `#[test]` with no runtime, so it
+    // needs no tokio sleep.
+    std::thread::sleep(std::time::Duration::from_millis(20));
     assert_eq!(
         clock.now(),
         t0(),

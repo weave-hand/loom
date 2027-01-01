@@ -46,6 +46,25 @@ async fn admin_session_for(cp: &MemoryControlPlane, subject: &str, token: &str) 
     cp.assign_role(&sid, &role).await.unwrap();
 }
 
+/// Seed an admin session whose expiry is computed from `expires_at` instead of
+/// wall-clock `now` — for tests that run on an injected clock, so the whole
+/// test has one time source.
+async fn admin_session_at(
+    cp: &MemoryControlPlane,
+    subject: &str,
+    token: &str,
+    expires_at: OffsetDateTime,
+) {
+    cp.create_session(&SubjectId(subject.into()), &token_sha256(token), expires_at)
+        .await
+        .unwrap();
+    let sid = SubjectId(subject.into());
+    cp.define_subject(&sid).await.unwrap();
+    let role = RoleId(ADMIN_ROLE.to_string());
+    cp.define_role(&role).await.unwrap();
+    cp.assign_role(&sid, &role).await.unwrap();
+}
+
 fn app(cp: Arc<MemoryControlPlane>) -> Router {
     let cp_dyn: Arc<dyn ControlPlane> = cp.clone();
     service_account_routes(state(cp), cp_dyn, MAX_TTL)
@@ -137,10 +156,8 @@ async fn admin_creates_account_and_mints_token_once() {
 #[tokio::test]
 async fn mint_token_expiry_comes_from_the_injected_clock() {
     let cp = Arc::new(MemoryControlPlane::new(Duration::from_millis(300)));
-    admin_session_for(&cp, ADMIN, "admin-tok").await;
-    // A fixed instant in the past: the admin's session (seeded at wall-clock
-    // now + 1h) is still live against it, so only the mint assertion is at stake.
     let t0 = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+    admin_session_at(&cp, ADMIN, "admin-tok", t0 + time::Duration::hours(1)).await;
     let clock = service_runtime::TestClock::new(t0);
 
     let (st, _) = send(

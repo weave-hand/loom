@@ -107,11 +107,11 @@ async fn lock_auto_expires_after_duration() {
     let policy = LockoutPolicy {
         threshold: 2,
         window: time::Duration::minutes(10),
-        lockout_duration: time::Duration::hours(1),
+        lockout_duration: time::Duration::minutes(5),
     };
     let clock = TestClock::new(OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap());
 
-    // Two failures at t0 → locked until t0 + 1h.
+    // Two failures at t0 → locked until t0 + 5m.
     for _ in 0..2 {
         assert_eq!(
             login(
@@ -135,7 +135,7 @@ async fn lock_auto_expires_after_duration() {
         "locked at t0"
     );
 
-    clock.advance(time::Duration::hours(1) + time::Duration::milliseconds(1));
+    clock.advance(time::Duration::minutes(5) + time::Duration::milliseconds(1));
 
     // The lock deadline has passed on the injected clock → the correct password works.
     assert_eq!(
