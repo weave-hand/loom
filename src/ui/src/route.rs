@@ -9,7 +9,7 @@
 //! The fragment never reaches any server, so the URL grammar is independent of how
 //! the bundle is served.
 //!
-//! Grammar: `#/{surface}[/{selection}][?tab=…&sort=…&dir=…&project=…]`. Extra path
+//! Grammar: `#/{surface}[/{selection}][?tab=…&sort=…&dir=…&project=…&obj=…]`. Extra path
 //! segments beyond the selection are ignored (only reachable by hand-typing — the
 //! serialiser percent-encodes `/` inside an id).
 //!
@@ -123,6 +123,12 @@ pub struct Route {
     /// Catalog list controls. Serialised (and meaningful) only on the Catalog
     /// surface; a surface switch resets them.
     pub catalog: CatalogQuery,
+    /// The Objects surface's open object, keyed by its **identity property value**
+    /// (`?obj=`). That surface has two selection levels — the type (`selection`) and
+    /// one instance within it — and this is the second. Serialised (and meaningful)
+    /// only there: an identity from one type means nothing in another, so a type or
+    /// surface change drops it.
+    pub obj: Option<String>,
 }
 
 impl Default for Route {
@@ -141,6 +147,7 @@ impl Route {
             selection: None,
             tab: surface.default_tab().map(str::to_owned),
             catalog: CatalogQuery::default(),
+            obj: None,
         }
     }
 
@@ -178,6 +185,11 @@ impl Route {
                     }
                 }
                 "project" if !value.is_empty() => route.catalog.project = Some(value),
+                // Scoped like the Catalog controls: `to_hash` does not serialise `obj`
+                // off the Objects surface, so accepting it elsewhere would let the route
+                // diverge from the address bar.
+                "obj" if surface != Surface::Objects => {}
+                "obj" if !value.is_empty() => route.obj = Some(value),
                 _ => {}
             }
         }
@@ -212,6 +224,11 @@ impl Route {
                 params.push(format!("project={}", pct_encode(project)));
             }
         }
+        if self.surface == Surface::Objects
+            && let Some(obj) = &self.obj
+        {
+            params.push(format!("obj={}", pct_encode(obj)));
+        }
         if !params.is_empty() {
             out.push('?');
             out.push_str(&params.join("&"));
@@ -231,16 +248,19 @@ impl Route {
             selection: None,
             tab: surface.default_tab().map(str::to_owned),
             catalog: CatalogQuery::default(),
+            obj: None,
         }
     }
 
     /// Select a row on the current surface. The drawer resets to its default tab,
-    /// matching what a freshly-opened drawer shows.
+    /// matching what a freshly-opened drawer shows. A new type invalidates the
+    /// previous type's identity, so the open object is dropped too.
     #[must_use]
     pub fn with_selection(&self, id: impl Into<String>) -> Route {
         Route {
             selection: Some(id.into()),
             tab: self.surface.default_tab().map(str::to_owned),
+            obj: None,
             ..self.clone()
         }
     }
@@ -274,6 +294,7 @@ impl Route {
         Route {
             selection: None,
             tab: self.surface.default_tab().map(str::to_owned),
+            obj: None,
             ..self.clone()
         }
     }
@@ -294,6 +315,27 @@ impl Route {
     pub fn tab_on(&self, surface: Surface) -> Option<&str> {
         (self.surface == surface)
             .then_some(self.tab.as_deref())
+            .flatten()
+    }
+
+    /// Open (or close, with `None`) an object in the Objects drawer, keeping the
+    /// selected type and the drawer tab. Meaningful only on the Objects surface —
+    /// like [`Self::with_catalog`] on Catalog, `to_hash` drops it anywhere else.
+    #[must_use]
+    pub fn with_obj(&self, obj: Option<String>) -> Route {
+        Route {
+            obj,
+            ..self.clone()
+        }
+    }
+
+    /// The open object's identity, but only when the route is pointing at `surface`
+    /// — the same surface-scoping as [`Self::selection_on`], so an always-mounted
+    /// effect cannot read another surface's state.
+    #[must_use]
+    pub fn obj_on(&self, surface: Surface) -> Option<&str> {
+        (self.surface == surface)
+            .then_some(self.obj.as_deref())
             .flatten()
     }
 }

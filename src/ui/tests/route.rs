@@ -102,6 +102,7 @@ fn non_defaults_are_serialised_in_a_stable_order() {
             dir: CatalogSortDir::Desc,
             project: Some("main".to_string()),
         },
+        obj: None,
     };
     assert_eq!(
         r.to_hash(),
@@ -120,6 +121,7 @@ fn catalog_controls_are_not_serialised_off_the_catalog_surface() {
             dir: CatalogSortDir::Desc,
             project: Some("main".to_string()),
         },
+        obj: None,
     };
     assert_eq!(r.to_hash(), "#/ontology/Customer?tab=links");
 }
@@ -142,12 +144,21 @@ fn routes_round_trip_through_the_hash() {
                 dir: CatalogSortDir::Desc,
                 project: Some("analytics".to_string()),
             },
+            obj: None,
         },
         Route {
             surface: Surface::Transforms,
             selection: Some("daily_rollup".to_string()),
             tab: Some("runs".to_string()),
             catalog: CatalogQuery::default(),
+            obj: None,
+        },
+        Route {
+            surface: Surface::Objects,
+            selection: Some("Customer".to_string()),
+            tab: Some("object".to_string()),
+            catalog: CatalogQuery::default(),
+            obj: Some("42".to_string()),
         },
     ];
     for r in cases {
@@ -200,6 +211,7 @@ fn switching_surface_clears_the_selection_and_resets_the_tab() {
             dir: CatalogSortDir::Desc,
             project: Some("main".to_string()),
         },
+        obj: None,
     };
     let to = from.with_surface(Surface::Ontology);
     assert_eq!(to.surface, Surface::Ontology);
@@ -324,8 +336,96 @@ fn parse_and_to_hash_are_now_mutually_total() {
         "#/ontology/Customer?tab=links",
         "#/transforms/daily_rollup?tab=runs",
         "#/ontology?sort=rows",
+        "#/objects/Customer?obj=42",
+        "#/objects/Customer?tab=object",
     ] {
         let once = Route::parse(hash);
         assert_eq!(Route::parse(&once.to_hash()), once, "not total for {hash}");
+    }
+}
+
+#[test]
+fn the_objects_slug_round_trips_with_a_type_selection() {
+    let r = Route::parse("#/objects/Customer");
+    assert_eq!(r.surface, Surface::Objects);
+    assert_eq!(r.selection.as_deref(), Some("Customer"));
+    assert_eq!(r.tab.as_deref(), Some("object"));
+    assert_eq!(r.obj, None);
+    assert_eq!(r.to_hash(), "#/objects/Customer");
+}
+
+#[test]
+fn the_object_tab_validates_and_a_foreign_tab_falls_back() {
+    assert_eq!(
+        Route::parse("#/objects/Customer?tab=object").tab.as_deref(),
+        Some("object")
+    );
+    assert_eq!(
+        Route::parse("#/objects/Customer?tab=preview")
+            .tab
+            .as_deref(),
+        Some("object"),
+        "another surface's tab id is not valid here"
+    );
+}
+
+#[test]
+fn the_obj_param_round_trips_on_the_objects_surface() {
+    let r = Route::parse("#/objects/Customer?obj=42");
+    assert_eq!(r.obj.as_deref(), Some("42"));
+    // `tab=object` is the default and so is omitted; `obj` is not a default.
+    assert_eq!(r.to_hash(), "#/objects/Customer?obj=42");
+    assert_eq!(Route::parse(&r.to_hash()), r);
+}
+
+#[test]
+fn obj_is_scoped_to_the_objects_surface() {
+    // Not accepted on parse elsewhere…
+    assert_eq!(Route::parse("#/catalog/main.txns?obj=42").obj, None);
+    // …and not serialised elsewhere, so route state cannot diverge from the URL.
+    let stray = Route {
+        obj: Some("42".to_string()),
+        ..Route::new(Surface::Catalog)
+    };
+    assert_eq!(stray.to_hash(), "#/catalog");
+    // The scoped accessor refuses to hand it to another surface.
+    let r = Route::new(Surface::Objects)
+        .with_selection("Customer")
+        .with_obj(Some("42".to_string()));
+    assert_eq!(r.obj_on(Surface::Objects), Some("42"));
+    assert_eq!(r.obj_on(Surface::Catalog), None);
+}
+
+#[test]
+fn obj_is_dropped_when_the_surface_or_the_type_changes() {
+    let at = Route::new(Surface::Objects)
+        .with_selection("Customer")
+        .with_obj(Some("42".to_string()));
+    assert_eq!(
+        at.with_selection("Order").obj,
+        None,
+        "a different type cannot hold the previous type's object"
+    );
+    assert_eq!(at.with_surface(Surface::Catalog).obj, None);
+    assert_eq!(at.cleared().obj, None);
+    assert_eq!(
+        at.with_tab("object").obj.as_deref(),
+        Some("42"),
+        "switching tabs keeps the open object"
+    );
+}
+
+#[test]
+fn structural_characters_in_an_obj_value_survive_the_round_trip() {
+    // Identity values are user data: they must not inject `&`/`=`/`/` into the grammar.
+    for id in ["a/b", "a&b=c", "a b", "naïve"] {
+        let r = Route::new(Surface::Objects)
+            .with_selection("Customer")
+            .with_obj(Some(id.to_string()));
+        assert_eq!(
+            Route::parse(&r.to_hash()).obj.as_deref(),
+            Some(id),
+            "obj {id} did not survive"
+        );
     }
 }
