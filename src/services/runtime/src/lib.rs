@@ -10,6 +10,9 @@ pub use auth::{
 };
 pub use control_plane_core::{LockoutPolicy, Redacted};
 
+mod clock;
+pub use clock::{Clock, SystemClock, TestClock};
+
 pub mod create_admin;
 
 mod admin;

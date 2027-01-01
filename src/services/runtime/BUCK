@@ -84,6 +84,18 @@ rust_test(
 )
 
 rust_test(
+    name = "clock",
+    crate = "clock",
+    srcs = ["tests/clock.rs"],
+    crate_root = "tests/clock.rs",
+    edition = "2024",
+    deps = [
+        ":runtime",
+        "//third-party:time",
+    ],
+)
+
+rust_test(
     name = "auth-middleware",
     crate = "auth_middleware",
     srcs = ["tests/auth_middleware.rs"],
