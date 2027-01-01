@@ -18,11 +18,10 @@ git submodule update --init --recursive
 
 loom pins a specific dated buck2 release that **must match the vendored prelude**
 (see `.gitmodules`); mismatched versions break in obscure ways. CI installs the
-same version via the `BUCK2_RELEASE` in `tools/ci/buildbuddy-setup.sh` — keep
-them aligned. Requires `zstd` and `gh` on PATH.
+same version, read from the single pin file `tools/ci/buck2-release`. Requires `zstd` and `gh` on PATH.
 
 ```sh
-gh release download 2026-05-18 --repo facebook/buck2 \
+gh release download 2026-12-15 --repo facebook/buck2 \
   --pattern 'buck2-x86_64-unknown-linux-gnu.zst' -O /tmp/buck2.zst \
   && zstd -d /tmp/buck2.zst -o /tmp/buck2 \
   && sudo install -m 755 /tmp/buck2 /usr/local/bin/buck2
@@ -30,7 +29,9 @@ gh release download 2026-05-18 --repo facebook/buck2 \
 
 To bump buck2: pick a new dated release, then move the prelude submodule to a
 commit at/near that date (`cd prelude && git fetch && git checkout <commit>`)
-and update `BUCK2_RELEASE` in CI.
+and update `tools/ci/buck2-release` plus its two copies (`BUCK2_RELEASE` in
+`tools/cloud-setup.sh` and the command above — the `buck2-pin` prek hook fails
+if either drifts).
 
 ### 3. Install watchman
 
@@ -70,8 +71,9 @@ in `.buckconfig`). Export your API key:
 export BUILDBUDDY_API_KEY=<your-key>   # put this in your shell profile
 ```
 
-Without it, override to a pure-local build per-invocation:
-`buck2 build --config project.remote_enabled= //src/...`.
+Without it, build purely locally: pass `--config project.remote_enabled=false`
+per invocation, or put `[project] remote_enabled = false` in a gitignored
+`.buckconfig.local`.
 
 ### 5. Install the git hooks
 

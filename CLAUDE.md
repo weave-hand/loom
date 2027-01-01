@@ -22,7 +22,7 @@ An **open-source take on Palantir Foundry** — a typed-object data platform wit
 
 The repo vendors the **buck2 prelude as a git submodule** at `prelude/` (see `.gitmodules`), pinned to a commit dated alongside the local `buck2` binary's build. Fresh clones need `git submodule update --init --recursive`. To bump the prelude: `cd prelude && git fetch && git checkout <commit>`, then commit the submodule pointer change in the parent repo. Pick a commit at or near the date of the `buck2` binary you're using; mismatched prelude/binary versions can break the build in obscure ways.
 
-`toolchains/BUCK` uses `system_demo_toolchains()` from the prelude — fine for prototyping, but real projects are expected to copy/paste and configure those toolchains explicitly.
+`toolchains/BUCK` declares its toolchains explicitly (hermetic Rust, LLVM, CPython — no `system_demo_toolchains()`). Links run on RE whenever remote execution is on (`toolchains//:cxx` → `native_re_cxx_toolchain`); see `docs/build-execution.md`.
 
 Remote execution runs through BuildBuddy (configured under `[buck2_re_client]` in `.buckconfig`); requires `BUILDBUDDY_API_KEY` in the env. Execution platforms come from `root//platforms:default` (see `platforms/BUCK`), which currently wires linux x86_64 and aarch64.
 
@@ -158,10 +158,10 @@ For the *execution model* behind these actions — RE-vs-local placement, fixtur
 - **`affected`** (PRs only) — builds/tests just the first-party targets the diff impacts, via btd: it snapshots the base graph with `//tools:supertd` from a persistent `_base` worktree, then runs `//tools:btd` (`--base` + `--diff`, `--json-lines`) and feeds the impacted `root//src/...` targets into `buck2 build`/`test`. Empty impact ⇒ nothing built.
 - **`lint`** (push + PR) — `buck2 run //tools:prek -- run --all-files`, so CI enforces exactly the pre-commit hooks defined in `prek.toml` (rustfmt, clippy, file checks, reindeer-in-sync) with no duplicated config. Fully hermetic via buck2 — no host Rust install (the `reindeer-check` hook's `cargo metadata` uses loom's own toolchain cargo; see `tools/buckify.sh`).
 
-- **buck2 is pinned** via the `BUCK2_RELEASE` env (currently `2026-05-18`) to the dated [facebook/buck2 release](https://github.com/facebook/buck2/releases) — keep it aligned with the prelude submodule pin, or builds break in obscure ways. Bump both together.
-- **Remote execution** runs on BuildBuddy just like local dev; the key comes from the `BUILDBUDDY_API_KEY` repo secret. (loom's executor falls back to pure-local when `[project] remote_enabled` is unset — e.g. `buck2 build --config project.remote_enabled= //…` — so a secretless local-only CI is possible if ever needed.)
+- **buck2 is pinned** in the single file `tools/ci/buck2-release` (read by `tools/ci/buildbuddy-setup.sh` and the `setup-buck2` action; `tools/cloud-setup.sh` and `DEVELOPING.md` carry copies the `buck2-pin` prek hook keeps equal) to the dated [facebook/buck2 release](https://github.com/facebook/buck2/releases) — keep it aligned with the prelude submodule pin, or builds break in obscure ways. Bump both together.
+- **Remote execution** runs on BuildBuddy just like local dev; the key comes from the `BUILDBUDDY_API_KEY` repo secret. (loom's executor falls back to pure-local when `[project] remote_enabled` is `false`/empty/unset — e.g. `buck2 build --config project.remote_enabled=false //…` — so a secretless local-only CI is possible if ever needed.)
 - **Scope** is `//src/...` (first-party + their third-party deps). The `//tools` targets are dev-only and some are local-only genrules, so they're deliberately not built in CI.
-- **buck2 install** in CI is done by the shared, idempotent `tools/ci/buildbuddy-setup.sh` (pinned buck2 + zstd/bsdtar/jq + prelude submodule init), run as each action's first step; the reused VM snapshot makes it near-instant on warm runs. (`release.yml` still installs buck2 via the `.github/actions/setup-buck2` composite action — that's why it isn't deleted.) Bump the version via the `BUCK2_RELEASE` in `tools/ci/buildbuddy-setup.sh` (kept aligned with `tools/cloud-setup.sh` + the prelude pin).
+- **buck2 install** in CI is done by the shared, idempotent `tools/ci/buildbuddy-setup.sh` (pinned buck2 + zstd/bsdtar/jq + prelude submodule init), run as each action's first step; the reused VM snapshot makes it near-instant on warm runs. (`release.yml` still installs buck2 via the `.github/actions/setup-buck2` composite action — that's why it isn't deleted.) Bump the version in `tools/ci/buck2-release` (plus the `tools/cloud-setup.sh` copy; keep it aligned with the prelude pin).
 - **Avoid per-run toolchain downloads.** The workflow sets `BUCK_PREFER_REMOTE: "true"` and builds with `-M none`. Compute is already cached on BuildBuddy (~95% action-cache hits), but on a fresh runner any action that runs *locally* must materialize its inputs (LLVM, rustc, std — multiple GiB) from CAS. Preferring remote keeps those actions on RE so nothing is pulled down; `-M none` skips downloading final artifacts too. The toolchain's `assemble_sysroot` action (in `toolchains/rust_dist.bzl`) is also RE-eligible (not `local_only`) for the same reason — otherwise it forces the rustc/std dists local on every build. Net effect: a cached CI build downloads single-digit MiB (`local: 0`), versus ~4 GiB before. Keep any new `local_only`/`uses_local_*` actions off the common build path, or CI pays to materialize their inputs every run.
 
 ## Cloud routines (scheduled code-health runs)
@@ -186,8 +186,8 @@ wire the environment; see `docs/build-execution.md` for the RE cost model they l
   tool call starts a fresh shell from the profile, the hook persists these (and buck2's
   PATH) into `~/.bashrc` idempotently, then activates `tools/env.sh` (its builds now go
   over RE). `REMOTE_ENV` is just the "this is a cloud routine" marker — RE is driven by
-  the key being present. To bump buck2: change `BUCK2_RELEASE` in `cloud-setup.sh`
-  alongside `ci.yml` and the submodule pin.
+  the key being present. To bump buck2: change `tools/ci/buck2-release`, the
+  `BUCK2_RELEASE` copy in `cloud-setup.sh`, and the submodule pin.
 - **Disk cap — mind ENOSPC.** The cloud container is **~38 GiB writable** (not the
   ~252 GiB the raw `df` Size shows), and a whole-tree `buck2 build //src/...` *without*
   `-M none` materializes ≈ 29 GiB of Rust binaries → ENOSPC. In a cloud routine, build

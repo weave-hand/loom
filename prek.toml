@@ -50,6 +50,17 @@ language = "system"
 types = ["rust"]
 pass_filenames = true
 
+# tools/ci/buck2-release is the single buck2 pin; the two places that cannot read
+# it (tools/cloud-setup.sh runs outside the repo, DEVELOPING.md quotes it) carry a
+# copy. Fail if either drifted. See tools/check-buck2-pin.sh.
+[[repos.hooks]]
+id = "buck2-pin"
+name = "buck2 release pin copies in sync"
+entry = "tools/check-buck2-pin.sh"
+language = "system"
+files = "^(tools/ci/buck2-release|tools/cloud-setup\\.sh|DEVELOPING\\.md)$"
+pass_filenames = false
+
 # A `main.rs` whose shutdown source is `pending()` can never shut down gracefully —
 # the future never resolves, so the container runtime SIGKILLs the process with work
 # in flight. See tools/check-no-pending-shutdown.sh (#587).

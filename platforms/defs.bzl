@@ -33,9 +33,17 @@ RE_TEST_PROPS = {
     "use_case": "buck2-default",
 }
 
+def _flag(key):
+    # A config value is text, so "false" must not count as on. Unset and empty
+    # (`--config project.remote_enabled=`) are off too.
+    return (read_root_config("project", key, "") or "").lower() in ("true", "1", "yes")
+
+# Read when this file loads: config cannot be read later, during analysis.
+REMOTE_ENABLED = _flag("remote_enabled")
+_REMOTE_ONLY = _flag("remote_only")
+
 def _executor_config(arch):
-    if read_root_config("project", "remote_enabled", None):
-        remote_only = read_root_config("project", "remote_only", None)
+    if REMOTE_ENABLED:
 
         # BuildBuddy executor selection: arm64 is served by self-hosted executors
         # in the default pool; amd64 is the managed pool. Add `Arch` to the shared
@@ -46,7 +54,7 @@ def _executor_config(arch):
         return CommandExecutorConfig(
             local_enabled = True,
             remote_enabled = True,
-            use_limited_hybrid = not remote_only,
+            use_limited_hybrid = not _REMOTE_ONLY,
             remote_execution_properties = props,
             remote_execution_use_case = "buck2-default",
             remote_output_paths = "output_paths",

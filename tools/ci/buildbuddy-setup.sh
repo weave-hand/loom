@@ -7,11 +7,12 @@
 # actions plus prelude submodule init: the runner checks out neither submodules nor
 # the buck2 binary nor the apt packages we need.
 #
-# Mirrors the buck2-install logic in tools/cloud-setup.sh. Keep BUCK2_RELEASE
-# aligned with the prelude submodule pin (see CLAUDE.md / .gitmodules).
+# Mirrors the buck2-install logic in tools/cloud-setup.sh. The buck2 release is
+# read from tools/ci/buck2-release, the single pin (kept aligned with the prelude
+# submodule -- see CLAUDE.md / .gitmodules).
 set -euo pipefail
 
-BUCK2_RELEASE="2026-05-18"   # keep aligned with the prelude submodule pin
+BUCK2_RELEASE="$(tr -d '[:space:]' < "$(dirname "$0")/buck2-release")"
 BUCK2_DIR="$HOME/.cache/loom-buck2/$BUCK2_RELEASE"
 BUCK2_BIN="$BUCK2_DIR/buck2"
 

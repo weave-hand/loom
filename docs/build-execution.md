@@ -20,11 +20,13 @@ source of confusion.
 Governed by the execution platform's `CommandExecutorConfig`, built in
 `platforms/defs.bzl` from the `project.remote_enabled` buckconfig:
 
-- `project.remote_enabled` set → **limited hybrid**: `local_enabled = True`,
+- `project.remote_enabled` true (`true`/`1`/`yes`) → **limited hybrid**: `local_enabled = True`,
   `remote_enabled = True`, `use_limited_hybrid = not remote_only`. Actions can
   run on BuildBuddy RE (container `rbe-ubuntu24-04`) or locally.
-- unset → **pure local**: `remote_enabled = False`. A secretless, RE-free build
-  (e.g. `buck2 build --config project.remote_enabled= //…`).
+- `false`, empty or unset → **pure local**: `remote_enabled = False`. A
+  secretless, RE-free build (e.g. `buck2 build --config
+  project.remote_enabled=false //…`, or `[project] remote_enabled = false` in
+  `.buckconfig.local`).
 
 Two knobs tune the hybrid case:
 
@@ -33,6 +35,15 @@ Two knobs tune the hybrid case:
 - **`-M none`** (`--materializations=none`) tells buck2 not to download final
   build artifacts to the runner — you only wanted to know it *builds*, not to
   hold the outputs.
+
+**Links run on RE whenever remote execution is on**, for x86_64 as well as
+arm64: `toolchains//:cxx` resolves to `native_re_cxx_toolchain`
+(`toolchains/cxx_dist.bzl`), not the prelude's `system_cxx_toolchain`, which
+forces every link local. A local link materializes all of a binary's rlibs on
+the machine, and on a cold cache (a prelude or toolchain bump invalidates every
+action) hundreds of DataFusion-sized links then run at once — that OOM-killed a
+62 GiB workstation. With remote execution off there is nowhere else to link, so
+the local-linking toolchain is selected instead.
 
 A handful of actions are *pinned local* regardless: genrules labelled `uses_xz`
 (`libxml2`) and the `uses_local_filesystem_abspaths`
@@ -100,7 +111,7 @@ entirely by never touching the build platform.
 
 BuildBuddy Workflows, `buildbuddy.yaml`. Each action's first step is the shared
 `tools/ci/buildbuddy-setup.sh`, which installs the pinned buck2 release
-(`BUCK2_RELEASE`, kept aligned with the vendored prelude submodule); the actions
+(`tools/ci/buck2-release`, kept aligned with the vendored prelude submodule); the actions
 set `BUCK_PREFER_REMOTE: "true"`.
 
 | Action | Trigger | What it runs | Placement |
@@ -197,6 +208,6 @@ So cloud routines follow CI's discipline, applied per-invocation:
 - New `local_only` / `uses_local_*` actions stay **off the common build path**, or
   every CI run pays to materialize their inputs.
 - New fixture-backed tests use **`loom_fixture_test`**, never a bare `rust_test`.
-- `BUCK2_RELEASE` and the vendored prelude submodule are bumped **together**.
+- `tools/ci/buck2-release` and the vendored prelude submodule are bumped **together**.
 - In a cloud routine, build with **`-M none`** and **scope** tests — a bare
   whole-tree `buck2 build`/`test //src/...` ENOSPCs the ~38 GiB container.
