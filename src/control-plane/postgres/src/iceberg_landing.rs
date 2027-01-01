@@ -342,6 +342,10 @@ pub(crate) async fn append_parquet_snapshot(
         iceberg::arrow::schema_to_arrow_schema(ice_table.metadata().current_schema())
             .map_err(backend)?,
     );
+    // `ensure_iceberg_table` above no-ops on a pre-existing table, so the schema just
+    // loaded need not be the one this write's framing decision implies — refuse the
+    // disagreement instead of silently dropping or over-indexing columns below.
+    assert_physical_schema_agrees(table, &ice_arrow, &full_columns)?;
     let batches = batches
         .into_iter()
         .map(|b| coerce_batch_to_ice(&b, &ice_arrow, &full_columns))
@@ -706,6 +710,40 @@ pub(crate) fn augment_with_framing(
     }
 }
 
+/// Refuse a write whose physical Iceberg schema disagrees with the column view it is about
+/// to write.
+///
+/// [`ensure_iceberg_table`] is create-if-absent and no-ops on an existing table, so neither
+/// Parquet path can assume the table it loaded was created with this write's framing
+/// decision — a bare table left behind by a rolled-back multi-target write
+/// (`iceberg_control_plane`'s held-tx create, `write_steps`' pre-tx create) or a table
+/// that diverged before the mode claim existed (#623) both land here. The disagreement is
+/// otherwise invisible: [`coerce_batch_to_ice`] iterates the ICEBERG field list, so too few
+/// fields silently DROP the stamped framing columns — committing unframed rows into a
+/// declared stream table, which is exactly the divergence #624 is about — and too many
+/// index past the batch's columns and PANIC. Name equality (not just arity) so a reordered
+/// or renamed schema is caught too.
+fn assert_physical_schema_agrees(
+    table: &TableRef,
+    ice_arrow: &Schema,
+    full_columns: &[ColumnSpec],
+) -> Result<()> {
+    let physical: Vec<&str> = ice_arrow
+        .fields()
+        .iter()
+        .map(|f| f.name().as_str())
+        .collect();
+    let expected: Vec<&str> = full_columns.iter().map(|c| c.name.as_str()).collect();
+    if physical != expected {
+        return Err(ControlPlaneError::Validation(format!(
+            "physical schema disagrees: {}.{} has Iceberg fields {physical:?}, this write \
+             expects {expected:?}",
+            table.schema, table.name
+        )));
+    }
+    Ok(())
+}
+
 /// The durable changelog table's `TableRef` for a CDC base table: same schema,
 /// name suffixed `__changelog` (slice 2b, spec §4).
 pub fn changelog_table_ref(base: &TableRef) -> TableRef {
@@ -1048,6 +1086,11 @@ async fn land_parquet_stream(
             .map_err(backend)?,
     );
     let full_columns = augment_with_framing(columns, true);
+    // BEFORE the attempt loop: a table whose physical schema lacks the framing fields
+    // would otherwise have its stamped framing silently dropped by `coerce_batch_to_ice`
+    // — and refusing here means no offset run is ever reserved for a write that cannot
+    // be correct.
+    assert_physical_schema_agrees(table, &ice_arrow, &full_columns)?;
 
     // Atomic attempt loop, reusing the batch path's retry budget/backoff.
     let mut attempt: u32 = 0;
