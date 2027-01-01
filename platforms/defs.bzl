@@ -19,6 +19,15 @@ RE_EXECUTION_PROPERTIES = {
     "dockerUser": "buildbuddy",
 }
 
+def _flag(key):
+    # A config value is text, so "false" must not count as on. Unset and empty
+    # (`--config project.remote_enabled=`) are off too.
+    return (read_root_config("project", key, "") or "").lower() in ("true", "1", "yes")
+
+# Read when this file loads: config cannot be read later, during analysis.
+REMOTE_ENABLED = _flag("remote_enabled")
+_REMOTE_ONLY = _flag("remote_only")
+
 # `remote_execution` attr value for tests that must ALWAYS run on RE (the
 # prelude turns it into the test's default executor — no
 # `project.tests_on_re` needed). Today that is every python_test:
@@ -31,16 +40,16 @@ RE_EXECUTION_PROPERTIES = {
 RE_TEST_PROPS = {
     "capabilities": RE_EXECUTION_PROPERTIES,
     "use_case": "buck2-default",
-}
+} if REMOTE_ENABLED else None
 
-def _flag(key):
-    # A config value is text, so "false" must not count as on. Unset and empty
-    # (`--config project.remote_enabled=`) are off too.
-    return (read_root_config("project", key, "") or "").lower() in ("true", "1", "yes")
-
-# Read when this file loads: config cannot be read later, during analysis.
-REMOTE_ENABLED = _flag("remote_enabled")
-_REMOTE_ONLY = _flag("remote_only")
+# `remote_execution` attr value for the hermetic-fixture tests (real Postgres /
+# MinIO / browser processes; see loom_fixture_test). The same RE profile while
+# remote execution is on -- the worker is the non-root `buildbuddy` user, which
+# initdb/postgres require, and the machine running `buck2 test` no longer boots
+# dozens of Postgres instances at once. None (run locally) when remote execution
+# is off, or when `[project] local_fixture_tests = true` asks for local runs,
+# e.g. to attach a debugger (set it in .buckconfig.local or with --config).
+RE_FIXTURE_TEST_PROPS = None if _flag("local_fixture_tests") else RE_TEST_PROPS
 
 # Run every test on RE, not just the ones that carry their own
 # `remote_execution` profile. Off by default (a developer's `buck2 test` runs

@@ -1,3 +1,4 @@
+load("//platforms:defs.bzl", "RE_FIXTURE_TEST_PROPS")
 load("//src:loom_rust.bzl", "loom_rust_lint")
 load("//src:loom_test.bzl", "LOOM_TEST_LINT_ALLOWS")
 
@@ -8,21 +9,16 @@ PG_VERSION = "17.9.0"
 
 # Shared macro for hermetic-fixture rust_test targets.
 #
-# Fixture tests boot real initdb/postgres processes, which refuse to run as
-# root. buck2/tpx runs the test-RUN action on the LOCAL executor by default (it only
-# dispatches to RE when told, via --config project.tests_on_re=true). So
-# WHERE a fixture runs, and whether root rejects it, is decided by the INVOCATION's
-# environment, not by this macro:
-#   - dev machines / the non-root BuildBuddy CI runners: local executor, non-root → pass;
-#   - a root host (e.g. a cloud session): local executor would run initdb as root → fail,
-#     so the test run must be routed to RE (non-root `buildbuddy` worker) instead. The
-#     cloud buck2 shim injects that flag for `buck2 test`; CI passes it explicitly in
-#     buildbuddy.yaml.
-# Builds always go to RE regardless (the RE platform's `dockerUser` is `buildbuddy`, a
-# non-root user — see platforms/defs.bzl), so a fixture's *build* is never the problem;
-# only the local *test run* is. This macro deliberately sets no per-target
-# `remote_execution` profile: that would force RE for fixtures in EVERY environment and
-# break local dev without an RE backend. Placement stays an invocation-level choice.
+# Fixture tests boot real initdb/postgres processes, which refuse to run as root.
+# While remote execution is on, the macro pins the test RUN to RE
+# (`remote_execution = RE_FIXTURE_TEST_PROPS`, platforms/defs.bzl): the worker is
+# the non-root `buildbuddy` user, so a root host (a cloud session) needs no
+# `--config project.tests_on_re=true`, and a dev machine is not asked to boot
+# every fixture's Postgres itself. The profile is None -- the test runs on the
+# local executor, as every test did before -- when remote execution is off
+# (`[project] remote_enabled = false`) or when `[project] local_fixture_tests =
+# true` is set, so RE-less development and local debugging still work. A
+# per-target `remote_execution = ...` overrides it.
 # Centralising the env here means a new fixture test gets correct wiring by
 # construction — there is no separate lint to forget.
 #
@@ -64,6 +60,7 @@ def loom_fixture_test(
         deps = deps,
         # Same test panic-lint exemption as the loom_rust_test wrapper.
         rustc_flags = kwargs.pop("rustc_flags", []) + LOOM_TEST_LINT_ALLOWS,
+        remote_execution = kwargs.pop("remote_execution", RE_FIXTURE_TEST_PROPS),
         **kwargs
     )
     loom_rust_lint(name, srcs)
