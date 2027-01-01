@@ -97,7 +97,7 @@ buck2 test //src/...           # run tests
 
 # Format / lint (hermetic — go through the pinned toolchain, no rustup needed)
 buck2 run //tools:rustfmt -- --check src/hello/src/main.rs
-./tools/clippy-all.sh          # clippy over every first-party target
+buck2 test //src/loom-config:loom-config-lint   # clippy + rustfmt for one target (`<name>-lint`)
 ```
 
 **`-M none` (`--materializations=none`) on builds you only want validated:**

@@ -1,5 +1,4 @@
-load("//src:loom_test.bzl", "rust_test")
-load("@prelude//rust:cargo_package.bzl", "cargo")
+load("//src:loom_rust.bzl", "cargo", "rust_test")
 
 # Pure-Rust codegen tool: protox + tonic-prost-build, no protoc.
 cargo.rust_binary(

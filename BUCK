@@ -6,3 +6,9 @@ export_file(
     src = "clippy.toml",
     visibility = ["PUBLIC"],
 )
+
+# rustfmt settings, an input of the rustfmt check actions (//tools/lint:defs.bzl).
+export_file(
+    name = "rustfmt.toml",
+    visibility = ["PUBLIC"],
+)

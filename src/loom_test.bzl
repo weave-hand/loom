@@ -12,7 +12,8 @@ the frozen provider list when it is non-empty (`rust_binary.bzl:561`), a Starlar
 mutation error that breaks every `rust_test` build. Per-target `rustc_flags`
 (what this wrapper sets) flows through a different, non-mutating path.
 
-Usage: add `load("//src:loom_test.bzl", "rust_test")` to a BUCK file and existing
+Usage: the `rust_test` wrapper in //src:loom_rust.bzl applies it; add
+`load("//src:loom_rust.bzl", "rust_test")` to a BUCK file and existing
 `rust_test(...)` calls pick up the exemption with no call-site changes. The
 `loom_fixture_test` macro injects the same `LOOM_TEST_LINT_ALLOWS`.
 """
@@ -28,9 +29,3 @@ LOOM_TEST_LINT_ALLOWS = [
     "-Aclippy::panic_in_result_fn",
     "-Aclippy::unreachable",
 ]
-
-def rust_test(rustc_flags = [], **kwargs):
-    native.rust_test(
-        rustc_flags = rustc_flags + LOOM_TEST_LINT_ALLOWS,
-        **kwargs
-    )

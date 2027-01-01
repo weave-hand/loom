@@ -19,24 +19,18 @@ hooks = [
 [[repos]]
 repo = "local"
 
+# Formats in place (no --check): the hook fails when it had to rewrite a file,
+# and the fix is already on disk to stage. Enforcement proper is a buck2 test --
+# every first-party Rust target has a `<name>-lint` test (rustfmt + clippy, see
+# tools/lint/defs.bzl and src/loom_rust.bzl) that `buck2 test //src/...` and the
+# btd-driven `affected` CI job run. There is deliberately no clippy hook here.
 [[repos.hooks]]
 id = "rustfmt"
-name = "rustfmt (hermetic)"
-entry = "buck2 run root//tools:rustfmt -- --check"
+name = "rustfmt (hermetic, fixes in place)"
+entry = "buck2 run root//tools:rustfmt --"
 language = "system"
 types = ["rust"]
 pass_filenames = true
-
-# Runs the buck2-native clippy sub-target over every first-party Rust target
-# (queried from the graph, so new crates are covered automatically) and fails
-# if any emitted diagnostics. See tools/clippy-all.sh.
-[[repos.hooks]]
-id = "clippy"
-name = "clippy (hermetic)"
-entry = "./tools/clippy-all.sh"
-language = "system"
-types = ["rust"]
-pass_filenames = false
 
 # buck2 only runs `rust_test` integration targets — an inline `#[cfg(test)]` unit
 # test in a `rust_library`/`rust_binary` src compiles but is silently never run.
