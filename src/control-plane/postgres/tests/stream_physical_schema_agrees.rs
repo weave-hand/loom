@@ -6,22 +6,31 @@
 //! caught: too few fields silently DROPS the stamped framing columns (unframed rows in a
 //! declared stream table — #624's failure mode without any race), too many PANICS on
 //! `batch.column(i)`. Both must be a `Validation` error instead.
+//!
+//! The same exposure sits on the CDC flush (`iceberg_flush::flush_locked_cdc` loads the base
+//! AND the `__changelog` table and coerces against each), so that site is pinned here too.
 //! loom_fixture_test (Postgres).
 
 use std::collections::HashMap;
+use std::fs::File;
 use std::sync::Arc;
 
 use control_plane_core::{
-    Catalog as _, ColumnSpec, ControlPlaneError, MergeEngine, PageReq, TableRef,
+    Catalog as _, ColumnSpec, ControlPlaneError, MergeEngine, PageReq, RunId, SnapshotId,
+    StreamTables as _, TableRef,
 };
 use control_plane_postgres::fixture::PgFixture;
 use control_plane_postgres::iceberg_catalog::IcebergCatalog;
+use control_plane_postgres::iceberg_flush::flush_table;
+use control_plane_postgres::iceberg_inline::inline_append;
 use control_plane_postgres::iceberg_landing::{
     CdcDecl, changelog_table_ref, framing_column_specs, land, land_cdc,
 };
+use control_plane_postgres::iceberg_mirror::{ensure_table, next_snapshot};
 use control_plane_postgres::iceberg_sql_catalog::SqlCatalog;
 use iceberg::spec::{NestedField, PrimitiveType, Schema as IceSchema, Type};
 use iceberg::{Catalog, NamespaceIdent, TableCreation};
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use stream_race_support::{body, columns, harness, iceberg_field_names, lineage, never_inline};
 
 /// One Iceberg field for `spec`, mirroring what `ice_schema`/`primitive_from` build for
@@ -83,6 +92,35 @@ fn table_ref() -> TableRef {
         schema: "s".into(),
         name: "t".into(),
     }
+}
+
+/// Column names of every live Parquet file at `at`, read with the real Parquet reader —
+/// the *file's* schema, not the table's, so it answers "did this write actually carry the
+/// framing columns into storage?". Empty when the snapshot has no live files (the green
+/// case, where the write was refused before any file was committed).
+///
+/// Deliberately tolerant (unlike `stream_race_support::parquet_framing`, which asserts the
+/// framing columns are present): its whole job is to *report* a framing-less file.
+async fn live_parquet_fields(
+    ice: &IcebergCatalog,
+    table: &TableRef,
+    at: SnapshotId,
+) -> Vec<String> {
+    let files = ice
+        .files(table, at, PageReq::unbounded())
+        .await
+        .expect("files");
+    let mut out = Vec::new();
+    for f in files.items {
+        let path = f.path.strip_prefix("file://").unwrap_or(&f.path);
+        let builder =
+            ParquetRecordBatchReaderBuilder::try_new(File::open(path).expect("open parquet"))
+                .expect("parquet reader");
+        for field in builder.schema().fields() {
+            out.push(field.name().clone());
+        }
+    }
+    out
 }
 
 /// STREAM path, too FEW fields. A bare unframed Iceberg table with no live mirror row is a
@@ -241,5 +279,86 @@ async fn a_batch_land_direct_at_a_cdc_changelog_table_is_refused() {
                  if msg.contains("stream-table target refused:")),
         "a direct batch land at a CDC changelog table must be refused with the stream-table \
          refusal, not accepted; got {res:?}"
+    );
+}
+
+/// CDC FLUSH path, too FEW fields on the CHANGELOG. `flush_locked_cdc` loads BOTH the base
+/// and the `<base>__changelog` Iceberg tables and coerces a batch against each, against the
+/// same framed `full_columns` view — so it carries Task 4's exposure twice over, at a site
+/// neither Parquet landing guard covers.
+///
+/// The arrangement is the one the tree itself documents as reachable: the changelog's
+/// Iceberg metadata is created BEFORE the mode claim (`iceberg_landing.rs`'s comment calls
+/// it "the one piece of physical work the claim does NOT gate"), so a refused CDC declare
+/// leaves an orphan `<base>__changelog` behind. A later legitimate CDC table adopts that
+/// orphan — `ensure_iceberg_table` is create-if-absent and no-ops on it — and every flush
+/// then coerces the full change feed down to the orphan's field list, silently DROPPING
+/// `loom_change_kind`/`loom_bucket`/`loom_offset` from the durable changelog while the
+/// offsets stay allocated and end-capped. Must be refused with the same
+/// `physical schema disagrees:` prefix instead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cdc_flush_into_an_unframed_changelog_is_refused() {
+    let fx = PgFixture::shared();
+    let (cp, _db, _wh, catalog, pool) = harness(fx).await;
+    let table = table_ref();
+    let clog = changelog_table_ref(&table);
+
+    // Plant the orphan changelog with ONLY the user column — the silent-drop direction,
+    // the one that commits bad data rather than erroring. Planted before the declaration
+    // so every later create-if-absent (the declaration's and the flush's) no-ops onto it.
+    create_iceberg_table(&catalog, &clog, &columns()).await;
+
+    // Declare `s.t` CDC keyed on `id`, exactly as `stream_cdc_dual_flush.rs` does:
+    // `ensure_table` on an explicit tx (its savepoint retry requires one), commit,
+    // then `declare_cdc`. No Iceberg table is created by the claim itself.
+    let mut tx = pool.begin().await.expect("begin");
+    let at0 = next_snapshot(&mut tx, None).await.expect("next_snapshot");
+    let tid = ensure_table(&mut tx, &table.schema, &table.name, at0)
+        .await
+        .expect("ensure_table");
+    tx.commit().await.expect("commit");
+    cp.declare_cdc(tid, 2, "id", MergeEngine::LastRow)
+        .await
+        .expect("declare_cdc");
+
+    // Inline rows for the flush to drain (a plain `+I` append, small enough to inline) —
+    // the flush's CDC branch is only reached with live inline rows.
+    let (_schema, batches) = body(3);
+    inline_append(
+        &pool,
+        &table,
+        &columns(),
+        &batches[0],
+        lineage(),
+        None,
+        None,
+    )
+    .await
+    .expect("inline append");
+
+    let res = flush_table(&catalog, &pool, &table, RunId(uuid::Uuid::new_v4())).await;
+
+    // Diagnostics for the failing case: the planted changelog's Iceberg fields, and the
+    // fields the changelog's committed Parquet actually carries (empty when refused).
+    let ice = IcebergCatalog::new(pool.clone());
+    let fields = iceberg_field_names(&catalog, &clog).await;
+    let written = match ice.current_snapshot(&clog).await {
+        Ok(snap) => live_parquet_fields(&ice, &clog, snap.id).await,
+        Err(_) => Vec::new(),
+    };
+
+    assert!(
+        matches!(&res, Err(ControlPlaneError::Validation(msg))
+                 if msg.contains("physical schema disagrees:")),
+        "a CDC flush whose changelog table lacks the framing columns must be refused, not \
+         silently stripped of its framing; got {res:?} against changelog iceberg fields \
+         {fields:?}, changelog parquet fields {written:?}"
+    );
+
+    // And the refusal must leave the durable changelog empty — nothing half-written.
+    assert!(
+        written.is_empty(),
+        "the refused CDC flush must have committed no changelog data files, got parquet \
+         fields {written:?}"
     );
 }

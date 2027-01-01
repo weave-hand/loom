@@ -723,7 +723,12 @@ pub(crate) fn augment_with_framing(
 /// declared stream table, which is exactly the divergence #624 is about — and too many
 /// index past the batch's columns and PANIC. Name equality (not just arity) so a reordered
 /// or renamed schema is caught too.
-fn assert_physical_schema_agrees(
+///
+/// `pub(crate)` for [`crate::iceberg_flush::flush_table`]'s CDC branch, which loads the base
+/// AND the `__changelog` table and coerces against both — the same exposure, twice, at a
+/// site neither Parquet landing path covers (a refused CDC declare leaves an orphan
+/// changelog table behind, which a later declaration's create-if-absent adopts).
+pub(crate) fn assert_physical_schema_agrees(
     table: &TableRef,
     ice_arrow: &Schema,
     full_columns: &[ColumnSpec],

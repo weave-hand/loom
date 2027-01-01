@@ -2027,7 +2027,9 @@ loom_fixture_test(
         ":postgres",
         "//src/control-plane/core:core",
         "//third-party:iceberg",
+        "//third-party:parquet",
         "//third-party:tokio",
+        "//third-party:uuid",
     ],
 )
 

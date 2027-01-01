@@ -31,8 +31,8 @@ use crate::backend;
 use crate::iceberg_catalog::IcebergCatalog;
 use crate::iceberg_inline::has_shadow;
 use crate::iceberg_landing::{
-    append_parquet_snapshot, augment_with_framing, changelog_table_ref, coerce_batch_to_ice,
-    ensure_iceberg_table,
+    append_parquet_snapshot, assert_physical_schema_agrees, augment_with_framing,
+    changelog_table_ref, coerce_batch_to_ice, ensure_iceberg_table,
 };
 use crate::iceberg_mirror::{live_table_id, reset_inline_trigger};
 use crate::iceberg_sql_catalog::{CommitExtras, InlineEndCap, SqlCatalog};
@@ -303,6 +303,19 @@ async fn flush_locked_cdc(
             iceberg::arrow::schema_to_arrow_schema(clog_table.metadata().current_schema())
                 .map_err(backend)?,
         );
+        // Both loaded tables must physically agree with `full_columns` BEFORE either coerce:
+        // `ensure_iceberg_table` above is create-if-absent and no-ops on an existing table,
+        // so neither load can assume the table it got was created with this flush's framing.
+        // A changelog table orphaned by a refused CDC declare (its Iceberg metadata is
+        // created BEFORE the mode claim — see `iceberg_landing`'s note, the one piece of
+        // physical work the claim does not gate) is adopted here, and `coerce_batch_to_ice`
+        // would then silently DROP the framing columns from the durable change feed (too
+        // few fields) or PANIC indexing past the batch (too many). Inside the retry loop,
+        // next to the arrow derivation: a lost CAS reloads both tables, so a reload must be
+        // re-checked rather than trusted from before the loop.
+        assert_physical_schema_agrees(table, &base_arrow, &full_columns)?;
+        assert_physical_schema_agrees(&clog_ref, &clog_arrow, &full_columns)?;
+
         let base_coerced = coerce_batch_to_ice(&base_batch, &base_arrow, &full_columns)?;
         let clog_coerced = coerce_batch_to_ice(&all_batch, &clog_arrow, &full_columns)?;
 
