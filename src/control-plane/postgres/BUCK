@@ -1951,9 +1951,10 @@ loom_fixture_test(
     ],
 )
 
-# Shared arrangement for the two direct-write stream/batch race tests below: the
-# deterministic lost-create-race driver plus the column/batch/lineage builders both
-# need. A rust_library (not a loom_fixture_test), like :gc-test-support.
+# Shared arrangement for the direct-write stream/batch race tests below (and the
+# Parquet framing read-back helpers :stream-parquet-atomic consumes): the
+# deterministic lost-create-race driver plus the column/batch/lineage builders all
+# of them need. A rust_library (not a loom_fixture_test), like :gc-test-support.
 rust_library(
     name = "stream-race-support",
     crate = "stream_race_support",
@@ -1993,6 +1994,20 @@ loom_fixture_test(
     crate = "stream_create_race_schema",
     srcs = ["tests/stream_create_race_schema.rs"],
     crate_root = "tests/stream_create_race_schema.rs",
+    deps = [
+        ":stream-race-support",
+        ":postgres",
+        "//src/control-plane/core:core",
+        "//third-party:sqlx",
+        "//third-party:tokio",
+    ],
+)
+
+loom_fixture_test(
+    name = "stream-batch-land-reroute",
+    crate = "stream_batch_land_reroute",
+    srcs = ["tests/stream_batch_land_reroute.rs"],
+    crate_root = "tests/stream_batch_land_reroute.rs",
     deps = [
         ":stream-race-support",
         ":postgres",

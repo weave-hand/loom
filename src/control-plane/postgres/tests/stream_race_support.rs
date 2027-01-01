@@ -277,6 +277,42 @@ pub async fn parquet_framing(
     out
 }
 
+/// Arrange, on the caller's STILL-OPEN transaction, the state a stream declaration's mode
+/// claim leaves behind: a live `iceberg_mirror.table` row plus its `stream.stream_table`
+/// registry row. Returns the mirror `table_id`.
+///
+/// This is deliberately a raw pair of inserts rather than a real declaring `land`: the
+/// interleaving the #624 window is defined by — a batch lander blocked inside its claim's
+/// mirror-row ensure while a declaration commits — can only be driven deterministically by
+/// holding the winning row uncommitted, and these two rows are precisely what a committed
+/// claim consists of (`claim_stream_mode` projects no columns and creates no Iceberg table).
+/// `kind` defaults to `'log'` and `merge_engine` to `'last_row'`, so this is a plain log
+/// declaration.
+pub async fn committed_declaration(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    table: &TableRef,
+    buckets: i32,
+) -> i64 {
+    let at = next_snapshot(&mut *tx, None).await.expect("claim snapshot");
+    let tid: i64 = sqlx::query_scalar(
+        "insert into iceberg_mirror.table (table_namespace, table_name, begin_snapshot) \
+         values ($1, $2, $3) returning table_id",
+    )
+    .bind(&table.schema)
+    .bind(&table.name)
+    .bind(at.0)
+    .fetch_one(&mut **tx)
+    .await
+    .expect("declaration creates the mirror row");
+    sqlx::query("insert into stream.stream_table (table_id, bucket_count) values ($1, $2)")
+        .bind(tid)
+        .bind(buckets)
+        .execute(&mut **tx)
+        .await
+        .expect("declaration creates the stream registry row");
+    tid
+}
+
 /// Each bucket's offsets, sorted, must be exactly `0..n` (gapless, no duplicates).
 pub fn assert_gapless_per_bucket(offsets: &[(i32, i64)]) {
     assert!(!offsets.is_empty(), "expected some framed rows");
