@@ -13,7 +13,10 @@ use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::time::Duration;
 
-use control_plane_postgres::fixture::PgFixture;
+use control_plane_core::{
+    ADMIN_ROLE, Acl, Action, Effect, ObjectType, Ontology, PolicyTarget, RoleId, TypeName,
+};
+use control_plane_postgres::fixture::{IcebergWriter, PgFixture, SeedCol};
 use fantoccini::{Client, ClientBuilder};
 use serde_json::{Map, Value, json};
 use tower_http::services::{ServeDir, ServeFile};
@@ -30,6 +33,10 @@ pub struct Backend {
     _engine_dir: tempfile::TempDir,
     _data_dir: tempfile::TempDir,
     _task: tokio::task::JoinHandle<()>,
+    /// The seeded tables' Iceberg warehouse. The mirror catalog records absolute file
+    /// locations into this writer's temp dir, so the engine can only read the seeded
+    /// rows while this is alive. `None` for an unseeded backend.
+    _seed: Option<IcebergWriter>,
 }
 
 impl Drop for Backend {
@@ -54,15 +61,70 @@ fn free_port() -> u16 {
         .port()
 }
 
-/// Boot the composite in external-PG mode against a fresh migrated DB on the
-/// shared fixture cluster, seed the first admin, and wait until it is listening.
+/// Boot the composite in external-PG mode against a fresh migrated DB on the shared
+/// fixture cluster, seed the first admin, and wait until it is listening.
 pub async fn start_backend(fx: &'static PgFixture) -> Backend {
+    boot(fx, false).await
+}
+
+/// [`start_backend`] plus one governed object type to browse: `Customer` over
+/// `main.customer` (identity `id`; rows `(1,"CA") (2,"NY") (3,"WA")`), granted `read`
+/// to the `admin` role. The Objects-surface e2e needs instances; the other e2e tests
+/// do not and must not pay for the seeding.
+pub async fn start_backend_with_objects(fx: &'static PgFixture) -> Backend {
+    boot(fx, true).await
+}
+
+async fn boot(fx: &'static PgFixture, seed_objects: bool) -> Backend {
     // Fresh, already-migrated database on the shared cluster.
     let (cp, db) = fx.fresh_db().await;
     // Out-of-band first-admin bootstrap (also seals the instance).
     service_runtime::create_admin::run_create_admin(&cp, ADMIN_USER, ADMIN_PASS)
         .await
         .expect("seed admin");
+
+    let seed = if seed_objects {
+        let pool = fx.pool_for(&db).await;
+        let writer = IcebergWriter::new(pool, fx.pg_dsn(&db));
+        let columns = vec![
+            ("id".to_string(), "long".to_string(), false),
+            ("region".to_string(), "string".to_string(), true),
+        ];
+        writer
+            .seed_arrays(
+                "main",
+                "customer",
+                &columns,
+                &[
+                    SeedCol::Long(vec![1, 2, 3]),
+                    SeedCol::Str(vec!["CA", "NY", "WA"]),
+                ],
+            )
+            .await;
+        cp.define_type(
+            ObjectType::build("Customer", ("main", "customer"))
+                .prop_req("id", "Long")
+                .prop("region", "String")
+                // Required: the paged `GET /objects/{type}?limit=` read 400s on a type
+                // with no declared identity (keyset pagination needs a key).
+                .identity("id")
+                .done(),
+        )
+        .await
+        .expect("define Customer");
+        // Object reads are deny-by-default; the admin role does not bypass ACL.
+        cp.grant(
+            &RoleId(ADMIN_ROLE.to_string()),
+            Action::Read,
+            PolicyTarget::Type(TypeName("Customer".to_string())),
+            Effect::Allow,
+        )
+        .await
+        .expect("grant read on Customer");
+        Some(writer)
+    } else {
+        None
+    };
     drop(cp);
 
     let warehouse = tempfile::tempdir().expect("warehouse tempdir");
@@ -125,6 +187,7 @@ pub async fn start_backend(fx: &'static PgFixture) -> Backend {
         _engine_dir: engine_dir,
         _data_dir: data_dir,
         _task: task,
+        _seed: seed,
     }
 }
 
