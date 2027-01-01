@@ -4,31 +4,27 @@ name: release
 # (apko fetches packages over the network) with the Rust binaries on BuildBuddy
 # RE; they're off the normal CI sweep, so they only run here.
 #
-# Two flows by event. The former push-to-main `edge` flow moved to BuildBuddy's
-# `publish-images` action (buildbuddy.yaml) — all main-push publishing lives there
-# now. Only the GitHub-native flows below stay here, because BuildBuddy's
-# push/PR/cron trigger model can't express them (no manual dispatch with a typed
-# input; no GitHub Release creation):
+# One flow: workflow_dispatch -> `release`: tag the images `X.Y.Z` + `latest` and
+# cut a `vX.Y.Z` git tag + GitHub Release. Versioned releases are intentional —
+# there is no auto-increment. It stays on GitHub Actions because BuildBuddy's
+# push/PR/cron trigger model has no manual dispatch with a typed input and no
+# GitHub Release creation.
 #
-# - workflow_dispatch -> `release`: tag the images `X.Y.Z` + `latest` and cut a
-#                        `vX.Y.Z` git tag + GitHub Release. Versioned releases are
-#                        intentional — there is no auto-increment.
-# - pull_request       -> `dev-image`: push dev preview images + chart for same-repo
-#                        PRs (0.0.0-pr<N>.sha<short> + pr-<N>).
+# Everything that runs on a push or a PR lives in buildbuddy.yaml: the main-push
+# `edge` flow is its `publish-images` action and the per-PR dev images are its
+# `dev-image` action.
 
 on:
-  pull_request:
   workflow_dispatch:
     inputs:
       version:
         description: "Release version X.Y.Z (tags images + cuts a GitHub Release)."
         required: true
 
-# Per-ref concurrency so each PR and each dispatch are independent groups.
-# PR builds cancel superseded runs; release dispatches never cancel mid-run.
+# Release dispatches never cancel one another mid-run.
 concurrency:
-  group: release-${{ github.ref }}-${{ github.event_name }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   BUCK_PREFER_REMOTE: "true"
@@ -127,62 +123,3 @@ jobs:
           name: v${{ steps.v.outputs.version }}
           generate_release_notes: true
           files: loom_sdk-*.whl
-
-  # Dev-image preview on every PR commit (same-repo branches only — fork PRs get a
-  # read-only token + no secrets, so they're skipped). Dev tags are SemVer
-  # prereleases that sort below releases and never collide with bleeding-edge.
-  dev-image:
-    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          submodules: recursive
-
-      - name: Set up buck2
-        uses: ./.github/actions/setup-buck2
-
-      - name: Log in to ghcr
-        env:
-          BUILDBUDDY_API_KEY: ${{ secrets.BUILDBUDDY_API_KEY }}
-          TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          echo "$TOKEN" | buck2 run homelab//buck2/bin:crane -- auth login "$REGISTRY" -u '${{ github.actor }}' --password-stdin
-          echo "$TOKEN" | buck2 run homelab//buck2/bin:helm  -- registry login "$REGISTRY" -u '${{ github.actor }}' --password-stdin
-
-      - name: Build & push dev images + chart
-        env:
-          BUILDBUDDY_API_KEY: ${{ secrets.BUILDBUDDY_API_KEY }}
-          PR: ${{ github.event.pull_request.number }}
-          SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          set -euo pipefail
-          short="${SHA:0:7}"
-          # `sha` prefix keeps the identifier alphanumeric — an all-digit short
-          # SHA with a leading zero would be an invalid SemVer numeric identifier.
-          dev="0.0.0-pr${PR}.sha${short}"   # SemVer prerelease: sorts below releases
-          moving="pr-${PR}"                  # updated each push for this PR
-
-          buck2 run deploy//images/ingest:image.push    -- "$dev" "$moving"
-          buck2 run deploy//images/query-api:image.push -- "$dev" "$moving"
-          buck2 run deploy//images/engine:image.push    -- "$dev" "$moving"
-          buck2 run deploy//images/worker:image.push    -- "$dev" "$moving"
-
-          # Chart stamped to the dev version, digest-pinned to the dev images.
-          sed -i -E "s/^version:.*/version: $dev/; s/^appVersion:.*/appVersion: \"$dev\"/" \
-            deploy/chart/chart/Chart.yaml
-          buck2 run deploy//chart:chart.push
-
-          {
-            echo "### loom dev images (PR #${PR})"
-            echo ""
-            echo "- \`${INGEST_IMAGE}:${dev}\` (also \`:${moving}\`)"
-            echo "- \`${QUERY_API_IMAGE}:${dev}\` (also \`:${moving}\`)"
-            echo "- \`${ENGINE_IMAGE}:${dev}\` (also \`:${moving}\`)"
-            echo "- \`${WORKER_IMAGE}:${dev}\` (also \`:${moving}\`)"
-            echo "- chart \`${CHART_REPO}/loom:${dev}\`"
-          } >> "$GITHUB_STEP_SUMMARY"

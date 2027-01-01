@@ -331,7 +331,6 @@ actions:
           # The PR number. BuildBuddy documents no variable for it, so take one if
           # the runner happens to set it and otherwise ask GitHub which open PR has
           # this commit as its head (the repository is public; no token needed).
-          echo "runner variables: $(env | cut -d= -f1 | grep -E '^(GIT|CI|BUILDBUDDY|PR|PULL)' | sort | tr '\n' ' ')"
           pr="${GIT_PR_NUMBER:-}"
           if [ -z "$pr" ]; then
             pr="$(curl -fsSL -H 'Accept: application/vnd.github+json' \

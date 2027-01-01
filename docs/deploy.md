@@ -248,9 +248,11 @@ it applies as-is. The chart does not (yet) surface
 `LOOM_SHUTDOWN_TIMEOUT_MS` as a `values.yaml` field; operators set the env var
 directly on the service containers.
 
-## Release pipeline (`.github/workflows/release.yml`)
+## Release pipeline (`buildbuddy.yaml` + `.github/workflows/release.yml`)
 
-Three independent flows, by event — there is **no** auto-increment; versioned
+Three independent flows, by event — the push- and PR-triggered ones are
+BuildBuddy actions (`publish-images`, `dev-image`), the manual versioned release
+is the GitHub Actions workflow — there is **no** auto-increment; versioned
 releases are intentional.
 
 **Merge to `main` → `edge`.** Builds both images and pushes **immutable
@@ -271,7 +273,8 @@ tab with a version: it validates the format, refuses if `vX.Y.Z` already exists
 lack of push creds). On every commit it pushes dev preview images + chart:
 `…/loom-ingest:0.0.0-pr<N>.sha<short>` (plus a moving `pr-<N>` tag) and
 `charts/loom:0.0.0-pr<N>.sha<short>`. These SemVer prereleases sort below real
-releases. The pushed refs are written to the job summary.
+releases. It is the `dev-image` action in `buildbuddy.yaml`; the pushed refs
+are printed at the end of its log (linked from the PR's `dev-image` status).
 
 At a glance — **images** are immutable: `sha-<short>` (every main commit),
 `X.Y.Z` + `latest` (releases), `0.0.0-pr<N>.sha<short>` / `pr-<N>` (PR previews).
