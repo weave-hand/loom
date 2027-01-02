@@ -34,6 +34,12 @@ async fn readyz_tracks_the_cluster_and_recovers_after_the_cluster_returns() {
     let (status, body) = get(health_routes(vec![check.clone()]), "/readyz").await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(body["failed"][0]["dependency"], "postgres");
+    assert_eq!(
+        body["failed"][0]["error"], "connection check failed",
+        "the wire detail must stay redacted: /readyz is unauthenticated and may be \
+         externally routed, so a sqlx error (which can name the DB user, host or \
+         socket path) must go to the log, never the body"
+    );
     let (status, _) = get(health_routes(vec![check.clone()]), "/livez").await;
     assert_eq!(status, StatusCode::OK, "/livez must not depend on postgres");
 
