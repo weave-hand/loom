@@ -32,6 +32,9 @@ use control_plane_core::{
 /// A [`ControlPlane`] that delegates each of the seven concerns to an `inner`
 /// plane unless a test has overridden it. `begin()` always delegates to
 /// `inner` and is never overridable — see its doc comment below.
+///
+/// `TableControlPlane` is deliberately not implemented here; wrap the inner
+/// plane directly if a test needs `begin_table`.
 pub struct DelegatingControlPlane {
     inner: Arc<dyn ControlPlane>,
     catalog: Option<Arc<dyn Catalog + Send + Sync>>,
@@ -81,7 +84,8 @@ impl DelegatingControlPlane {
         self
     }
 
-    /// Override `lineage()`; every other concern still reaches `inner`.
+    /// Override `lineage()`; every other concern still reaches `inner`. Note
+    /// that `begin()` is NOT affected by this override — see its doc comment.
     #[must_use]
     pub fn with_lineage(mut self, lineage: Arc<dyn Lineage + Send + Sync>) -> Self {
         self.lineage = Some(lineage);
@@ -150,10 +154,10 @@ impl ControlPlane for DelegatingControlPlane {
     }
 
     /// Always delegates to `inner` and is deliberately NOT overridable: unlike
-    /// the seven accessors above, there is no `with_begin`/override field. A
-    /// swapped `queue()` does not change where `begin()`-staged work lands —
-    /// work staged in the `Tx` this returns reaches `inner`'s queue even when
-    /// `queue()` itself has been overridden to point at a different plane.
+    /// the seven accessors above, there is no `with_begin`/override field. Any
+    /// work staged on the returned `Tx` — `enqueue` and `emit` alike — reaches
+    /// `inner`'s queue/lineage even when `queue()`/`lineage()` have themselves
+    /// been overridden to point at a different plane.
     async fn begin(&self) -> Result<Box<dyn Tx + Send>> {
         self.inner.begin().await
     }
@@ -168,7 +172,7 @@ impl ControlPlane for DelegatingControlPlane {
 /// This is the "whole-item" `macro_rules!` shape, not the "single-method-inside
 /// a hand-written impl" shape: `macro_rules!` expands this invocation to a
 /// complete, ordinary `impl` item *before* `#[async_trait]` ever runs, so the
-/// attribute proc-macro sees a ordinary impl it can process normally. (The
+/// attribute proc-macro sees an ordinary impl it can process normally. (The
 /// other shape — invoking a `macro_rules!` for just one method's body inside a
 /// hand-written `#[async_trait] impl { ... }` — does not work: the attribute
 /// macro runs first and sees unexpanded macro-call tokens instead of methods.)
@@ -176,7 +180,14 @@ impl ControlPlane for DelegatingControlPlane {
 /// Every method signature is still listed explicitly, in trait-declaration
 /// order, so the set of implemented methods is as visible here as it was
 /// written out longhand — only the repeated `{ Err((self.fault)()) }` body and
-/// `async fn` ceremony is collapsed.
+/// `async fn` ceremony is collapsed. If `Acl`/`Auth` ever gains a method with
+/// a default body, it must be listed here explicitly too, since the compiler
+/// will not flag a defaulted method as missing from this list.
+///
+/// The matcher only accepts `&self`, non-generic methods; a `&mut self`
+/// method or one with its own generics/lifetimes fails to match with an
+/// opaque `no rules expected this token` error pointing at the signature
+/// list, not at the actual cause.
 macro_rules! faulting_impl {
     (
         impl $trait:ident for $ty:ident<F> {

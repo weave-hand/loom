@@ -165,10 +165,10 @@ attribution and libtest parallelism at zero slot cost. `testkit` now also
 ships shared test *doubles* — `DelegatingControlPlane` (an `Arc<dyn
 ControlPlane>` inner plus one optional override per concern, `begin()`
 always delegating to inner) and the factory-driven `FaultAcl`/`FaultAuth` —
-which retired four hand-rolled decorators (`FaultAcl`/`FaultAclCp`/`FaultAuth`
-in runtime's `fail_closed_logging`, `GatedOntology`/`GatedControlPlane` in
-query-api's `subscribe_http`) and replaced the `MissingType` ontology stub
-with a second, empty `MemoryControlPlane`; the cost is the loss of the
+which retired five hand-rolled doubles: `FaultAcl`/`FaultAclCp`/`FaultAuth`
+and `GatedControlPlane` (runtime's `fail_closed_logging` and query-api's
+`subscribe_http`) onto the kit, and `GatedOntology`/`MissingType` onto a
+second, narrowly-seeded `MemoryControlPlane`; the cost is the loss of the
 `unreachable!` tripwires, so an unexpected ontology call now returns real
 memory behaviour instead of panicking. `CountingAcl` in
 `read_page_single_resolve` stays local (single consumer, borrows its inner,
