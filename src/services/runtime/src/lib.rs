@@ -21,6 +21,9 @@ pub use admin::{AdminState, admin_openapi, admin_routes, require_admin};
 mod crypto;
 pub use crypto::{AuthError, generate_session_token, hash_password, token_sha256, verify_password};
 
+mod error;
+pub use error::Fault;
+
 mod openapi;
 pub use openapi::{
     BEARER_SCHEME_NAME, register_bearer_scheme, with_openapi, with_openapi_provider,
