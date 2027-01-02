@@ -1,5 +1,6 @@
 //! Worker service library: flush handler and supporting utilities.
 
+pub mod bucket_group;
 pub mod compact;
 pub mod consolidate;
 pub mod handler;

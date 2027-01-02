@@ -80,6 +80,18 @@ rust_test(
     ],
 )
 
+# Pure-logic test for the per-bucket row-partitioning primitive: splits a
+# compaction's fetched batches row-wise by loom_bucket so each coalesced
+# output file ends up single-bucket (Task 2 of #480 wires in the caller).
+rust_test(
+    name = "bucket-group",
+    crate = "bucket_group",
+    srcs = ["tests/bucket_group.rs"],
+    crate_root = "tests/bucket_group.rs",
+    edition = "2024",
+    deps = [":worker", "//third-party:arrow"],
+)
+
 # End-to-end test: needs engine + postgres fixture to stand up the server,
 # but the worker-bin target above must NOT pull in postgres.
 loom_fixture_test(
