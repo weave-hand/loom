@@ -17,6 +17,21 @@ use axum::response::{IntoResponse, Response};
 /// (for the operator-facing log line); `detail` is the underlying error's
 /// `Display`, captured eagerly at construction so the error type being
 /// wrapped need not outlive the `Fault`.
+///
+/// The render-time event is emitted under the fixed `loom::fault` tracing
+/// **target**, deliberately not the calling service's module path: a `tracing`
+/// target must be a literal, so hoisting the macro here would otherwise pin it
+/// to whatever module `Fault` happens to live in (and move again on a rename).
+/// This is a change from the pre-hoist code, which emitted these faults under
+/// the per-service `ingest::http` / `query_api::http` targets — operator greps
+/// and `RUST_LOG` directives now key on `loom::fault` instead, one stable name
+/// across every service.
+///
+/// `#[must_use]`: dropping a `Fault` without rendering it loses the fault
+/// entirely (logging happens at render time), which is the exact hazard this
+/// type exists to eliminate — so building one and discarding it warns.
+#[derive(Debug)]
+#[must_use]
 pub struct Fault {
     context: &'static str,
     detail: String,
@@ -36,7 +51,7 @@ impl Fault {
 
 impl IntoResponse for Fault {
     fn into_response(self) -> Response {
-        tracing::error!(error = %self.detail, "{}", self.context);
+        tracing::error!(target: "loom::fault", error = %self.detail, "{}", self.context);
         (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response()
     }
 }

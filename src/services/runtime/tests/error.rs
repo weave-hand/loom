@@ -57,6 +57,19 @@ async fn logs_detail_and_context_at_render() {
     );
 }
 
+/// The fault event rides a fixed `loom::fault` target, deliberately not the
+/// calling service's (or this module's) path, so operator greps and `RUST_LOG`
+/// directives stay stable across services and refactors.
+#[tokio::test]
+#[traced_test]
+async fn event_target_is_pinned_to_loom_fault() {
+    let (_, _) = render(Fault::new("widget read fault", "detail-boom")).await;
+    assert!(
+        logs_contain("loom::fault"),
+        "the fault event must be emitted under the fixed loom::fault target"
+    );
+}
+
 /// ingest carries an unrendered `Fault` inside its error variant, so construction
 /// must be silent — logging belongs to `into_response`, once.
 #[tokio::test]
@@ -64,5 +77,9 @@ async fn logs_detail_and_context_at_render() {
 async fn construction_does_not_log() {
     let f = Fault::new("widget read fault", "detail-boom");
     assert!(!logs_contain("detail-boom"), "Fault::new must not log");
+    assert!(
+        !logs_contain("widget read fault"),
+        "Fault::new must not log the context either"
+    );
     drop(f);
 }
