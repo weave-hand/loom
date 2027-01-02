@@ -167,8 +167,8 @@ pub fn compact_routes(state: AppState, auth: service_runtime::AuthState) -> Rout
 /// Operator action: request compaction of `{schema}.{table}`. Admin-gated
 /// (`compact_routes`). Routes through the shared guard helper the auto-trigger
 /// uses, so operator and auto jobs dedup against each other and the same
-/// eligibility guards (declared stream tables, changelog tables, shadow-flagged
-/// tables) refuse. Eager policy: `min_small_files: 2` — the worker's own
+/// eligibility guards (declared stream tables, shadow-flagged tables) refuse.
+/// Eager policy: `min_small_files: 2` — the worker's own
 /// convergence floor — so an explicit request compacts any compactable pair
 /// without waiting for `LOOM_COMPACT_TRIGGER_FILES`.
 #[utoipa::path(
@@ -179,7 +179,7 @@ pub fn compact_routes(state: AppState, auth: service_runtime::AuthState) -> Rout
     ),
     responses(
         (status = 202, description = "Compaction job enqueued", body = JobAck),
-        (status = 200, description = "Suppressed — the body is `{\"job_id\": null}`: the table is ineligible (declared stream / changelog / shadow-flagged), has nothing to compact (< 2 small files), or a compact_table job is already pending"),
+        (status = 200, description = "Suppressed — the body is `{\"job_id\": null}`: the table is ineligible (declared stream / shadow-flagged), has nothing to compact (< 2 small files), or a compact_table job is already pending"),
         (status = 401, description = "Missing or invalid bearer token"),
         (status = 403, description = "Caller does not hold the reserved admin role"),
         (status = 404, description = "Unknown table (never written)"),
@@ -237,7 +237,7 @@ pub(crate) async fn compact(
             Json(serde_json::json!({ "job_id": id.0.to_string() })),
         )
             .into_response()),
-        // Suppressed: ineligible (stream / changelog / shadow), nothing to do
+        // Suppressed: ineligible (stream / shadow), nothing to do
         // (< 2 small files), or deduped against a pending job. v1 deliberately
         // does not distinguish the reasons — the guard returns no granularity.
         None => Ok((StatusCode::OK, Json(serde_json::json!({ "job_id": null }))).into_response()),
