@@ -35,6 +35,61 @@ impl BucketGroup {
     }
 }
 
+/// Resolve `batch`'s `BUCKET_COLUMN` and downcast it to `Int32Array`.
+///
+/// `Err(ArrowError::SchemaError)` when the column is absent or is not
+/// `Int32`, never a panic.
+fn bucket_column(batch: &RecordBatch) -> Result<&Int32Array, ArrowError> {
+    let bucket_idx = batch
+        .schema()
+        .index_of(BUCKET_COLUMN)
+        .map_err(|e| ArrowError::SchemaError(format!("missing {BUCKET_COLUMN} column: {e}")))?;
+    batch
+        .column(bucket_idx)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .ok_or_else(|| ArrowError::SchemaError(format!("{BUCKET_COLUMN} is not Int32")))
+}
+
+/// The distinct non-null bucket values present in `col`, plus whether any
+/// NULL is present.
+fn distinct_buckets(col: &Int32Array) -> (BTreeSet<i32>, bool) {
+    let mut distinct_non_null: BTreeSet<i32> = BTreeSet::new();
+    let mut has_null = false;
+    for i in 0..col.len() {
+        if col.is_null(i) {
+            has_null = true;
+        } else {
+            distinct_non_null.insert(col.value(i));
+        }
+    }
+    (distinct_non_null, has_null)
+}
+
+/// Slice `batch` down to the rows whose `col` value matches `want`
+/// (`Some(v)` for bucket `v`, `None` for the NULL bucket), dropping the
+/// slice entirely when it has zero rows.
+fn slice_matching(
+    batch: &RecordBatch,
+    col: &Int32Array,
+    want: Option<i32>,
+) -> Result<Option<RecordBatch>, ArrowError> {
+    let mask: BooleanArray = (0..col.len())
+        .map(|i| {
+            Some(match want {
+                Some(v) => !col.is_null(i) && col.value(i) == v,
+                None => col.is_null(i),
+            })
+        })
+        .collect();
+    let slice = filter_record_batch(batch, &mask)?;
+    if slice.num_rows() > 0 {
+        Ok(Some(slice))
+    } else {
+        Ok(None)
+    }
+}
+
 /// Partition `batches` row-wise by their `BUCKET_COLUMN` value.
 ///
 /// Returns `Ok(None)` when `batches` is empty, or when the first batch's
@@ -64,46 +119,17 @@ pub fn partition_by_bucket(
     let mut null_batches: Vec<RecordBatch> = Vec::new();
 
     for batch in batches {
-        let bucket_idx = batch
-            .schema()
-            .index_of(BUCKET_COLUMN)
-            .map_err(|e| ArrowError::SchemaError(format!("missing {BUCKET_COLUMN} column: {e}")))?;
-        let bucket_col = batch
-            .column(bucket_idx)
-            .as_any()
-            .downcast_ref::<Int32Array>()
-            .ok_or_else(|| ArrowError::SchemaError(format!("{BUCKET_COLUMN} is not Int32")))?;
-
-        // Collect the distinct bucket values (plus a null flag) present in
-        // this batch; masks are built per-value below.
-        let mut distinct_non_null: BTreeSet<i32> = BTreeSet::new();
-        let mut has_null = false;
-        for i in 0..bucket_col.len() {
-            if bucket_col.is_null(i) {
-                has_null = true;
-            } else {
-                distinct_non_null.insert(bucket_col.value(i));
-            }
-        }
+        let bucket_col = bucket_column(batch)?;
+        let (distinct_non_null, has_null) = distinct_buckets(bucket_col);
 
         for v in distinct_non_null {
-            let mask: BooleanArray = (0..bucket_col.len())
-                .map(|i| Some(!bucket_col.is_null(i) && bucket_col.value(i) == v))
-                .collect();
-            let slice = filter_record_batch(batch, &mask)?;
-            if slice.num_rows() > 0 {
+            if let Some(slice) = slice_matching(batch, bucket_col, Some(v))? {
                 by_bucket.entry(v).or_default().push(slice);
             }
         }
 
-        if has_null {
-            let mask: BooleanArray = (0..bucket_col.len())
-                .map(|i| Some(bucket_col.is_null(i)))
-                .collect();
-            let slice = filter_record_batch(batch, &mask)?;
-            if slice.num_rows() > 0 {
-                null_batches.push(slice);
-            }
+        if has_null && let Some(slice) = slice_matching(batch, bucket_col, None)? {
+            null_batches.push(slice);
         }
     }
 
