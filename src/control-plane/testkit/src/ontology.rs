@@ -50,6 +50,7 @@ pub async fn ontology_contract<O: Ontology>(o: &O) {
     constraints_and_derived_contract(o).await;
     links_contract(o).await;
     actions_contract(o).await;
+    action_downstream_contract(o).await;
     vector_indexes_contract(o).await;
     descriptions_contract(o).await;
 }
@@ -793,6 +794,52 @@ pub async fn actions_contract<O: Ontology>(o: &O) {
         "redefine clears binds"
     );
 
+    // --- delete_action: gone from get + list, idempotent, re-definable ---
+    let create_widget_again = o
+        .get_action(&ActionName("createWidget".into()))
+        .await
+        .expect("fetch action before delete");
+    o.delete_action(&ActionName("createWidget".into()))
+        .await
+        .expect("delete_action");
+    assert!(matches!(
+        o.get_action(&ActionName("createWidget".into())).await,
+        Err(ControlPlaneError::NotFound(_))
+    ));
+    assert!(
+        !o.list_actions(PageReq::unbounded())
+            .await
+            .expect("list after delete")
+            .items
+            .iter()
+            .any(|a| a.name.0 == "createWidget"),
+        "deleted action not listed"
+    );
+    o.delete_action(&ActionName("createWidget".into()))
+        .await
+        .expect("delete_action is idempotent");
+    o.define_action(create_widget_again)
+        .await
+        .expect("re-define action after delete");
+    assert!(
+        o.get_action(&ActionName("createWidget".into()))
+            .await
+            .is_ok(),
+        "re-defined action readable"
+    );
+}
+
+pub async fn action_downstream_contract<O: Ontology>(o: &O) {
+    o.define_type(
+        ObjectType::build("Gadget", ("main", "gadget"))
+            .prop_req("id", "Long")
+            .prop("name", "String")
+            .prop("status", "String")
+            .done(),
+    )
+    .await
+    .expect("define Gadget");
+
     // --- Action downstream round-trip (slice 4) ---
     // An action WITH downstream templates round-trips unchanged on both adapters
     // (memory + postgres). `Gadget` is already seeded above with an `id` property,
@@ -843,40 +890,6 @@ pub async fn actions_contract<O: Ontology>(o: &O) {
     assert!(
         got_plain.downstream.is_empty(),
         "action without downstream returns empty downstream (back-compat)"
-    );
-
-    // --- delete_action: gone from get + list, idempotent, re-definable ---
-    let create_widget_again = o
-        .get_action(&ActionName("createWidget".into()))
-        .await
-        .expect("fetch action before delete");
-    o.delete_action(&ActionName("createWidget".into()))
-        .await
-        .expect("delete_action");
-    assert!(matches!(
-        o.get_action(&ActionName("createWidget".into())).await,
-        Err(ControlPlaneError::NotFound(_))
-    ));
-    assert!(
-        !o.list_actions(PageReq::unbounded())
-            .await
-            .expect("list after delete")
-            .items
-            .iter()
-            .any(|a| a.name.0 == "createWidget"),
-        "deleted action not listed"
-    );
-    o.delete_action(&ActionName("createWidget".into()))
-        .await
-        .expect("delete_action is idempotent");
-    o.define_action(create_widget_again)
-        .await
-        .expect("re-define action after delete");
-    assert!(
-        o.get_action(&ActionName("createWidget".into()))
-            .await
-            .is_ok(),
-        "re-defined action readable"
     );
 }
 

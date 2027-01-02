@@ -29,6 +29,12 @@ async fn memory_passes_ontology_actions_contract() {
 }
 
 #[tokio::test]
+async fn memory_passes_ontology_action_downstream_contract() {
+    let cp = control_plane_memory::MemoryControlPlane::new(std::time::Duration::from_millis(300));
+    control_plane_testkit::ontology::action_downstream_contract(&cp).await;
+}
+
+#[tokio::test]
 async fn memory_passes_ontology_vector_indexes_contract() {
     let cp = control_plane_memory::MemoryControlPlane::new(std::time::Duration::from_millis(300));
     control_plane_testkit::ontology::vector_indexes_contract(&cp).await;

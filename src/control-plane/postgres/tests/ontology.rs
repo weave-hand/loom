@@ -36,6 +36,13 @@ async fn postgres_passes_ontology_actions_contract() {
 }
 
 #[tokio::test]
+async fn postgres_passes_ontology_action_downstream_contract() {
+    let fixture = PgFixture::shared();
+    let cp = fixture.fresh_control_plane().await;
+    control_plane_testkit::ontology::action_downstream_contract(&cp).await;
+}
+
+#[tokio::test]
 async fn postgres_passes_ontology_vector_indexes_contract() {
     let fixture = PgFixture::shared();
     let cp = fixture.fresh_control_plane().await;
