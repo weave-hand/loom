@@ -268,7 +268,10 @@ container port, which proved only that something had bound the socket):
 The dependency set is per-service: **ingest has one** (`postgres`, a `select 1`
 on its own pool); **query-api has two** (`postgres`, then `engine` — an Arrow
 Flight handshake against the engine sidecar over the shared unix-domain socket,
-which is the same round-trip every read takes). Each check is bounded by
+which the engine answers from a fixed response, so it proves the engine is
+serving and nothing more; it touches no Postgres and no catalog, and is *not*
+the `CommandStatementQuery` round-trip a governed read takes). Each check is
+bounded by
 `service_runtime::READY_CHECK_TIMEOUT` (**1 second**) — the single home for the
 readiness timeout, so no individual check carries one of its own — and the
 checks run **sequentially with no short-circuit**, because the 503 body must
@@ -287,10 +290,13 @@ a test asserting that absence): they are orchestrator infrastructure, not part
 of loom's public API. One consequence drives the body format: with
 `gateway.enabled=true` and the default `gateway.matchPath: /`, that prefix is
 routed straight at the service port, so `/readyz` is reachable from outside the
-cluster with no credentials. The 503 `error` detail is a **fixed, content-free
-string** for exactly that reason — the real error (which can name the database
-user, host, or socket path) goes to the log at WARN, where an operator with
-cluster access can read it. Do not "improve" the probe by echoing the
+cluster with no credentials. Every 503 `error` detail is therefore
+**content-free** — each check's own failure arm returns a fixed string
+(`connection check failed`, `handshake failed`), and the router's timeout arm
+synthesises the only other one, `timed out after 1000ms`, which names the
+budget and nothing about the dependency. The real error (which can name the
+database user, host, or socket path) goes to the log at WARN, where an operator
+with cluster access can read it. Do not "improve" the probe by echoing the
 underlying error onto the wire.
 
 **The worker and the engine sidecar keep no probes**, and that is not an

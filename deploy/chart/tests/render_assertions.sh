@@ -110,6 +110,16 @@ for scope in ingest_deploy qapi_deploy; do
   "$scope" "$OUT" | has 'path: /livez'
   "$scope" "$OUT" | hasnt 'tcpSocket'
 done
+# The loop above only proves both paths appear SOMEWHERE in each Deployment, so
+# swapping /livez and /readyz between the two probes would still pass it. Anchor
+# each path to the probe it actually sits under: from `<kind>Probe:` to that
+# block's first `path:` line (the probe's own, since httpGet.path leads the
+# block; `mountPath:`/`matchPath:` lines are all further down the document).
+probe_path() { "$1" "$2" | awk -v p="$3" '$0 ~ p"Probe:"{f=1} f && /path:/{print; exit}'; }
+for scope in ingest_deploy qapi_deploy; do
+  probe_path "$scope" "$OUT" readiness | has 'path: /readyz'
+  probe_path "$scope" "$OUT" liveness | has 'path: /livez'
+done
 # The probe budget must exceed the service's own worst-case readiness wait
 # (n_deps x READY_CHECK_TIMEOUT = 2s for query-api).
 qapi_deploy "$OUT" | has 'timeoutSeconds: 3'
