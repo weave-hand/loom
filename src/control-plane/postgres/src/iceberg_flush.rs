@@ -15,8 +15,6 @@
 //! turn a transiently-invisible row into a SILENT SKIP — the MV would commit a delta that never
 //! contained it, and advance past it forever.
 
-use std::sync::Arc;
-
 use arrow_array::{Array, BooleanArray, RecordBatch, StringArray};
 use arrow_select::filter::filter_record_batch;
 use control_plane_core::{
@@ -31,8 +29,8 @@ use crate::backend;
 use crate::iceberg_catalog::IcebergCatalog;
 use crate::iceberg_inline::has_shadow;
 use crate::iceberg_landing::{
-    append_parquet_snapshot, augment_with_framing, changelog_table_ref, coerce_batch_to_ice,
-    ensure_iceberg_table,
+    append_parquet_snapshot, augment_with_framing, changelog_table_ref, checked_arrow_schema,
+    coerce_batch_to_ice, ensure_iceberg_table,
 };
 use crate::iceberg_mirror::{live_table_id, reset_inline_trigger};
 use crate::iceberg_sql_catalog::{CommitExtras, InlineEndCap, SqlCatalog};
@@ -295,14 +293,13 @@ async fn flush_locked_cdc(
     // `iceberg_landing::land_parquet_stream`'s atomic direct-write retry).
     let mut attempt: u32 = 0;
     let new_snap = loop {
-        let base_arrow = Arc::new(
-            iceberg::arrow::schema_to_arrow_schema(base_table.metadata().current_schema())
-                .map_err(backend)?,
-        );
-        let clog_arrow = Arc::new(
-            iceberg::arrow::schema_to_arrow_schema(clog_table.metadata().current_schema())
-                .map_err(backend)?,
-        );
+        // Derived AND re-checked inside the loop: a lost CAS reloads both tables, so a
+        // reload must not inherit a check made before it. Both loads must agree with
+        // `full_columns` BEFORE either coerce — see `assert_physical_schema_agrees` for the
+        // producers of a disagreeing table and why the computed `__changelog` name is the
+        // most exposed of them.
+        let base_arrow = checked_arrow_schema(table, &base_table, &full_columns)?;
+        let clog_arrow = checked_arrow_schema(&clog_ref, &clog_table, &full_columns)?;
         let base_coerced = coerce_batch_to_ice(&base_batch, &base_arrow, &full_columns)?;
         let clog_coerced = coerce_batch_to_ice(&all_batch, &clog_arrow, &full_columns)?;
 

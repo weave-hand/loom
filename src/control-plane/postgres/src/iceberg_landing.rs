@@ -19,6 +19,7 @@ use control_plane_core::{
     SnapshotId, TableRef,
 };
 use iceberg::spec::{ListType, NestedField, PrimitiveType, Schema as IceSchema, Type};
+use iceberg::table::Table;
 use iceberg::{Catalog as IceCatalog, NamespaceIdent, TableCreation, TableIdent};
 use sqlx::PgPool;
 
@@ -337,11 +338,10 @@ pub(crate) async fn append_parquet_snapshot(
     // field-id-bearing schema. Positional alignment is safe here because `batches`
     // were already projected to `full_columns` order (= the table schema order) by
     // `align_to_columns` upstream (batch path) or by the physical mirror read
-    // (stream flush path).
-    let ice_arrow = Arc::new(
-        iceberg::arrow::schema_to_arrow_schema(ice_table.metadata().current_schema())
-            .map_err(backend)?,
-    );
+    // (stream flush path). `checked_arrow_schema` also refuses a loaded table that
+    // disagrees with `full_columns` — `ensure_iceberg_table` above no-ops on a
+    // pre-existing table, so the schema just loaded need not be this write's.
+    let ice_arrow = checked_arrow_schema(table, &ice_table, &full_columns)?;
     let batches = batches
         .into_iter()
         .map(|b| coerce_batch_to_ice(&b, &ice_arrow, &full_columns))
@@ -706,6 +706,69 @@ pub(crate) fn augment_with_framing(
     }
 }
 
+/// Refuse a write whose physical Iceberg schema disagrees with the column view it is about
+/// to write.
+///
+/// [`ensure_iceberg_table`] is create-if-absent and no-ops on an existing table, so neither
+/// Parquet path can assume the table it loaded was created with this write's framing
+/// decision — a bare table left behind by a rolled-back multi-target write
+/// (`iceberg_control_plane`'s held-tx create, `write_steps`' pre-tx create) or a table
+/// that diverged before the mode claim existed (#623) both land here. The disagreement is
+/// otherwise invisible: [`coerce_batch_to_ice`] iterates the ICEBERG field list, so too few
+/// fields silently DROP the stamped framing columns — committing unframed rows into a
+/// declared stream table, which is exactly the divergence #624 is about — and too many
+/// index past the batch's columns and PANIC. Name equality (not just arity) so a reordered
+/// or renamed schema is caught too.
+///
+/// [`crate::iceberg_flush::flush_table`]'s CDC branch has the same exposure twice over, at a
+/// site neither Parquet landing path covers: it loads the base AND the `__changelog` table
+/// and coerces against both. The changelog's name is computed ([`changelog_table_ref`]), not
+/// reserved, so its create-if-absent adopts whatever already exists under it, framed or not
+/// — with one carve-out: a CDC declare refused by the mode claim is NOT such a producer,
+/// because [`land_cdc`] creates the changelog with framing hardcoded on, so that orphan is
+/// already correct (see the NOTE at its create site above).
+fn assert_physical_schema_agrees(
+    table: &TableRef,
+    ice_arrow: &Schema,
+    full_columns: &[ColumnSpec],
+) -> Result<()> {
+    let physical: Vec<&str> = ice_arrow
+        .fields()
+        .iter()
+        .map(|f| f.name().as_str())
+        .collect();
+    let expected: Vec<&str> = full_columns.iter().map(|c| c.name.as_str()).collect();
+    if physical != expected {
+        return Err(ControlPlaneError::Validation(format!(
+            "physical schema disagrees: {}.{} has Iceberg fields {physical:?}, this write \
+             expects {expected:?}",
+            table.schema, table.name
+        )));
+    }
+    Ok(())
+}
+
+/// Derive `table`'s field-id-bearing arrow schema from the loaded Iceberg table, and verify it
+/// agrees with the column view about to be written before any batch is coerced against it.
+///
+/// Every Parquet write path needs both halves together — the field-id schema is what
+/// [`coerce_batch_to_ice`] rewraps against, and that rewrap is exactly what silently drops or
+/// over-indexes columns when the loaded table disagrees (the failure mode
+/// [`assert_physical_schema_agrees`] documents). Keeping them in one place means a new
+/// load-then-write path cannot pick up the schema without also picking up the check.
+pub(crate) fn checked_arrow_schema(
+    table: &TableRef,
+    ice_table: &Table,
+    full_columns: &[ColumnSpec],
+) -> Result<Arc<Schema>> {
+    let ice_arrow = Arc::new(
+        iceberg::arrow::schema_to_arrow_schema(ice_table.metadata().current_schema())
+            .map_err(backend)?,
+    );
+    assert_physical_schema_agrees(table, &ice_arrow, full_columns)?;
+    Ok(ice_arrow)
+}
+
 /// The durable changelog table's `TableRef` for a CDC base table: same schema,
 /// name suffixed `__changelog` (slice 2b, spec §4).
 pub fn changelog_table_ref(base: &TableRef) -> TableRef {
@@ -976,7 +1039,29 @@ async fn land_parquet(
             .await;
     }
 
-    // BATCH path — unchanged.
+    // BATCH path. `effective == None` means this table had no `stream.stream_table` row when
+    // the claim committed, so the EXPECTED trigger here is the `changelog_table_id` arm: a
+    // direct write addressed at a CDC table's `<base>__changelog`, which `land_cdc` created
+    // WITH framing and which this path cannot frame. The `table_id = $1` arm can also fire,
+    // because this is a post-claim read on a POOLED connection, not the claim's transaction:
+    // a declaration committing in that window makes this a plain batch land at a now-declared
+    // stream table. The refusal is still correct there (this path cannot stamp framing), only
+    // its message is less apt — it names "transform and multi-target write paths".
+    //
+    // Every other PARQUET write path already takes this guard (`write_steps`,
+    // `IcebergTx::commit`, `overwrite_with_cap`); `land_parquet`'s batch branch was the last
+    // Parquet path without it. The set of write paths is NOT complete: the inline tier
+    // (`iceberg_inline`) carries no equivalent refusal, and `land_cdc` routes a small enough
+    // write there instead of here — tracked separately (see #703).
+    //
+    // The legitimate changelog writer is `iceberg_flush::flush_locked_cdc`, which commits both
+    // the base and changelog tables through `append_batches_on_tx` directly and never through
+    // `land_parquet`.
+    {
+        let mut conn = pool.acquire().await.map_err(backend)?;
+        crate::stream::pg_refuse_stream_target(&mut conn, table).await?;
+    }
+
     append_parquet_snapshot(
         pool,
         catalog,
@@ -1043,11 +1128,10 @@ async fn land_parquet_stream(
     let ns = NamespaceIdent::new(table.schema.clone());
     let ident = TableIdent::new(ns, table.name.clone());
     let mut ice_table = catalog.load_table(&ident).await.map_err(backend)?;
-    let ice_arrow = Arc::new(
-        iceberg::arrow::schema_to_arrow_schema(ice_table.metadata().current_schema())
-            .map_err(backend)?,
-    );
     let full_columns = augment_with_framing(columns, true);
+    // Checked BEFORE the attempt loop, so no offset run is ever reserved for a write whose
+    // stamped framing `coerce_batch_to_ice` would silently drop.
+    let ice_arrow = checked_arrow_schema(table, &ice_table, &full_columns)?;
 
     // Atomic attempt loop, reusing the batch path's retry budget/backoff.
     let mut attempt: u32 = 0;
@@ -1381,8 +1465,12 @@ async fn overwrite_with_cap(
     // Refuse a declared stream/CDC target. The framing-preserving overwrite exists for
     // exactly ONE caller — the CDC consolidate fold, via `overwrite_stream_base`. Every
     // other caller supplies user-columns-only batches; letting one land on a framed table
-    // either destroys the offset range (the truncate branch) or panics in
-    // `coerce_batch_to_ice` (the batch is three columns short of the framed schema).
+    // either destroys the offset range (the truncate branch) or, on the non-empty branch, is
+    // refused by `checked_arrow_schema` as a `Validation` (the batch is three columns short
+    // of the framed schema — before that guard it PANICKED in `coerce_batch_to_ice`). This
+    // refusal still earns its place: it is what the truncate branch has (that branch writes no
+    // Parquet, so `checked_arrow_schema` never runs), and it names the actual fault instead
+    // of a schema disagreement.
     //
     // Pre-flight, on its own connection: the non-empty branch's commit tx is opened deep
     // inside `append_parquet_snapshot`. A stream declaration is never removed, so the only

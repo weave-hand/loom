@@ -4,41 +4,18 @@
 //! snapshot commits). A write above `inline_byte_limit` routes to `land_parquet`.
 
 use std::collections::HashMap;
-use std::fs::File;
-use std::sync::Arc;
 
-use arrow_array::{Int32Array, Int64Array, RecordBatch, StringArray};
-use arrow_schema::{DataType, Field, Schema};
 use control_plane_core::{
-    Catalog, ColumnSpec, ControlPlaneError, DatasetId, EventType, LineageEvent, PageReq, Result,
-    RunId, SnapshotId, TableRef,
+    Catalog, ControlPlaneError, DatasetId, EventType, LineageEvent, Result, RunId, SnapshotId,
+    TableRef,
 };
 use control_plane_postgres::fixture::PgFixture;
 use control_plane_postgres::iceberg_catalog::IcebergCatalog;
 use control_plane_postgres::iceberg_landing::{InlineLimits, land};
 use control_plane_postgres::iceberg_sql_catalog::SqlCatalog;
 use loom_test_seed::local_sql_catalog;
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use sqlx::PgPool;
-
-fn columns() -> Vec<ColumnSpec> {
-    vec![ColumnSpec {
-        name: "id".into(),
-        ty: "long".into(),
-        nullable: false,
-    }]
-}
-
-/// A schema + single batch of `rows` rows with one `id: long` column.
-fn body(rows: i64) -> (Arc<Schema>, Vec<RecordBatch>) {
-    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
-    let batch = RecordBatch::try_new(
-        schema.clone(),
-        vec![Arc::new(Int64Array::from((0..rows).collect::<Vec<_>>()))],
-    )
-    .expect("batch");
-    (schema, vec![batch])
-}
+use stream_race_support::{assert_gapless_per_bucket, body, columns, parquet_framing};
 
 fn lineage(table: &TableRef) -> LineageEvent {
     LineageEvent {
@@ -116,72 +93,6 @@ async fn land_large_batch(
     )
     .await
     .expect("land large batch")
-}
-
-/// Read every live Parquet file's `(loom_bucket, loom_offset)` rows at `at`, via
-/// the real parquet reader — proving the framing is IN the written files. Also
-/// asserts the `loom_change_kind` framing column is present and always `"+I"`.
-async fn parquet_framing(
-    ice: &IcebergCatalog,
-    table: &TableRef,
-    at: SnapshotId,
-) -> Vec<(i32, i64)> {
-    let files = ice
-        .files(table, at, PageReq::unbounded())
-        .await
-        .expect("files");
-    let mut out = Vec::new();
-    for f in files.items {
-        let path = f.path.strip_prefix("file://").unwrap_or(&f.path);
-        let reader =
-            ParquetRecordBatchReaderBuilder::try_new(File::open(path).expect("open parquet"))
-                .expect("parquet reader")
-                .build()
-                .expect("build reader");
-        for b in reader {
-            let b = b.expect("batch");
-            let kind_idx = b
-                .schema()
-                .index_of("loom_change_kind")
-                .expect("loom_change_kind col");
-            let bucket_idx = b.schema().index_of("loom_bucket").expect("loom_bucket col");
-            let offset_idx = b.schema().index_of("loom_offset").expect("loom_offset col");
-            let kcol = b
-                .column(kind_idx)
-                .as_any()
-                .downcast_ref::<StringArray>()
-                .expect("loom_change_kind is Utf8");
-            let bcol = b
-                .column(bucket_idx)
-                .as_any()
-                .downcast_ref::<Int32Array>()
-                .expect("loom_bucket is Int32");
-            let ocol = b
-                .column(offset_idx)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .expect("loom_offset is Int64");
-            for i in 0..b.num_rows() {
-                assert_eq!(kcol.value(i), "+I", "insert change kind");
-                out.push((bcol.value(i), ocol.value(i)));
-            }
-        }
-    }
-    out
-}
-
-/// Each bucket's offsets, sorted, must be exactly `0..n` (gapless, no duplicates).
-fn assert_gapless_per_bucket(offsets: &[(i32, i64)]) {
-    assert!(!offsets.is_empty(), "expected some framed rows");
-    let mut by_bucket: HashMap<i32, Vec<i64>> = HashMap::new();
-    for (b, o) in offsets {
-        by_bucket.entry(*b).or_default().push(*o);
-    }
-    for (bucket, mut os) in by_bucket {
-        os.sort_unstable();
-        let want: Vec<i64> = (0..os.len() as i64).collect();
-        assert_eq!(os, want, "bucket {bucket} offsets must be gapless: {os:?}");
-    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

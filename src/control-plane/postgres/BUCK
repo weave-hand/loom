@@ -1187,6 +1187,7 @@ loom_fixture_test(
         "//src/testing:seed",
         "//third-party:parquet",
         ":postgres",
+        ":stream-race-support",
         "//src/control-plane/core:core",
         "//third-party:arrow-array",
         "//third-party:arrow-schema",
@@ -1910,6 +1911,7 @@ loom_fixture_test(
         "//src/control-plane/core:core",
         "//third-party:arrow-array",
         "//third-party:arrow-schema",
+        "//third-party:iceberg",
         "//third-party:serde_json",
         "//third-party:sqlx",
         "//third-party:tempfile",
@@ -1950,9 +1952,10 @@ loom_fixture_test(
     ],
 )
 
-# Shared arrangement for the two direct-write stream/batch race tests below: the
-# deterministic lost-create-race driver plus the column/batch/lineage builders both
-# need. A rust_library (not a loom_fixture_test), like :gc-test-support.
+# Shared arrangement for the direct-write stream/batch race tests below (and the
+# Parquet framing read-back helpers :stream-parquet-atomic consumes): the
+# deterministic lost-create-race driver plus the column/batch/lineage builders all
+# of them need. A rust_library (not a loom_fixture_test), like :gc-test-support.
 rust_library(
     name = "stream-race-support",
     crate = "stream_race_support",
@@ -1966,6 +1969,7 @@ rust_library(
         "//third-party:arrow-array",
         "//third-party:arrow-schema",
         "//third-party:iceberg",
+        "//third-party:parquet",
         "//third-party:serde_json",
         "//third-party:sqlx",
         "//third-party:tempfile",
@@ -1997,6 +2001,36 @@ loom_fixture_test(
         "//src/control-plane/core:core",
         "//third-party:sqlx",
         "//third-party:tokio",
+    ],
+)
+
+loom_fixture_test(
+    name = "stream-batch-land-reroute",
+    crate = "stream_batch_land_reroute",
+    srcs = ["tests/stream_batch_land_reroute.rs"],
+    crate_root = "tests/stream_batch_land_reroute.rs",
+    deps = [
+        ":stream-race-support",
+        ":postgres",
+        "//src/control-plane/core:core",
+        "//third-party:sqlx",
+        "//third-party:tokio",
+    ],
+)
+
+loom_fixture_test(
+    name = "stream-physical-schema-agrees",
+    crate = "stream_physical_schema_agrees",
+    srcs = ["tests/stream_physical_schema_agrees.rs"],
+    crate_root = "tests/stream_physical_schema_agrees.rs",
+    deps = [
+        ":stream-race-support",
+        ":postgres",
+        "//src/control-plane/core:core",
+        "//third-party:iceberg",
+        "//third-party:parquet",
+        "//third-party:tokio",
+        "//third-party:uuid",
     ],
 )
 
