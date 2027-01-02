@@ -47,6 +47,8 @@ use control_plane_postgres::iceberg_sql_catalog::{
 use control_plane_postgres::vector_index::build_vector_index;
 use iceberg::CatalogBuilder;
 use iceberg::io::LocalFsStorageFactory;
+use iceberg::spec::{NestedField, PrimitiveType, Schema as IceSchema, Type};
+use iceberg::{Catalog, NamespaceIdent, TableCreation};
 
 /// The canonical vec4 landing columns: `id: long` + `embedding: vector(4)`.
 pub fn vec4_columns() -> Vec<ColumnSpec> {
@@ -225,6 +227,61 @@ pub async fn local_sql_catalog(dsn: String, warehouse: &str) -> SqlCatalog {
         .load("loom", props)
         .await
         .expect("catalog")
+}
+
+/// One Iceberg field for `spec`, mirroring what `ice_schema`/`primitive_from` build for
+/// the three logical types this family uses (`long`/`integer`/`string`): `nullable` maps
+/// to optional-vs-required, and `integer` to Iceberg `int`.
+pub fn ice_field(id: i32, spec: &ColumnSpec) -> Arc<NestedField> {
+    let ty = Type::Primitive(match spec.ty.as_str() {
+        "long" => PrimitiveType::Long,
+        "integer" => PrimitiveType::Int,
+        "string" => PrimitiveType::String,
+        other => panic!("test fixture has no iceberg mapping for {other:?}"),
+    });
+    Arc::new(if spec.nullable {
+        NestedField::optional(id, &spec.name, ty)
+    } else {
+        NestedField::required(id, &spec.name, ty)
+    })
+}
+
+/// Create the Iceberg namespace + table for `table` with exactly `cols` as its physical
+/// schema — field ids sequential from 1 in `cols` order, exactly as `ice_schema` assigns
+/// them. Deliberately bypasses `ensure_iceberg_table` (which is `pub(crate)` and would
+/// pick the framing itself) and goes through the public `iceberg::Catalog`, so a test —
+/// in any crate — can plant a physical schema that disagrees with the write it then
+/// drives. The location is left unset so the catalog derives it from the warehouse, as
+/// production does.
+pub async fn create_iceberg_table(catalog: &SqlCatalog, table: &TableRef, cols: &[ColumnSpec]) {
+    let ns = NamespaceIdent::new(table.schema.clone());
+    if !catalog
+        .namespace_exists(&ns)
+        .await
+        .expect("namespace_exists")
+    {
+        catalog
+            .create_namespace(&ns, HashMap::new())
+            .await
+            .expect("create_namespace");
+    }
+    let fields: Vec<Arc<NestedField>> = cols
+        .iter()
+        .enumerate()
+        .map(|(i, c)| ice_field(i32::try_from(i).expect("field id") + 1, c))
+        .collect();
+    let schema = IceSchema::builder()
+        .with_fields(fields)
+        .build()
+        .expect("iceberg schema");
+    let creation = TableCreation::builder()
+        .name(table.name.clone())
+        .schema(schema)
+        .build();
+    catalog
+        .create_table(&ns, creation)
+        .await
+        .expect("create_table");
 }
 
 /// Downcast the identity column (column 0, `Int64Array`) → `Vec<i64>` in row order.

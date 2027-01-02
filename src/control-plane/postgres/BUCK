@@ -2041,6 +2041,7 @@ loom_fixture_test(
         ":stream-race-support",
         ":postgres",
         "//src/control-plane/core:core",
+        "//src/testing:seed",
         "//third-party:iceberg",
         "//third-party:parquet",
         "//third-party:tokio",

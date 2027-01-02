@@ -183,14 +183,32 @@ impl<Q: Queue + Send + Sync> Worker<Q> {
                 self.queue.complete(id).await?;
             }
             Ok(Err(JobFailure { error, policy })) => {
-                // Two outcomes share this arm; `policy` is not `Copy`, and these
-                // patterns bind nothing, so the read below does not move it out
-                // of the `fail` call's way.
+                // `policy` is not `Copy`, and these patterns bind nothing, so
+                // matching on it here does not move it out of the `fail`
+                // call's way below.
+                //
+                // Abandon is terminal where a retry is not, so it gets its own
+                // level. The message says ONLY that, because `finish_job` is
+                // kind-agnostic and what follows an abandon is per-kind and
+                // sometimes opposite: a flush stalls (its byte-trigger stays
+                // armed) while a stream_mv abandon self-heals (reporting the
+                // run failed clears the debounce gate). Claiming either here
+                // would be a lie about the other; the per-kind consequences
+                // live in docs/system-capabilities/.
                 let outcome = match policy {
-                    RetryPolicy::Retry { .. } => JobOutcome::Retry,
-                    RetryPolicy::Abandon => JobOutcome::Abandon,
+                    RetryPolicy::Retry { .. } => {
+                        tracing::warn!(error = %error, ?policy, "job failed");
+                        JobOutcome::Retry
+                    }
+                    RetryPolicy::Abandon => {
+                        tracing::error!(
+                            error = %error,
+                            kind = %kind,
+                            "job abandoned: terminal failure, the job will not be retried"
+                        );
+                        JobOutcome::Abandon
+                    }
                 };
-                tracing::warn!(error = %error, ?policy, "job failed");
                 metrics.finished(kind, outcome, secs);
                 self.queue.fail(id, &error, policy).await?;
             }

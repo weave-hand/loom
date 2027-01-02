@@ -11,13 +11,9 @@
 
 use loom_test_flight::{EngineOpts, spawn_engine_uds};
 use loom_test_seed::local_sql_catalog;
-use std::sync::Arc;
 
-use arrow_array::{Int64Array, RecordBatch};
-use arrow_schema::{DataType, Field, Schema};
 use control_plane_core::{
-    ColumnSpec, EventType, Job, JobId, LineageEvent, RunId, STREAM_CONSOLIDATE_JOB_KIND,
-    StreamConsolidateJob, StreamTables, TableRef,
+    Job, JobId, RunId, STREAM_CONSOLIDATE_JOB_KIND, StreamConsolidateJob, StreamTables, TableRef,
 };
 use control_plane_postgres::fixture::PgFixture;
 use control_plane_postgres::iceberg_flush::flush_table;
@@ -26,56 +22,10 @@ use control_plane_postgres::iceberg_inline::{
 };
 use control_plane_postgres::iceberg_mirror::{ensure_table, next_snapshot};
 use engine_wire::client::GrpcQueueClient;
+use fixture_support::{full_row_batch, id_batch, id_spec, lin, val_spec};
 use worker::consolidate::handle_stream_consolidate;
 
 // ---- helpers ---------------------------------------------------------------
-
-fn id_spec() -> ColumnSpec {
-    ColumnSpec {
-        name: "id".to_string(),
-        ty: "long".to_string(),
-        nullable: false,
-    }
-}
-
-fn val_spec() -> ColumnSpec {
-    ColumnSpec {
-        name: "val".to_string(),
-        ty: "long".to_string(),
-        nullable: false,
-    }
-}
-
-fn full_row_batch(id: i64, val: i64) -> RecordBatch {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Int64, false),
-        Field::new("val", DataType::Int64, false),
-    ]));
-    RecordBatch::try_new(
-        schema,
-        vec![
-            Arc::new(Int64Array::from(vec![id])),
-            Arc::new(Int64Array::from(vec![val])),
-        ],
-    )
-    .expect("full row batch")
-}
-
-fn id_batch(v: i64) -> RecordBatch {
-    let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
-    RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vec![v]))]).expect("id batch")
-}
-
-fn lin() -> LineageEvent {
-    LineageEvent {
-        run_id: RunId(uuid::Uuid::new_v4()),
-        event_type: EventType::Complete,
-        event_time: time::OffsetDateTime::now_utc(),
-        inputs: vec![],
-        outputs: vec![],
-        payload: serde_json::json!({ "source": "stream-consolidate-job-test" }),
-    }
-}
 
 fn make_stream_consolidate_job(schema: &str, name: &str) -> Job {
     Job {
@@ -132,7 +82,7 @@ async fn worker_consolidates_stream_over_the_wire() {
         &table,
         &cols,
         &full_row_batch(1, 100),
-        lin(),
+        lin("stream-consolidate-job-test"),
         None,
         None,
     )
@@ -151,7 +101,7 @@ async fn worker_consolidates_stream_over_the_wire() {
         false,
         &full_row_batch(1, 200),
         Some((&cols, &full_row_batch(1, 100))),
-        lin(),
+        lin("stream-consolidate-job-test"),
         v0,
         None,
         &[],
