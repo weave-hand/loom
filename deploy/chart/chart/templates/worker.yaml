@@ -62,6 +62,7 @@ spec:
           # /readyz turns 200 once the job loop is running; /healthz is 200 for
           # as long as the process is up, so a wedged-and-restarting worker is
           # visible to the kubelet rather than silently idle.
+          {{- include "loom.startupProbe" (dict "path" "/healthz" "port" "admin" "failureThreshold" .Values.startupProbe.failureThreshold) | nindent 10 }}
           readinessProbe:
             httpGet:
               path: /readyz
@@ -122,6 +123,7 @@ spec:
             {{- include "loom.migrateOnBootEnv" . | nindent 12 }}
             {{- include "loom.observabilityEnv" . | nindent 12 }}
           # Probed over the admin listener, same as the query-api pod's sidecar.
+          {{- include "loom.startupProbe" (dict "path" "/healthz" "port" "engine-admin" "failureThreshold" .Values.startupProbe.failureThreshold) | nindent 10 }}
           readinessProbe:
             httpGet:
               path: /readyz

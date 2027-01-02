@@ -14,11 +14,14 @@ fullnameOverride: ""
 # CHART/IMAGE SKEW: this chart's ingest + query-api probes are `httpGet` against
 # /livez and /readyz, which exist only in images at or after #694. Pinning either
 # image.tag below to a pre-#694 release fails ASYMMETRICALLY: ingest CrashLoops
-# (hard 404 -> Kubernetes' default liveness failureThreshold of 3), while
-# query-api on an image older than #710 passes VACUOUSLY and reports Ready with
-# Postgres down (those images' SPA fallback answered 200 for any unknown path);
-# images at or after #710 404 honestly instead. See docs/deploy.md -> "Health
-# probes".
+# (hard 404, retried for the whole startupProbe boot budget rather than
+# Kubernetes' default liveness failureThreshold of 3 — since #715 the
+# startupProbe fails first and suspends liveness while it does, so the first
+# restart lands at 5s x startupProbe.failureThreshold, ~5 minutes by default,
+# instead of ~55s), while query-api on an image older than #710 passes
+# VACUOUSLY and reports Ready with Postgres down (those images' SPA fallback
+# answered 200 for any unknown path); images at or after #710 404 honestly
+# instead. See docs/deploy.md -> "Health probes".
 ingest:
   image:
     repository: ghcr.io/weave-hand/loom-ingest
@@ -150,6 +153,16 @@ ui:
   enabled: true
   dir: /usr/share/loom/ui
   apiBase: ""
+
+# --- Startup probe --------------------------------------------------------------
+# The kubelet suspends BOTH liveness and readiness checks on a container until
+# its startupProbe succeeds, so failureThreshold x 5s (periodSeconds, fixed in
+# loom.startupProbe) is the whole boot budget for a slow boot — e.g.
+# migrations.mode=onBoot running the control-plane migrations before any
+# listener binds (#715). Past this budget the kubelet gives up and restarts the
+# container as genuinely wedged.
+startupProbe:
+  failureThreshold: 60
 
 # --- Schema migrations ---------------------------------------------------------
 # How loom's control-plane schema (src/control-plane/postgres/migrations) is

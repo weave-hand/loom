@@ -37,6 +37,30 @@ allow_otlp() { echo "$1" | awk '/name: .*-allow-otlp$/{f=1} f && !x; /^---$/{if(
 # block lands inside "this container" and a stray mention of an env var in prose
 # satisfies an assertion that should have failed.
 container() { awk -v n="$1" '$0 == "        - name: " n && !x {f=1;next} f && (/^        - name: /||/^        #/){f=0;x=1} f'; }
+# ONE probe block from a container block piped in on stdin: from `<kind>Probe:` at
+# 10 spaces of indent to the next key at that same indent. Like the extractors
+# above it stops PRINTING at the boundary (pipefail), and
+# `!x` keeps a second `<kind>Probe:` from re-opening the window.
+probe() { awk -v k="$1" '$0 == "          " k "Probe:" && !x {f=1;next} f && /^          [a-zA-Z]/{f=0;x=1} f'; }
+# Assert one container's startupProbe: non-empty, on the given path+port, with the
+# boot budget — and that its LIVENESS probe names the same path+port, so the two
+# cannot drift onto different listeners. Also pins the steady-state liveness
+# cadence (spec item 2): the startup budget is the knob for a slow boot, so a
+# future slow-boot "fix" must not inflate initialDelaySeconds/periodSeconds here.
+assert_startup() {
+  sp="$(echo "$2" | probe startup)"
+  [ -n "$sp" ] || fail "$1: no startupProbe block"
+  echo "$sp" | has "path: $3"
+  echo "$sp" | has "port: $4"
+  echo "$sp" | has 'periodSeconds: 5'
+  echo "$sp" | has "failureThreshold: $5"
+  lp="$(echo "$2" | probe liveness)"
+  [ -n "$lp" ] || fail "$1: no livenessProbe block"
+  echo "$lp" | has "path: $3"
+  echo "$lp" | has "port: $4"
+  echo "$lp" | has 'initialDelaySeconds: 15'
+  echo "$lp" | has 'periodSeconds: 20'
+}
 # The LOOM_ADMIN_ADDR value(s) in whatever is piped in, one bare host:port per
 # line. `grep -A1` emits `--` group separators, hence the second filter.
 admin_addr() { grep -A1 'name: LOOM_ADMIN_ADDR' | grep -E '^ +value:' | tr -d ' "' | sed 's/^value://'; }
@@ -151,16 +175,20 @@ qapi_deploy "$OUT" | has 'timeoutSeconds: 3'
 ingest_deploy "$OUT" | has 'timeoutSeconds: 3'
 
 echo "== query-api pod: the service probes its own port, the engine sidecar its admin port =="
-# Four probes in the pod: query-api's two on the main port (/livez, /readyz,
-# #694) and the engine sidecar's two on its admin listener (#612; asserted by
-# path further down). Count rather than scope: `Probe:` (capital P) matches only
-# `readinessProbe:`/`livenessProbe:`, never a comment that mentions a probe.
-[ "$(qapi_deploy "$OUT" | grep -c 'Probe:')" = "4" ] \
-  || fail "query-api Deployment must carry exactly 4 probes (2 query-api, 2 engine sidecar)"
+# Six probes in the pod: query-api's three on the main port (startup, /livez,
+# /readyz, #694) and the engine sidecar's three on its admin listener (#612;
+# asserted by path further down). Count rather than scope: `Probe:` (capital P)
+# matches only `startupProbe:`/`readinessProbe:`/`livenessProbe:`, never a
+# comment that mentions a probe.
+[ "$(qapi_deploy "$OUT" | grep -c 'Probe:')" = "6" ] \
+  || fail "query-api Deployment must carry exactly 6 probes (3 query-api, 3 engine sidecar)"
 # The service's own probes must stay on the main port: /livez is not served by
-# the admin listener and /healthz is not served by the main one.
-[ "$(qapi_deploy "$OUT" | grep -c 'path: /livez')" = "1" ] \
-  || fail "query-api Deployment must carry exactly one /livez probe (query-api's own)"
+# the admin listener and /healthz is not served by the main one. query-api's
+# container now carries two /livez probes (liveness + the startup probe that
+# gates it).
+[ "$(qapi_deploy "$OUT" | container query-api | grep -c 'path: /livez')" = "2" ] \
+  || fail "query-api container must carry exactly two /livez probes (liveness + startup)"
+qapi_deploy "$OUT" | container engine | hasnt 'path: /livez'
 
 # --- worker -------------------------------------------------------------------
 # Extract the worker Deployment, and the worker CONTAINER within it (containers sit
@@ -273,6 +301,27 @@ qapi_deploy "$OUT" | container engine | has 'port: engine-admin'
 worker_deploy "$OUT" | container engine | has 'path: /readyz'
 worker_deploy "$OUT" | container engine | has 'path: /healthz'
 worker_deploy "$OUT" | container engine | has 'port: engine-admin'
+
+echo "== startupProbe: one per probed container, on that container's liveness path/port =="
+# Migrations under `migrations.mode=onBoot` run inside bootstrap BEFORE any
+# listener binds, so without a startup gate liveness fails by connection-refused
+# at ~15s/35s/55s and the kubelet restarts the container mid-migration (#715).
+# Always rendered, not gated on the mode — harmless otherwise.
+assert_startup ingest    "$(ingest_deploy "$OUT" | container ingest)"    /livez   http         60
+assert_startup query-api "$(qapi_deploy "$OUT" | container query-api)"   /livez   http         60
+assert_startup qapi-engine "$(qapi_deploy "$OUT" | container engine)"    /healthz engine-admin 60
+assert_startup worker    "$(worker_container "$OUT")"                    /healthz admin        60
+assert_startup worker-engine "$(worker_deploy "$OUT" | container engine)" /healthz engine-admin 60
+# All five, and nothing else — in particular not the migrate Job, a one-shot
+# migrator that returns before it ever serves.
+[ "$(echo "$OUT" | grep -c 'startupProbe:')" = "5" ] || fail "expected 5 startupProbe"
+job "$OUT" | has 'name: LOOM_MIGRATE'
+job "$OUT" | hasnt 'Probe:'
+
+echo "== startupProbe.failureThreshold: the boot budget is a values field, not a literal =="
+SPOUT="$(helm template loom "$CHART" --set startupProbe.failureThreshold=3)"
+[ "$(echo "$SPOUT" | grep -c 'failureThreshold: 3')" = "5" ] \
+  || fail "startupProbe.failureThreshold is not wired to all five containers"
 
 echo "== observability: metrics OFF by default (no OTLP env, no egress hole) =="
 # Absent LOOM_OTLP_ENDPOINT is what keeps the exporter, reader thread and socket

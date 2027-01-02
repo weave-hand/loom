@@ -72,6 +72,7 @@ spec:
           # bounded by service_runtime::READY_CHECK_TIMEOUT (1s), so the
           # worst-case /readyz is 2s — timeoutSeconds must exceed that or the
           # kubelet gives up before the handler can name the failing dependency.
+          {{- include "loom.startupProbe" (dict "path" "/livez" "port" "http" "failureThreshold" .Values.startupProbe.failureThreshold) | nindent 10 }}
           readinessProbe:
             httpGet:
               path: /readyz
@@ -149,6 +150,7 @@ spec:
           # Flight service is on a unix socket, not TCP — the admin port is the
           # only thing the kubelet can reach. /readyz turns 200 once the engine
           # is serving, which is what query-api's fail-loud socket connect needs.
+          {{- include "loom.startupProbe" (dict "path" "/healthz" "port" "engine-admin" "failureThreshold" .Values.startupProbe.failureThreshold) | nindent 10 }}
           readinessProbe:
             httpGet:
               path: /readyz

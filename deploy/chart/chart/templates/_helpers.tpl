@@ -200,3 +200,19 @@ Render a service container image ref: digest-pinned when .digest is set
 {{- printf "%s:%s" .repository .tag -}}
 {{- end -}}
 {{- end -}}
+
+{{/*
+Render a startupProbe: httpGet against the SAME path/port as the container's own
+livenessProbe. The kubelet suspends liveness/readiness until this succeeds, so it
+gates the #715 restart-mid-migration window (migrations.mode=onBoot runs before
+any listener binds) without touching the steady-state liveness cadence. Takes a
+dict: path, port (the containerPort name), failureThreshold.
+*/}}
+{{- define "loom.startupProbe" -}}
+startupProbe:
+  httpGet:
+    path: {{ .path }}
+    port: {{ .port }}
+  periodSeconds: 5
+  failureThreshold: {{ .failureThreshold }}
+{{- end -}}

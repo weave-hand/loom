@@ -57,6 +57,7 @@ spec:
           # un-gated (a kubelet carries no bearer token). timeoutSeconds must
           # exceed n_deps x service_runtime::READY_CHECK_TIMEOUT (1s each) — 1s
           # for ingest, with headroom.
+          {{- include "loom.startupProbe" (dict "path" "/livez" "port" "http" "failureThreshold" .Values.startupProbe.failureThreshold) | nindent 10 }}
           readinessProbe:
             httpGet:
               path: /readyz
