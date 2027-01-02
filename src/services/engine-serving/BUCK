@@ -1,10 +1,10 @@
-load("//src:loom_rust.bzl", "rust_library", "rust_test")
+load("//src:loom_rust.bzl", "rust_binary", "rust_library", "rust_test")
 load("//src/control-plane/postgres:defs.bzl", "loom_fixture_test")
 
 rust_library(
     name = "engine-serving",
     crate = "engine_serving",
-    srcs = glob(["src/**/*.rs"]),
+    srcs = glob(["src/**/*.rs"], exclude = ["src/bin/**/*.rs"]),
     crate_root = "src/lib.rs",
     edition = "2024",
     deps = [
@@ -14,10 +14,12 @@ rust_library(
         "//src/services/store-config:store-config",
         "//third-party:arrow",
         "//third-party:async-trait",
+        "//third-party:bytes",
         "//third-party:datafusion",
         "//third-party:futures",
         "//third-party:iceberg",
         "//third-party:object_store",
+        "//third-party:serde",
         "//third-party:serde_json",
         "//third-party:sqlx",
         "//third-party:thiserror",
@@ -461,6 +463,44 @@ loom_fixture_test(
         "//third-party:sqlx",
         "//third-party:tempfile",
         "//third-party:time",
+        "//third-party:tokio",
+        "//third-party:uuid",
+    ],
+)
+
+rust_binary(
+    name = "query-doppio",
+    crate = "query_doppio",
+    srcs = glob(["src/bin/*.rs"]),
+    crate_root = "src/bin/query_doppio.rs",
+    edition = "2024",
+    deps = [
+        ":engine-serving",
+        "//src/control-plane/core:core",
+        "//src/control-plane/postgres:postgres",
+        "//third-party:arrow",
+        "//third-party:datafusion",
+        "//third-party:iceberg",
+        "//third-party:parquet",
+        "//third-party:serde_json",
+        "//third-party:sqlx",
+        "//third-party:tokio",
+        "//third-party:uuid",
+    ],
+)
+
+loom_fixture_test(
+    name = "metering",
+    crate = "metering",
+    srcs = ["tests/metering.rs"],
+    crate_root = "tests/metering.rs",
+    deps = [
+        ":engine-serving",
+        "//src/control-plane/core:core",
+        "//src/control-plane/postgres:postgres",
+        "//third-party:datafusion",
+        "//third-party:futures",
+        "//third-party:object_store",
         "//third-party:tokio",
         "//third-party:uuid",
     ],
