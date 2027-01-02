@@ -89,7 +89,35 @@ async fn readyz_answers_503_through_the_delay_then_refuses() {
     // connection must still see /livez as 200 — the process is alive and
     // still accepting, only not ready.
     sleep(Duration::from_millis(50)).await;
+    assert_probes_mid_drain(addr).await;
 
+    // From t≈100ms, sleep the full DELAY again, landing at t≈500ms — ~50ms
+    // past the t≈450ms window close, with ~400ms still left before `/slow`
+    // answers at t≈900ms. Deliberately not sleeping to land at exactly
+    // t≈450ms: axum only drops the listener when its accept `select!` next
+    // polls, so a wake-up at the exact boundary is a coin flip between
+    // "already dropped" and "not yet" — landing 50ms past it removes that
+    // race (a timer-wheel deadline separation, serviced in order, not a
+    // margin that contention could erode) while still leaving ~400ms before
+    // `/slow` would otherwise resolve and confound the ordering assertion
+    // below.
+    sleep(DELAY).await;
+    assert_fresh_dial_refused(addr).await;
+
+    // Still well inside `/slow`'s 900ms sleep (we're at t≈500ms): if `serve`
+    // had already returned, that would mean the drain did not wait for the
+    // in-flight request, which the ordering assertion below would then be
+    // unable to distinguish from a correct-but-coincidentally-late response.
+    assert_serve_still_draining(&mut serve).await;
+
+    assert_drain_finishes(client, serve).await;
+}
+
+/// Assert the in-window probe states: a brand-new `/readyz` connection sees
+/// 503 naming the shutdown dependency, and a second brand-new `/livez`
+/// connection still sees 200 — the process is alive and still accepting,
+/// only not ready.
+async fn assert_probes_mid_drain(addr: std::net::SocketAddr) {
     let readyz_body = probe(addr, "/readyz").await;
     assert!(
         readyz_body.contains("503 Service Unavailable"),
@@ -105,19 +133,11 @@ async fn readyz_answers_503_through_the_delay_then_refuses() {
         livez_body.contains("200 OK") && livez_body.contains("ok"),
         "expected /livez to stay 200 inside the pre-drain window, got: {livez_body}"
     );
+}
 
-    // From t≈100ms, sleep the full DELAY again, landing at t≈500ms — ~50ms
-    // past the t≈450ms window close, with ~400ms still left before `/slow`
-    // answers at t≈900ms. Deliberately not sleeping to land at exactly
-    // t≈450ms: axum only drops the listener when its accept `select!` next
-    // polls, so a wake-up at the exact boundary is a coin flip between
-    // "already dropped" and "not yet" — landing 50ms past it removes that
-    // race (a timer-wheel deadline separation, serviced in order, not a
-    // margin that contention could erode) while still leaving ~400ms before
-    // `/slow` would otherwise resolve and confound the ordering assertion
-    // below.
-    sleep(DELAY).await;
-
+/// Assert a fresh dial is refused once the pre-drain window has closed —
+/// the listener itself is gone, not just answering unready.
+async fn assert_fresh_dial_refused(addr: std::net::SocketAddr) {
     let refused = tokio::net::TcpStream::connect(addr).await;
     assert_eq!(
         refused.as_ref().err().map(std::io::Error::kind),
@@ -125,18 +145,29 @@ async fn readyz_answers_503_through_the_delay_then_refuses() {
         "expected a fresh connection to be refused (ConnectionRefused) once the \
          pre-drain window closed, got: {refused:?}"
     );
+}
 
-    // Still well inside `/slow`'s 900ms sleep (we're at t≈500ms): if `serve`
-    // had already returned, that would mean the drain did not wait for the
-    // in-flight request, which the ordering assertion below would then be
-    // unable to distinguish from a correct-but-coincidentally-late response.
+/// Assert `serve` has not yet returned. If it had, the drain would not have
+/// waited for the in-flight `/slow` request, which [`assert_drain_finishes`]
+/// would then be unable to distinguish from a correct-but-coincidentally-late
+/// response.
+async fn assert_serve_still_draining(
+    serve: &mut tokio::task::JoinHandle<Result<(), service_runtime::RuntimeError>>,
+) {
     assert!(
-        tokio::time::timeout(Duration::from_millis(50), &mut serve)
+        tokio::time::timeout(Duration::from_millis(50), serve)
             .await
             .is_err(),
         "serve returned before the in-flight /slow request completed"
     );
+}
 
+/// Assert the in-flight `/slow` request completed successfully (the drain
+/// did not sever it) and that `serve` then joins `Ok` — a graceful drain.
+async fn assert_drain_finishes(
+    client: tokio::task::JoinHandle<String>,
+    serve: tokio::task::JoinHandle<Result<(), service_runtime::RuntimeError>>,
+) {
     let body = tokio::time::timeout(Duration::from_secs(5), client)
         .await
         .expect("the in-flight /slow request never completed")

@@ -82,27 +82,7 @@ pub async fn serve(
         direct.clone(),
         max_ttl,
     ))
-    // Merged as a sibling of the auth routes above, deliberately OUTSIDE
-    // `service_runtime::protect`'s `route_layer` gate — that is what makes
-    // `/livez` + `/readyz` reachable with no bearer token (#694). query-api is
-    // the one service with two dependencies: the control-plane pool and the
-    // engine it serves every read through.
-    //
-    // HISTORY — before #710, dropping this merge in a UI-serving deployment was
-    // SILENT here: `with_web_layers` installed an SPA `fallback_service` answering
-    // 200 + index.html for ANY unmatched path, so the probes passed VACUOUSLY and
-    // the pod read Ready with Postgres down. Pre-#710 images still do, so chart/
-    // image skew against one stays silent; current images 404 honestly, like
-    // ingest. Two tests guard the two halves: dropping this `.merge` is pinned by
-    // `composite_e2e.rs`'s `assert_probes_are_ungated`, and the fallback masking
-    // it by `loom_ui_e2e::assert_unknown_path_404` (`//src/ui/e2e:login`, the real
-    // composition with the bundle mounted).
-    .merge(service_runtime::health_routes(
-        checks
-            .into_iter()
-            .chain([crate::health::engine_ready_check(health_flight)])
-            .collect(),
-    ));
+    .merge(probe_routes(checks, health_flight));
 
     let app = with_web_layers(app, &env, direct);
 
@@ -156,6 +136,36 @@ fn with_web_layers(
             .map_or("", String::as_str),
     );
     crate::web_static::with_cors(app, &origins)
+}
+
+/// The un-gated probe surface: the caller's readiness checks first, then
+/// query-api's own engine check appended last, wrapped in
+/// `service_runtime::health_routes`. Split out of [`serve`], which merges the
+/// result as a sibling of the auth routes above, deliberately OUTSIDE
+/// `service_runtime::protect`'s `route_layer` gate — that is what makes
+/// `/livez` + `/readyz` reachable with no bearer token (#694). query-api is
+/// the one service with two dependencies: the control-plane pool and the
+/// engine it serves every read through.
+///
+/// HISTORY — before #710, dropping this merge in a UI-serving deployment was
+/// SILENT here: `with_web_layers` installed an SPA `fallback_service`
+/// answering 200 + index.html for ANY unmatched path, so the probes passed
+/// VACUOUSLY and the pod read Ready with Postgres down. Pre-#710 images
+/// still do, so chart/image skew against one stays silent; current images
+/// 404 honestly, like ingest. Two tests guard the two halves: dropping this
+/// merge is pinned by `composite_e2e.rs`'s `assert_probes_are_ungated`, and
+/// the fallback masking it by `loom_ui_e2e::assert_unknown_path_404`
+/// (`//src/ui/e2e:login`, the real composition with the bundle mounted).
+fn probe_routes(
+    checks: Vec<Arc<dyn service_runtime::ReadyCheck>>,
+    health_flight: engine_wire::flight::FlightSqlClient,
+) -> axum::Router {
+    service_runtime::health_routes(
+        checks
+            .into_iter()
+            .chain([crate::health::engine_ready_check(health_flight)])
+            .collect(),
+    )
 }
 
 /// The four engine clients query-api dials at startup, all over the same socket.
