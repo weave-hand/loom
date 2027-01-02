@@ -156,10 +156,18 @@ async fn a_flush_into_a_divergent_table_abandons() {
     );
 }
 
-/// The behaviour change's real cost, asserted rather than assumed: the trigger
-/// that enqueued this job stays armed, so the table stops auto-flushing.
+/// The behaviour change's real cost, asserted rather than assumed: a refused
+/// flush never reaches `reset_inline_trigger`, so the table stops
+/// auto-flushing. Note this assertion holds identically whether the flush
+/// abandoned or merely retried — `reset_inline_trigger` is only reached on a
+/// path that actually runs, so a failed flush of either policy leaves it
+/// armed. It is still worth pinning here: it is the operator-visible
+/// consequence the recovery note in
+/// `docs/system-capabilities/stream.md` describes. The abandon-vs-retry
+/// policy split itself is discriminated elsewhere, by
+/// `a_flush_into_a_divergent_table_abandons` plus `a_transient_fault_still_retries`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_inline_trigger_stays_armed_after_the_abandon() {
+async fn a_refused_flush_does_not_reset_the_inline_trigger() {
     let fx = PgFixture::shared();
     let fixture = setup_divergent_table(fx).await;
 

@@ -85,8 +85,9 @@ queue-driven wire-job kinds (`flush`, `gc`, `sweep_orphans`,
 `build_vector_index`, `stream_consolidate`) make that call, keying off the
 returned `ControlPlaneError`'s class rather than its message (#704); the
 two outcomes are logged at different severities — an abandon is
-`tracing::error!` (operator-visible work-stoppage: whatever trigger enqueued
-the job stays armed, and nothing will retry it), a retry stays `tracing::warn!`.
+`tracing::error!` (operator-visible work-stoppage: the job will not be
+retried, and whatever enqueued it will not resubmit it automatically), a
+retry stays `tracing::warn!`.
 A `queue_concurrency_contract` (N workers racing over M jobs, each claimed
 exactly once) pins the SKIP LOCKED semantics on both adapters.
 

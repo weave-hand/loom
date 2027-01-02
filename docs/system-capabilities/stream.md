@@ -363,19 +363,24 @@ overwrite doesn't silently drop `loom_*` from the physical schema mid-life),
 An abandoned `flush_table` job (a deterministic refusal — e.g. the physical
 Iceberg schema disagreeing with the mirror's — is never retried, #704; see
 **Control-RPC error taxonomy** below) does not clear
-`iceberg_mirror.inline_trigger.enqueued` — only a flush
-that actually runs does, via `reset_inline_trigger` — and `inline_append`'s
-byte-trigger enqueue only fires when that flag is already clear
-(`iceberg_inline.rs:791`), so the table stops auto-flushing until an operator
-intervenes. That is by design: the refusal means the physical Iceberg table
-and the mirror's column view have diverged, and silently re-enqueuing the
-same flush would either re-fail forever or write into a table whose schema
-the mirror can no longer account for. Recovery: find the `"job abandoned"`
-`error!` line (it carries the job `kind`, and for a flush the refusal message
-names the divergent `schema.table`), reconcile the physical Iceberg schema
-with the mirror's column view, then enqueue one `flush_table` job for that
-table by hand. A flush that now succeeds calls `reset_inline_trigger`, and
-normal byte-triggering resumes.
+`iceberg_mirror.inline_trigger.enqueued` — only a flush that actually runs
+does, via `reset_inline_trigger` (the one other caller is
+`stream_consolidate`'s COW-fold self-heal, `consolidate_cow_locked` in
+`engine-serving/src/consolidate.rs`, which also clears a stale trigger on a
+shadow-bearing non-CDC identity table — so on such a table a consolidate run
+landing after an abandoned flush can disarm the trigger and re-open
+byte-triggering into the same refusal) — and `inline_append`'s byte-trigger
+enqueue only fires when that flag is already clear (`iceberg_inline.rs:791`),
+so the table stops auto-flushing until an operator intervenes. That is by
+design: the refusal means the physical Iceberg table and the mirror's column
+view have diverged, and silently re-enqueuing the same flush would either
+re-fail forever or write into a table whose schema the mirror can no longer
+account for. Recovery: find the `"job abandoned"` `error!` line (it carries
+the job `kind`, and for a flush the refusal message names the divergent
+`schema.table`), reconcile the physical Iceberg schema with the mirror's
+column view, then enqueue one `flush_table` job for that table by hand. A
+flush that now succeeds calls `reset_inline_trigger`, and normal
+byte-triggering resumes.
 
 ## Compaction: `consolidate_stream`
 
