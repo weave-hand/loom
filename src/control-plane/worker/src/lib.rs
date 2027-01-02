@@ -187,19 +187,22 @@ impl<Q: Queue + Send + Sync> Worker<Q> {
                 // matching on it here does not move it out of the `fail`
                 // call's way below.
                 //
-                // Abandon is operator-visible work-stoppage, not a transient
-                // blip: the queue will never retry it, and the handler's
-                // caller-policy decision means nothing else will resubmit it
-                // either. That's a different severity than a retry, so it
-                // gets its own level rather than sharing the `warn!` above.
-                // `finish_job` is kind-agnostic and this arm fires for every
-                // abandon in the tree (a flush schema mismatch, a stream_mv
-                // watermark supersession, a bad payload, an unknown job
-                // kind, ...), so the message below stays generic. Only a
-                // flush specifically leaves a trigger armed (e.g.
-                // iceberg_mirror.inline_trigger.enqueued) — that detail lives
-                // in docs/system-capabilities/stream.md's flush-recovery
-                // note, not in a message every abandon shares.
+                // Abandon is terminal where a retry is not: the queue will
+                // never run this job again. That's a different severity, so
+                // it gets its own level rather than sharing the `warn!`
+                // above. `finish_job` is kind-agnostic and this arm fires for
+                // every abandon in the tree (a flush schema mismatch, a
+                // stream_mv watermark supersession, a bad payload, an unknown
+                // job kind, ...), so the message says only what is true of all
+                // of them. It deliberately does NOT claim the work is stalled:
+                // what happens next is per-kind and the opposite in different
+                // kinds — a flush leaves `inline_mirror.inline_trigger.enqueued`
+                // armed and so stops auto-flushing until an operator acts (see
+                // docs/system-capabilities/stream.md's flush-recovery note),
+                // whereas a stream_mv abandon marks its run `failed`, which
+                // CLEARS the debounce gate, so the next source commit enqueues
+                // a fresh job on its own. Asserting either one here would be a
+                // lie about the other.
                 let outcome = match policy {
                     RetryPolicy::Retry { .. } => {
                         tracing::warn!(error = %error, ?policy, "job failed");
@@ -209,7 +212,7 @@ impl<Q: Queue + Send + Sync> Worker<Q> {
                         tracing::error!(
                             error = %error,
                             kind = %kind,
-                            "job abandoned: terminal failure, the job will not be retried, and whatever enqueued it will not resubmit it automatically"
+                            "job abandoned: terminal failure, the job will not be retried"
                         );
                         JobOutcome::Abandon
                     }
