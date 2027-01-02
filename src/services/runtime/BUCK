@@ -198,7 +198,7 @@ rust_test(
         ":runtime",
         "//src/control-plane/core:core",
         "//src/control-plane/memory:memory",
-        "//third-party:async-trait",
+        "//src/control-plane/testkit:testkit",
         "//third-party:axum",
         "//third-party:http-body-util",
         "//third-party:time",
