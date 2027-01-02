@@ -263,6 +263,19 @@ async fn a_decl_none_bulk_land_of_a_declared_cdc_table_dual_writes() {
 /// BULK-LAND path, not the CDC flush that used to be `refuse_unframed_changelog`'s
 /// only caller.
 ///
+/// WHAT THIS PROVES, precisely: the refusal happens in `resolve_changelog_target`,
+/// which runs PRE-LOOP — before `assign_row_framing` reserves an offset run and
+/// before either `append_batches_on_tx` leg runs. So the assertions below (no base
+/// snapshot advance, no offset consumed, no changelog files, no lineage, the poisoned
+/// column list untouched) prove "refused before anything was reserved or written".
+///
+/// WHAT IT DOES NOT PROVE: two-leg rollback — "the base append staged, the changelog
+/// append then failed, and BOTH rolled back". Nothing here injects a fault between the
+/// two appends. That atomicity is STRUCTURAL, as the note at the end of
+/// `a_decl_none_bulk_land_of_a_declared_cdc_table_dual_writes` records: both legs call
+/// `append_batches_on_tx` on the single `tx` `stage_stream_appends` is handed and the
+/// land commits once, so there is no interleaving for a test to drive.
+///
 /// Two orderings are load-bearing, and getting either wrong makes this test pass
 /// while proving nothing:
 ///
@@ -284,7 +297,7 @@ async fn a_decl_none_bulk_land_of_a_declared_cdc_table_dual_writes() {
 /// see the poison. What must be untouched is the changelog's FILES and its column
 /// list.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_bulk_cdc_land_with_a_poisoned_changelog_mirror_commits_nothing() {
+async fn a_bulk_cdc_land_with_a_poisoned_changelog_mirror_is_refused_before_reserving_anything() {
     let fx = PgFixture::shared();
     let (cp, db) = fx.fresh_db().await;
     let wh = tempfile::tempdir().expect("warehouse");

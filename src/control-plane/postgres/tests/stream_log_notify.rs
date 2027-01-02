@@ -5,9 +5,12 @@
 
 use std::time::{Duration, Instant};
 
-use control_plane_core::{DatasetId, EventType, LineageEvent, RunId, TableRef};
+use control_plane_core::{
+    Catalog as _, ControlPlaneError, DatasetId, EventType, LineageEvent, RunId, TableRef,
+};
 use control_plane_postgres::fixture::PgFixture;
-use control_plane_postgres::iceberg_landing::land;
+use control_plane_postgres::iceberg_catalog::IcebergCatalog;
+use control_plane_postgres::iceberg_landing::{changelog_table_ref, land};
 use control_plane_postgres::stream::await_changelog;
 use loom_test_seed::{cold_limits, hot_limits, id_val_batch, id_val_columns, local_sql_catalog};
 
@@ -105,6 +108,11 @@ async fn await_wakes_on_a_log_append() {
 /// what closes the latency half of `#fut-stream-bulk-append-notify`: before #731
 /// this waiter slept out its whole 10s poll fallback.
 ///
+/// This test also PINS the no-dual-write half, which nothing else does: the log
+/// feed reads `build_base_file_tier`, so deleting `resolve_changelog_target`'s
+/// `StreamKind::Log` early return lets a log table silently acquire a framed
+/// `__changelog` with files and every other test stays green.
+///
 /// The waiter blocks on the main task and the LAND is spawned (the inverse of the
 /// CDC test's shape) because `SqlCatalog` is not `Clone` — the spawned task builds
 /// its own over the same dsn/warehouse, matching `await_wakes_on_a_log_append`.
@@ -174,5 +182,28 @@ async fn await_wakes_on_a_bulk_log_land() {
     assert!(
         waited < Duration::from_secs(2),
         "await woke on the BULK log-land NOTIFY, not the 10s timeout: waited {waited:?}"
+    );
+
+    // And a LOG table must own no changelog sibling at all — `resolve_changelog_target`
+    // answers `None` for `StreamKind::Log` before it ever creates or loads one, so the two
+    // bulk lands above dual-wrote nothing.
+    //
+    // Asserted through the MIRROR (`IcebergCatalog::current_snapshot`), not through the
+    // Iceberg catalog's `table_exists`: this crate's test target carries no `iceberg` dep,
+    // so the `iceberg::Catalog` trait is unreachable from here, and the mirror is the
+    // stronger assertion anyway — `current_snapshot` needs only a live mirror row plus a
+    // snapshot row, both of which the changelog leg's `append_batches_on_tx` commit tail
+    // would create. Drop the `StreamKind::Log` early return and this goes from
+    // `Err(NotFound)` to `Ok(..)`.
+    let ice = IcebergCatalog::new(pool.clone());
+    let clog = changelog_table_ref(&table);
+    let snap = ice.current_snapshot(&clog).await;
+    assert!(
+        matches!(&snap, Err(ControlPlaneError::NotFound(name))
+                 if name == &format!("{}.{}", clog.schema, clog.name)),
+        "a bulk LOG land must not dual-write a changelog — `{}.{}` must not exist at all; \
+         got {snap:?}",
+        clog.schema,
+        clog.name,
     );
 }

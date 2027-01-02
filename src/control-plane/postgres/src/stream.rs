@@ -871,8 +871,11 @@ impl StreamTables for PgControlPlane {
     }
 }
 
-/// Fire the changelog wakeup for a stream (CDC or log) base table's inline
-/// write. MUST be called INSIDE the write's transaction: `pg_notify` in a tx is
+/// Fire the changelog wakeup for a write against a stream (CDC or log) base
+/// table. Fired from BOTH landing tiers: the inline writes
+/// (`iceberg_inline::{inline_append_decl, write_inline_delta}`) and, since #731,
+/// the bulk direct-to-Parquet land (`iceberg_landing::stage_stream_appends`).
+/// MUST be called INSIDE the write's transaction: `pg_notify` in a tx is
 /// buffered until commit, so a rolled-back write is silent — the same
 /// fire-and-forget-in-commit shape as the queue's enqueue (`queue::pg_insert`).
 /// Channel: `loom_changelog:{table_id}`.

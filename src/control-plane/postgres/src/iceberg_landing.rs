@@ -1476,9 +1476,11 @@ async fn resolve_changelog_target(
     let clog_ref = changelog_table_ref(table);
     // Idempotent backstop: `land_cdc` creates the changelog's Iceberg metadata only
     // when THIS call's `decl` is `Cdc`, so the `StreamDecl::None` re-land arrives with
-    // none. Mirrors `flush_locked_cdc`'s own backstop and carries the same documented
-    // orphan wart (create-if-absent, after the declare, so it cannot trip
-    // `pg_refuse_changelog_adoption`).
+    // none. Mirrors `flush_locked_cdc`'s own backstop. Create-if-absent, and it runs
+    // AFTER the declare, so it cannot trip `pg_refuse_changelog_adoption`. It carries a
+    // SIBLING of `land_cdc`'s documented orphan wart, not the same one: `land_cdc`'s
+    // create precedes the mode claim, so a refused DECLARE orphans a changelog, whereas
+    // this one runs post-claim, so a failed LAND orphans one.
     ensure_iceberg_table(catalog, &clog_ref, columns, true).await?;
 
     // Mirror-side pre-flight, PRE-LOOP — `checked_arrow_schema` below inspects the
