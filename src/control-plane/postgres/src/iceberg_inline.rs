@@ -473,6 +473,127 @@ pub async fn inline_append(
     .await
 }
 
+/// Assign every row of a stream write its `(bucket, offset)` framing pair,
+/// reserving the offset runs on the caller's connection. Shared by the inline
+/// path ([`inline_append_decl`]) and the bulk Parquet path
+/// (`iceberg_landing::land_parquet_stream`) so the two landing tiers cannot
+/// disagree on which bucket a row lands in — they used to (#700): the bulk path
+/// bucketed `row % bc` (round robin) while this path hashed the declared
+/// identity, so a CDC key's events could scatter across buckets and fold to the
+/// wrong "current" row under `partition by <identity> order by loom_offset`.
+///
+/// `bc` is the AUTHORITATIVE bucket count — `reconcile_stream_mode`'s
+/// in-transaction answer, passed in by the caller. `meta` is consulted ONLY for
+/// `kind` and `bucket_key`; `meta.bucket_count` is deliberately ignored even
+/// though it is usually the same number — `bc` wins, because it reflects this
+/// transaction's reconciliation, not whatever was last durable when `meta` was
+/// read. A CDC table with a bucket key hashes that column's value per row
+/// (`hash(key) % bc`, so one identity's whole change history lands in one
+/// bucket); anything else (a log table, or a CDC table with no bucket key)
+/// falls back to row-order round robin (`row % bc`).
+///
+/// Rows are counted per bucket and a contiguous offset run is reserved up front
+/// for each TOUCHED bucket (so a rolled-back attempt frees the run instead of
+/// leaking offsets), then each row takes the next offset off its bucket's
+/// cursor — the k-th row of bucket b gets `first_b + k`. Returns `(buckets,
+/// offsets)`, both length `batch.num_rows()` and aligned to `batch` in row
+/// order — the shape `iceberg_landing::stamp_framing` requires.
+///
+/// `meta` is passed in rather than read here because [`inline_append_decl`]
+/// already reads `pg_stream_meta` once for its changelog-notify decision;
+/// taking it as a parameter keeps that a single read.
+pub(crate) async fn assign_row_framing(
+    conn: &mut sqlx::PgConnection,
+    tid: i64,
+    bc: i32,
+    meta: Option<&control_plane_core::StreamMeta>,
+    columns: &[ColumnSpec],
+    batch: &RecordBatch,
+) -> Result<(Vec<i32>, Vec<i64>)> {
+    let n = batch.num_rows();
+    let bc_usize = usize::try_from(bc).map_err(|e| {
+        ControlPlaneError::Backend(format!("invalid stream bucket count {bc}: {e}").into())
+    })?;
+    let cdc_key: Option<&str> = match meta {
+        Some(m) if m.kind == control_plane_core::StreamKind::Cdc => m.bucket_key.as_deref(),
+        _ => None,
+    };
+    // Compute each row's bucket up front (so offset runs can be reserved per
+    // bucket before any row is inserted).
+    let mut row_bucket = vec![0usize; n];
+    for row in 0..n {
+        let b = match cdc_key {
+            Some(key) => {
+                let idx = columns.iter().position(|c| c.name == key).ok_or_else(|| {
+                    ControlPlaneError::Backend(
+                        format!("cdc bucket_key `{key}` not in appended columns").into(),
+                    )
+                })?;
+                let spec = columns.get(idx).ok_or_else(|| {
+                    ControlPlaneError::Backend("bucket_key column index out of range".into())
+                })?;
+                let cell = cell_from_arrow(batch, idx, row, &spec.ty)?;
+                usize::try_from(cdc_bucket(&cell, bc)?).map_err(|e| {
+                    ControlPlaneError::Backend(format!("bucket overflow: {e}").into())
+                })?
+            }
+            None => row % bc_usize,
+        };
+        let slot = row_bucket
+            .get_mut(row)
+            .ok_or_else(|| ControlPlaneError::Backend("row index out of range".into()))?;
+        *slot = b;
+    }
+    // Count rows per bucket and reserve a contiguous offset run per touched
+    // bucket, up front, so the per-row loop only needs to hand out offsets
+    // from an already-reserved cursor (panic-free bucket indexing: `Vec::get`/
+    // `get_mut` instead of `[]`, even though `b` is always `< bc` by construction).
+    let mut counts = vec![0i64; bc_usize];
+    for row in 0..n {
+        let b = *row_bucket
+            .get(row)
+            .ok_or_else(|| ControlPlaneError::Backend("row index out of range".into()))?;
+        let c = counts
+            .get_mut(b)
+            .ok_or_else(|| ControlPlaneError::Backend("bucket index out of range".into()))?;
+        *c += 1;
+    }
+    // cursor[b] = next offset to assign for bucket b (first of the reserved run).
+    let mut cursor = vec![0i64; bc_usize];
+    for (b, count) in counts.iter().enumerate() {
+        if *count > 0 {
+            let b_i32 = i32::try_from(b).map_err(|e| {
+                ControlPlaneError::Backend(format!("bucket index overflowed i32: {e}").into())
+            })?;
+            let first = crate::stream::pg_allocate_offset(&mut *conn, tid, b_i32, *count).await?;
+            let slot = cursor
+                .get_mut(b)
+                .ok_or_else(|| ControlPlaneError::Backend("bucket index out of range".into()))?;
+            *slot = first;
+        }
+    }
+    // Walk the rows in order, handing each its bucket's next reserved offset —
+    // producing the per-row vectors the caller stamps onto its batch.
+    let mut buckets: Vec<i32> = Vec::with_capacity(n);
+    let mut offsets: Vec<i64> = Vec::with_capacity(n);
+    for row in 0..n {
+        let b = *row_bucket
+            .get(row)
+            .ok_or_else(|| ControlPlaneError::Backend("row index out of range".into()))?;
+        let slot = cursor
+            .get_mut(b)
+            .ok_or_else(|| ControlPlaneError::Backend("bucket index out of range".into()))?;
+        let offset = *slot;
+        *slot += 1;
+        let b_i32 = i32::try_from(b).map_err(|e| {
+            ControlPlaneError::Backend(format!("bucket index overflowed i32: {e}").into())
+        })?;
+        buckets.push(b_i32);
+        offsets.push(offset);
+    }
+    Ok((buckets, offsets))
+}
+
 /// The actual inline-append implementation, parameterized by the full stream-mode
 /// declaration (log bucket count, or a cdc declaration with its bucket key).
 /// See [`inline_append`] (the stable public entrypoint) for the contract.
@@ -612,71 +733,13 @@ pub(crate) async fn inline_append_decl(
     if let Some(bc) = effective {
         // Per-row bucket: CDC tables hash on identity (`hash(id) % bc`, so a
         // key's whole history stays in one bucket); log tables use row_index %
-        // bc (v1 simplification; bc >= 1).
+        // bc (v1 simplification; bc >= 1). Shared with the bulk Parquet path
+        // via `assign_row_framing` (#700) so the two landing tiers cannot
+        // disagree on which bucket a row lands in.
         let n = batch.num_rows();
-        let bc_usize = usize::try_from(bc).map_err(|e| {
-            ControlPlaneError::Backend(format!("invalid stream bucket count {bc}: {e}").into())
-        })?;
         let meta = crate::stream::pg_stream_meta(&mut *conn, tid).await?;
-        let cdc_key: Option<String> = match &meta {
-            Some(m) if m.kind == control_plane_core::StreamKind::Cdc => m.bucket_key.clone(),
-            _ => None,
-        };
-        // Compute each row's bucket up front (so offset runs can be reserved per
-        // bucket before any row is inserted).
-        let mut row_bucket = vec![0usize; n];
-        for row in 0..n {
-            let b = match &cdc_key {
-                Some(key) => {
-                    let idx = columns.iter().position(|c| &c.name == key).ok_or_else(|| {
-                        ControlPlaneError::Backend(
-                            format!("cdc bucket_key `{key}` not in appended columns").into(),
-                        )
-                    })?;
-                    let spec = columns.get(idx).ok_or_else(|| {
-                        ControlPlaneError::Backend("bucket_key column index out of range".into())
-                    })?;
-                    let cell = cell_from_arrow(batch, idx, row, &spec.ty)?;
-                    usize::try_from(cdc_bucket(&cell, bc)?).map_err(|e| {
-                        ControlPlaneError::Backend(format!("bucket overflow: {e}").into())
-                    })?
-                }
-                None => row % bc_usize,
-            };
-            let slot = row_bucket
-                .get_mut(row)
-                .ok_or_else(|| ControlPlaneError::Backend("row index out of range".into()))?;
-            *slot = b;
-        }
-        // Count rows per bucket and reserve a contiguous offset run per touched
-        // bucket, up front, so the per-row loop only needs to hand out offsets
-        // from an already-reserved cursor (panic-free bucket indexing: `Vec::get`/
-        // `get_mut` instead of `[]`, even though `b` is always `< bc` by construction).
-        let mut counts = vec![0i64; bc_usize];
-        for row in 0..n {
-            let b = *row_bucket
-                .get(row)
-                .ok_or_else(|| ControlPlaneError::Backend("row index out of range".into()))?;
-            let c = counts
-                .get_mut(b)
-                .ok_or_else(|| ControlPlaneError::Backend("bucket index out of range".into()))?;
-            *c += 1;
-        }
-        // cursor[b] = next offset to assign for bucket b (first of the reserved run).
-        let mut cursor = vec![0i64; bc_usize];
-        for (b, count) in counts.iter().enumerate() {
-            if *count > 0 {
-                let b_i32 = i32::try_from(b).map_err(|e| {
-                    ControlPlaneError::Backend(format!("bucket index overflowed i32: {e}").into())
-                })?;
-                let first =
-                    crate::stream::pg_allocate_offset(&mut *conn, tid, b_i32, *count).await?;
-                let slot = cursor.get_mut(b).ok_or_else(|| {
-                    ControlPlaneError::Backend("bucket index out of range".into())
-                })?;
-                *slot = first;
-            }
-        }
+        let (row_bucket, row_offset) =
+            assign_row_framing(&mut *conn, tid, bc, meta.as_ref(), columns, batch).await?;
         // $1 begin_snapshot, $2 loom_bucket, $3 loom_offset, then data columns from $4.
         let placeholders = (0..columns.len())
             .map(|i| format!("${}", i + 4))
@@ -688,21 +751,12 @@ pub(crate) async fn inline_append_decl(
             inline_table_name(tid),
         );
         for row in 0..n {
-            let b = *row_bucket
+            let b_i32 = *row_bucket
                 .get(row)
                 .ok_or_else(|| ControlPlaneError::Backend("row index out of range".into()))?;
-            let offset = *cursor
-                .get(b)
-                .ok_or_else(|| ControlPlaneError::Backend("bucket index out of range".into()))?;
-            {
-                let slot = cursor.get_mut(b).ok_or_else(|| {
-                    ControlPlaneError::Backend("bucket index out of range".into())
-                })?;
-                *slot += 1;
-            }
-            let b_i32 = i32::try_from(b).map_err(|e| {
-                ControlPlaneError::Backend(format!("bucket index overflowed i32: {e}").into())
-            })?;
+            let offset = *row_offset
+                .get(row)
+                .ok_or_else(|| ControlPlaneError::Backend("row index out of range".into()))?;
             let cells = columns
                 .iter()
                 .enumerate()
