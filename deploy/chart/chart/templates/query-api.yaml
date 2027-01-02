@@ -62,6 +62,7 @@ spec:
             {{- include "loom.dbEnv" . | nindent 12 }}
             {{- include "loom.migrateOnBootEnv" . | nindent 12 }}
             {{- include "loom.observabilityEnv" . | nindent 12 }}
+          {{- include "loom.startupProbe" (dict "path" "/livez" "port" "http" "failureThreshold" .Values.startupProbe.failureThreshold) | nindent 10 }}
           # /readyz round-trips query-api's two readiness dependencies — the
           # control-plane Postgres, then the engine sidecar (an Arrow Flight
           # handshake over the shared UDS) — so the pod leaves the Service when
@@ -72,7 +73,6 @@ spec:
           # bounded by service_runtime::READY_CHECK_TIMEOUT (1s), so the
           # worst-case /readyz is 2s — timeoutSeconds must exceed that or the
           # kubelet gives up before the handler can name the failing dependency.
-          {{- include "loom.startupProbe" (dict "path" "/livez" "port" "http" "failureThreshold" .Values.startupProbe.failureThreshold) | nindent 10 }}
           readinessProbe:
             httpGet:
               path: /readyz
@@ -145,12 +145,12 @@ spec:
             {{- include "loom.dbEnv" . | nindent 12 }}
             {{- include "loom.migrateOnBootEnv" . | nindent 12 }}
             {{- include "loom.observabilityEnv" . | nindent 12 }}
+          {{- include "loom.startupProbe" (dict "path" "/healthz" "port" "engine-admin" "failureThreshold" .Values.startupProbe.failureThreshold) | nindent 10 }}
           # Probed over the admin listener. The image is binary-only (no shell,
           # no coreutils) so an exec probe has nothing to run (#356) and the
           # Flight service is on a unix socket, not TCP — the admin port is the
           # only thing the kubelet can reach. /readyz turns 200 once the engine
           # is serving, which is what query-api's fail-loud socket connect needs.
-          {{- include "loom.startupProbe" (dict "path" "/healthz" "port" "engine-admin" "failureThreshold" .Values.startupProbe.failureThreshold) | nindent 10 }}
           readinessProbe:
             httpGet:
               path: /readyz

@@ -207,12 +207,26 @@ livenessProbe. The kubelet suspends liveness/readiness until this succeeds, so i
 gates the #715 restart-mid-migration window (migrations.mode=onBoot runs before
 any listener binds) without touching the steady-state liveness cadence. Takes a
 dict: path, port (the containerPort name), failureThreshold.
+
+timeoutSeconds matches the ingest/query-api liveness probes (3s) rather than
+taking the kubelet's 1s default: this probe is the gate deciding whether a
+genuinely-booting container is killed, so being stingier than the liveness probe
+it guards would be backwards — on a CPU-throttled node a /livez answering in >1s
+would time out every poll and the container would still be restarted.
+
+failureThreshold is validated here, not just by the API server at apply time: an
+unparseable value (`int "abc"` is 0 in sprig) or a non-positive one would
+otherwise render and pass `helm lint`, then be rejected at apply.
 */}}
 {{- define "loom.startupProbe" -}}
+{{- if lt (int .failureThreshold) 1 -}}
+{{- fail (printf "startupProbe.failureThreshold must be a positive integer (the boot budget is 5s x this), got %v" .failureThreshold) -}}
+{{- end -}}
 startupProbe:
   httpGet:
     path: {{ .path }}
     port: {{ .port }}
   periodSeconds: 5
+  timeoutSeconds: 3
   failureThreshold: {{ .failureThreshold }}
 {{- end -}}

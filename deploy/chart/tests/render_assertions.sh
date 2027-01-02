@@ -41,7 +41,13 @@ container() { awk -v n="$1" '$0 == "        - name: " n && !x {f=1;next} f && (/
 # 10 spaces of indent to the next key at that same indent. Like the extractors
 # above it stops PRINTING at the boundary (pipefail), and
 # `!x` keeps a second `<kind>Probe:` from re-opening the window.
-probe() { awk -v k="$1" '$0 == "          " k "Probe:" && !x {f=1;next} f && /^          [a-zA-Z]/{f=0;x=1} f'; }
+# Two more boundaries, both for the same reason container() stops at an 8-space
+# `#`: a 10-space COMMENT (the probe comment blocks sit right after these
+# includes, and prose mentioning `path: /whatever` must not satisfy a `has`), and
+# any non-blank line indented LESS than 10 spaces (when a probe is a container's
+# last key there is nothing at 10 spaces after it, and without this the window
+# runs on to container()'s own boundary and emits the pod-spec tail).
+probe() { awk -v k="$1" '$0 == "          " k "Probe:" && !x {f=1;next} f && (/^          [a-zA-Z#]/ || (/[^ ]/ && match($0, /^ */) && RLENGTH < 10)) {f=0;x=1} f'; }
 # Assert one container's startupProbe: non-empty, on the given path+port, with the
 # boot budget — and that its LIVENESS probe names the same path+port, so the two
 # cannot drift onto different listeners. Also pins the steady-state liveness
@@ -53,6 +59,11 @@ assert_startup() {
   echo "$sp" | has "path: $3"
   echo "$sp" | has "port: $4"
   echo "$sp" | has 'periodSeconds: 5'
+  # Not the kubelet's 1s default: the gate that decides whether a booting
+  # container is killed must not be stingier than the liveness probe it guards
+  # (ingest/query-api liveness is 3s; on a throttled node a 1s startup poll
+  # would time out on a /livez that is in fact answering).
+  echo "$sp" | has 'timeoutSeconds: 3'
   echo "$sp" | has "failureThreshold: $5"
   lp="$(echo "$2" | probe liveness)"
   [ -n "$lp" ] || fail "$1: no livenessProbe block"
@@ -320,8 +331,21 @@ job "$OUT" | hasnt 'Probe:'
 
 echo "== startupProbe.failureThreshold: the boot budget is a values field, not a literal =="
 SPOUT="$(helm template loom "$CHART" --set startupProbe.failureThreshold=3)"
-[ "$(echo "$SPOUT" | grep -c 'failureThreshold: 3')" = "5" ] \
+# Anchored: an unanchored `failureThreshold: 3` also matches 30/300, so a future
+# edit rendering either anywhere in the chart would inflate this count.
+[ "$(echo "$SPOUT" | grep -c 'failureThreshold: 3$')" = "5" ] \
   || fail "startupProbe.failureThreshold is not wired to all five containers"
+
+echo "== startupProbe.failureThreshold=<invalid>: render fails loudly =="
+# Same contract as migrations.mode above: the chart rejects a bad value at render
+# time rather than letting the API server reject it at apply. `int "abc"` is 0 in
+# sprig, so the `>= 1` guard covers the non-numeric case along with 0 and
+# negatives.
+for bad in abc 0 -1; do
+  if helm template loom "$CHART" --set "startupProbe.failureThreshold=$bad" >/dev/null 2>&1; then
+    fail "an invalid startupProbe.failureThreshold ($bad) should fail rendering"
+  fi
+done
 
 echo "== observability: metrics OFF by default (no OTLP env, no egress hole) =="
 # Absent LOOM_OTLP_ENDPOINT is what keeps the exporter, reader thread and socket

@@ -50,6 +50,7 @@ spec:
             {{- include "loom.dbEnv" . | nindent 12 }}
             {{- include "loom.migrateOnBootEnv" . | nindent 12 }}
             {{- include "loom.observabilityEnv" . | nindent 12 }}
+          {{- include "loom.startupProbe" (dict "path" "/livez" "port" "http" "failureThreshold" .Values.startupProbe.failureThreshold) | nindent 10 }}
           # /readyz round-trips ingest's one readiness dependency (the
           # control-plane Postgres); /livez touches nothing and answers 200 as
           # long as the process serves HTTP, so a Postgres blip de-registers the
@@ -57,7 +58,6 @@ spec:
           # un-gated (a kubelet carries no bearer token). timeoutSeconds must
           # exceed n_deps x service_runtime::READY_CHECK_TIMEOUT (1s each) — 1s
           # for ingest, with headroom.
-          {{- include "loom.startupProbe" (dict "path" "/livez" "port" "http" "failureThreshold" .Values.startupProbe.failureThreshold) | nindent 10 }}
           readinessProbe:
             httpGet:
               path: /readyz
