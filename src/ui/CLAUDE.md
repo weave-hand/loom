@@ -89,8 +89,10 @@ kept the whole change inside `src/ui/`.
   and is neither parsed nor serialised off the Objects surface. The drawer is gated
   on the object being present in the loaded pages (like Ontology's type gate), so a
   deep link past the first page shows no drawer rather than a permanent "Loading…".
-  The identity *property name* comes from the type's eagerly-loaded `TypeDetail`, so
-  a type with no declared identity renders rows that cannot be opened.
+  The identity *property name* comes from the type's eagerly-loaded `TypeDetail`: a
+  type whose detail hasn't arrived yet renders rows that cannot be opened (self-heals
+  once it lands), but a type with no declared identity (or a denied/masked identity
+  column) 400s on the paginated read instead and surfaces as an error, not a table.
   The instance table's columns are the key union of the loaded page
   (`columns_from_objects`), because the UI has no per-type column list; `Load more`
   accumulates pages rather than replacing them (`ObjectsPage::appended`). The list

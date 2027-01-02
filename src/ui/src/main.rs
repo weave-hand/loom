@@ -145,6 +145,17 @@ fn spawn_objects_load(
                 }
             }
             Err(FetchError::Unauthorized) => on_logout.emit(()),
+            // A 403 here means this subject has no `read` grant on the type — object
+            // reads are ACL-governed, not role-governed. The shared `Forbidden`
+            // message ("requires the admin role") is right for the admin-gated
+            // Transforms surface and wrong here, so this surface words its own.
+            Err(FetchError::Forbidden) => {
+                if obj_gen.borrow().is_current(my_gen) {
+                    status.set(LoadStatus::Error(
+                        "you do not have read access to this object type".into(),
+                    ));
+                }
+            }
             Err(e) => {
                 if obj_gen.borrow().is_current(my_gen) {
                     status.set(LoadStatus::Error(e.to_string()));
@@ -1508,10 +1519,14 @@ fn objects_on_more(p: &ObjectsPanes) -> Callback<()> {
 /// `match` whole — that function already regressed the complexity gate once (#681),
 /// and a seventh inline surface would re-break it.
 ///
-/// The identity property name comes from the type's eagerly-loaded `TypeDetail`, so a
-/// type whose detail has not arrived (or which declares no identity) renders rows
-/// that cannot be opened — the same "gate on what has loaded" stance as the Ontology
-/// drawer, rather than a permanent "Loading…".
+/// The identity property name comes from the type's eagerly-loaded `TypeDetail`. A
+/// type whose detail has not yet arrived renders rows that cannot be opened — the
+/// same "gate on what has loaded" stance as the Ontology drawer, rather than a
+/// permanent "Loading…" — and self-heals once the detail lands. A type that
+/// declares no identity at all, or whose identity column is denied/masked by
+/// policy, is a different case: the UI always requests the paginated read
+/// (`?limit=…`), which that type's read path rejects outright (400), so it never
+/// reaches a row-rendering state — it surfaces as a load error instead.
 fn objects_panes(p: &ObjectsPanes) -> (Html, Html) {
     let ObjectsRowState {
         identity,

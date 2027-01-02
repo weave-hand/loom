@@ -406,8 +406,13 @@ pattern as Ontology's type gate): a deep link past the first page shows no drawe
 rather than a permanent "Loading…", because the object genuinely isn't loaded yet
 and there is no per-id fetch to resolve it directly. The identity *property name*
 an instance is addressed by comes from the picked type's eagerly-loaded
-`TypeDetail` (the same fetch Ontology's drawer uses), so a type with no declared
-identity property renders a table whose rows cannot be opened at all.
+`TypeDetail` (the same fetch Ontology's drawer uses). A type whose detail has not
+yet arrived renders a table whose rows cannot be opened, because the identity
+property name isn't known yet — that self-heals once the detail lands. A type
+that declares no identity property at all, or whose identity column is
+denied/masked by policy, is a different case: the UI always requests the
+paginated read (`?limit=…`), and that type's read path rejects it outright (400),
+so no table renders at all — it surfaces as a load error instead.
 
 Which of empty/loading/error/rows the list pane shows, and what sits in the footer
 under a loaded table, are pure selectors in `loom_ui_core` — `objects_list_state`
