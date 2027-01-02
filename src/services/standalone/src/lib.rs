@@ -169,6 +169,9 @@ async fn serve_composite(
     let qapi_pg = pg.clone();
     let qapi_auth = auth.clone();
     let qapi_socket = addrs.engine_socket.clone();
+    // query-api carries no sqlx dependency, so its `/readyz` Postgres check is
+    // built here from the shared pool (a `PgPool` is an Arc'd handle).
+    let qapi_pg_ready = service_runtime::pg_ready_check(pool.clone());
     let qapi_sd = sub(sd_rx);
     tasks.spawn(async move {
         (
@@ -178,6 +181,7 @@ async fn serve_composite(
                 qapi_pg,
                 qapi_auth,
                 qapi_socket,
+                qapi_pg_ready,
                 qapi_listener,
                 qapi_sd,
             )

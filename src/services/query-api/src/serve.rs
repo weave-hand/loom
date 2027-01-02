@@ -16,6 +16,10 @@ pub async fn serve(
     direct: Arc<dyn ControlPlane>,
     auth: service_runtime::AuthState,
     engine_socket: String,
+    // The already-built Postgres readiness check rather than a `PgPool`:
+    // query-api deliberately carries no `//third-party:sqlx` dependency, so the
+    // caller (which already holds the pool) builds it.
+    pg_ready: Arc<dyn service_runtime::ReadyCheck>,
     listener: tokio::net::TcpListener,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), BoxErr> {
@@ -35,6 +39,14 @@ pub async fn serve(
             crate::engine_action_client::EngineActionClient::connect(engine_socket.clone()).await?,
         ),
     );
+
+    // A client of its own for the `/readyz` engine check: `EngineServingClient`'s
+    // inner `FlightSqlClient` is private, so the probe cannot borrow it. One
+    // cached client is all that is needed — its tonic channel re-dials on demand,
+    // so it detects the engine both going away and coming back (see
+    // `crate::health`).
+    let health_flight =
+        engine_wire::flight::FlightSqlClient::connect(engine_socket.clone()).await?;
 
     // Clones for the optional Flight export server, captured before `cp` is moved into AppState.
     let cp_flight = cp.clone();
@@ -73,7 +85,16 @@ pub async fn serve(
         auth,
         direct.clone(),
         max_ttl,
-    ));
+    ))
+    // Merged as a sibling of the auth routes above, deliberately OUTSIDE
+    // `service_runtime::protect`'s `route_layer` gate — that is what makes
+    // `/livez` + `/readyz` reachable with no bearer token (#694). query-api is
+    // the one service with two dependencies: the control-plane pool and the
+    // engine it serves every read through.
+    .merge(service_runtime::health_routes(vec![
+        pg_ready,
+        crate::health::engine_ready_check(health_flight),
+    ]));
 
     // Dynamic OpenAPI: `/openapi.json` regenerates per request from the LIVE ontology, read
     // through the direct Postgres control plane rather than the engine-wire proxy — the

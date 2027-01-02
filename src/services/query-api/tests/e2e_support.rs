@@ -32,6 +32,7 @@ use std::sync::Arc;
 use arrow_array::{Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use async_trait::async_trait;
+use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use control_plane_core::{
@@ -456,14 +457,15 @@ impl query_api::serving::ServingEngine for NoServing {
     }
 }
 
-/// Drive the HTTP router (behind the auth gate) with NO Authorization header and
-/// return just the status — for asserting the 401 on unauthenticated requests.
-pub async fn get_unauth(
-    cp: Arc<PgControlPlane>,
+/// The governed router behind `protect`, with the fixture control plane as the
+/// auth backend. The single home for the `AppState`/`AuthState` literals shared
+/// by `get_unauth` and `probe_app` — a second copy is what the duplication gate
+/// flags.
+fn protected_app(
+    cp: &Arc<PgControlPlane>,
     eng: Arc<dyn query_api::serving::ServingEngine>,
-    uri: &str,
-) -> StatusCode {
-    let app = protect(
+) -> Router {
+    protect(
         router(AppState {
             cp: cp.clone() as Arc<dyn ControlPlane>,
             serving: eng,
@@ -477,7 +479,29 @@ pub async fn get_unauth(
             std::time::Duration::from_secs(3600),
             service_runtime::LockoutPolicy::default(),
         ),
-    );
+    )
+}
+
+/// The composed query-api app as `serve::serve` composes the probe surface: the
+/// governed router behind `protect`, with the health routes merged as an
+/// un-gated sibling. Tests that drive `health_routes` alone cannot see the
+/// ordering — a probe merged INSIDE `protect` would 401.
+pub fn probe_app(
+    cp: Arc<PgControlPlane>,
+    eng: Arc<dyn query_api::serving::ServingEngine>,
+    checks: Vec<Arc<dyn service_runtime::ReadyCheck>>,
+) -> Router {
+    protected_app(&cp, eng).merge(service_runtime::health_routes(checks))
+}
+
+/// Drive the HTTP router (behind the auth gate) with NO Authorization header and
+/// return just the status — for asserting the 401 on unauthenticated requests.
+pub async fn get_unauth(
+    cp: Arc<PgControlPlane>,
+    eng: Arc<dyn query_api::serving::ServingEngine>,
+    uri: &str,
+) -> StatusCode {
+    let app = protected_app(&cp, eng);
     let res = app
         .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
         .await

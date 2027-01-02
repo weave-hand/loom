@@ -122,6 +122,18 @@ fn documents_exactly_the_expected_routes() {
 }
 
 #[test]
+fn health_routes_are_not_documented() {
+    let doc = query_api::build_openapi();
+    let paths = documented(&doc);
+    for p in ["/livez", "/readyz"] {
+        assert!(
+            !paths.iter().any(|(_, path)| path.as_str() == p),
+            "{p} is an infrastructure probe and must stay out of the OpenAPI catalog"
+        );
+    }
+}
+
+#[test]
 fn documents_action_steps_envelope() {
     let doc = query_api::build_openapi();
     let schemas = &doc.components.as_ref().expect("components").schemas;
