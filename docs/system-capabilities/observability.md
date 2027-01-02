@@ -277,8 +277,10 @@ details are load-bearing:
   would be dead weight.
 
 Worker and engine gain `httpGet` probes on the admin port. The ingest and
-query-api probes remain `tcpSocket`; converting those to `httpGet` belongs to
-#694.
+query-api probes are `httpGet` on `/livez` + `/readyz` as of #694. Every
+probed container is now additionally gated by a `startupProbe` on the same
+path and port as its liveness probe, so the kubelet suspends liveness and
+readiness until a slow boot (e.g. `migrations.mode=onBoot`) finishes (#715).
 
 These chart assertions (`deploy/chart/tests/render_assertions.sh`) are **not
 CI-gated** — `deploy//` is off the `//src` sweep and the script needs `helm` on

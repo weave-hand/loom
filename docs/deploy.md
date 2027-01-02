@@ -76,7 +76,8 @@ sidecar in **both** the query-api pod and the worker pod, and containers in a po
 share a network namespace, its admin port is `9091` against its pod-mates' `9090`
 and its containerPort is named `engine-admin` (port names are unique pod-wide).
 
-ingest and query-api keep their `tcpSocket` probes on the main port for now.
+ingest and query-api have been `httpGet` on `/livez` + `/readyz` since #694 (see
+*Health probes* below), not `tcpSocket`.
 
 ## Observability
 
@@ -152,8 +153,11 @@ single-node PVC.
   Deployment pods roll (clean ordering for additive changes). `onBoot` sets
   `LOOM_DB_MIGRATE_ON_BOOT=true` on the service containers so each pod migrates at
   startup (sqlx's advisory lock serialises concurrent replicas); `external` applies
-  neither, for operators who manage the schema themselves. The migrations are
-  **baked into every binary** at compile time (`sqlx::migrate!` — no migrations
+  neither, for operators who manage the schema themselves. Under `onBoot`, the
+  service containers' migration window is covered by the `startupProbe` boot
+  budget described in *Health probes* below, not by the steady-state liveness
+  cadence. The migrations are **baked into every binary** at compile time
+  (`sqlx::migrate!` — no migrations
   on disk to mount), so any loom image, including the standalone `loom` binary,
   can act as the one-shot migrator via `LOOM_MIGRATE=apply`. **Under GitOps
   (ArgoCD), use `onBoot`, not the default `job`:** the migrate hook Job becomes an
@@ -201,6 +205,7 @@ the full set; the notable knobs:
 | `gateway.parentRef.name` | `""` | Existing Gateway to route through. |
 | `ui.enabled` | `true` | Serve the bundled web UI from query-api (`LOOM_UI_DIR`). |
 | `ui.apiBase` | `""` | config.js override: API prefix when served behind a rewriting route. |
+| `startupProbe.failureThreshold` | `60` | Boot budget before the kubelet gives up: `5s × this` (see *Health probes*). |
 
 ## Configuration model
 
@@ -323,18 +328,55 @@ database user, host, or socket path) goes to the log at WARN, where an operator
 with cluster access can read it. Do not "improve" the probe by echoing the
 underlying error onto the wire.
 
+### Startup probe (#715)
+
+All five probed containers — ingest, query-api, query-api's engine sidecar,
+the worker, and the worker's engine sidecar — also carry a `startupProbe`, on
+the **same** path and port as that container's own liveness probe. Until it
+succeeds the kubelet suspends **both** liveness and readiness, so the
+steady-state `initialDelaySeconds: 15` no longer races a slow boot.
+
+It exists because, with `migrations.mode=onBoot`, migrations run inside
+`bootstrap` → `build_pool_managed`
+(`src/services/runtime/src/lib.rs`) **before** the main and admin listeners
+are bound. Nothing listened, so liveness failed by connection-refused at
+roughly 15 s, 35 s and 55 s — Kubernetes' default `failureThreshold` of 3 —
+and the kubelet restarted the container **mid-migration**.
+
+The budget is `periodSeconds: 5 × startupProbe.failureThreshold` (default
+`60`) = a **5-minute** boot by default. Raise it for a large schema or a slow
+database; once it is exhausted the container is restarted, which is the
+intended last resort.
+
+It is rendered **unconditionally**, regardless of `migrations.mode` —
+harmless when the schema is already applied (the probe passes on its first
+poll), and it keeps the templates uniform rather than conditional. Be
+accurate per container, though: **the worker container never migrates**
+(`templates/worker.yaml` includes no `loom.migrateOnBootEnv` and carries no
+`LOOM_DB_*` — the engine sidecar owns Postgres), and it binds its admin
+listener before the job loop runs, so its own boot is fast. Its startup probe
+is uniformity, not necessity; the migration window belongs to ingest,
+query-api, and the two engine sidecars.
+
 **Upgrading the chart ahead of the images is asymmetric.** These probe paths
 exist only in images at or after #694, so an operator who `helm upgrade`s to
 this chart while pinning `ingest.image.tag` /
 `queryApi.image.tag` to an older release gets two different failures from the
-same mistake. **ingest** has no fallback route, so `/livez` is a hard 404: the
-liveness probe fails, hits Kubernetes' default `failureThreshold` of 3, and
-every replica CrashLoopBackOffs — loud and immediate. **query-api** images
-older than #710 were the dangerous half: `web_static::with_static` installed a
-`fallback_service` that answered **200 with `index.html` for any unknown
-path**, so a pre-#710 image's `/readyz` passed **vacuously** with Postgres
-down. Images at or after #710 404 honestly instead. Upgrade the images and
-the chart together, or pin neither.
+same mistake. **ingest** has no fallback route, so `/livez` is a hard 404 —
+but since #715 that 404 hits the **startup probe** first, on the same path,
+and the kubelet suspends liveness until it succeeds. The 404 is retried for
+the whole boot budget (`5s × startupProbe.failureThreshold`, ~5 minutes by
+default) before the first restart, not Kubernetes' default liveness
+`failureThreshold` of 3 at ~55 s — slower to detect, but that delay is the
+accepted cost of the same gate that stops a real migration being killed
+mid-boot; raise or lower `startupProbe.failureThreshold` to trade one against
+the other. **query-api** images older than #710 were the dangerous half:
+`web_static::with_static` installed a `fallback_service` that answered **200
+with `index.html` for any unknown path**, so a pre-#710 image's `/readyz`
+passed **vacuously** with Postgres down — a 200 satisfies the startup probe
+exactly as it satisfied liveness, so #715 changes nothing here. Images at or
+after #710 404 honestly instead. Upgrade the images and the chart together,
+or pin neither.
 
 **Also new on upgrade: with `ui.enabled`, a Postgres blip now pulls the pod out
 of the Service's endpoints**, so the statically-served UI bundle goes unreachable
@@ -351,14 +393,14 @@ serving `index.html`); since #710 it records 404 (405 for a non-GET/HEAD
 method) instead. A dashboard or alert keyed on query-api's 4xx rate will step
 up at deploy time — that is expected, not an incident.
 
-**The worker and the engine sidecar keep no probes**, and that is not an
-oversight. Both images are binary-only (no shell, no coreutils), so an exec
-probe has nothing to run (#356); neither serves HTTP, so there is nothing for
-an `httpGet` probe to address — the worker exposes no port and the engine
-serves Arrow Flight plus the control plane only on the unix socket. The engine
-needs none regardless: query-api's `/readyz` probes it **directly** with the
-Flight handshake described above, so the query-api pod reads Ready only once
-its sidecar answers.
+**The worker and the engine sidecar are probed on the admin port**, not the
+main one — both gained an `LOOM_ADMIN_ADDR` listener serving `GET /healthz` +
+`GET /readyz` and nothing else (the worker (#449) section above covers why:
+both images are binary-only, so an exec probe has nothing to run, #356).
+query-api's own `/readyz` *additionally* round-trips its engine sidecar over
+the Flight handshake described above, so the query-api pod reads Ready only
+once its sidecar answers — on top of, not instead of, the sidecar's own admin
+probes.
 
 ## Release pipeline (`buildbuddy.yaml` + `.github/workflows/release.yml`)
 
