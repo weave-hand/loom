@@ -31,6 +31,8 @@ pub use openapi::{
 
 mod health;
 pub use health::{READY_CHECK_TIMEOUT, ReadyCheck, health_routes, pg_ready_check};
+mod http_metrics;
+pub use http_metrics::{UNMATCHED_ROUTE, with_http_metrics};
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -59,8 +61,18 @@ pub use loom_config::{
 // `worker-bin` can share these without pulling the control plane into its closure.
 // Re-exported here so binaries that already depend on service_runtime keep one import.
 pub use loom_lifecycle::{
-    DEFAULT_SHUTDOWN_TIMEOUT_MS, Shutdown, init_tracing, run_bounded, shutdown_signal,
-    shutdown_timeout,
+    DEFAULT_SHUTDOWN_TIMEOUT_MS, Shutdown, run_bounded, shutdown_signal, shutdown_timeout,
+};
+
+// Logging + the optional OTLP metrics pipeline live in the leaf
+// `loom_observability` crate (reachable from the control plane and the zero-pool
+// worker binary, which cannot depend on this crate at all). Re-exported here so
+// binaries that already depend on service_runtime keep one import.
+// `HttpMetrics`/`METER_NAME` ride along because each service's `serve()` builds
+// its own recorder from the global meter (see `with_http_metrics`), and should
+// not need a second import path for it.
+pub use loom_observability::{
+    HttpMetrics, METER_NAME, Observability, ObservabilityConfig, init_observability,
 };
 
 /// Default application database name in embedded mode (used by both

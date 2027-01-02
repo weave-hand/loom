@@ -5,8 +5,14 @@ use control_plane_core::ControlPlane;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    service_runtime::init_tracing();
     let env = service_runtime::env_map();
+
+    // Logging always; OTLP metrics only when LOOM_OTLP_ENDPOINT is set. Held for
+    // the whole of `main` so its Drop performs the bounded final flush — which is
+    // what covers the migrate-and-exit early return below.
+    let _observability = service_runtime::init_observability(
+        &service_runtime::ObservabilityConfig::from_map(&env, "loom-ingest")?,
+    );
 
     // Registered immediately after the env snapshot, before `bootstrap` (pool
     // connect + migrate gate) does any slow work — a SIGTERM arriving during
@@ -23,6 +29,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let cp: Arc<dyn ControlPlane> = ctx.pg.clone();
 
     let listener = tokio::net::TcpListener::bind(ctx.cfg.bind_addr).await?;
+
+    // Optional admin listener (`LOOM_ADMIN_ADDR`; absent ⇒ not served). Bound
+    // here, AFTER the migrate gate above, so the one-shot migrator never binds a
+    // port — and eagerly, so an operator who asked for the port gets a hard
+    // startup failure rather than a silently-down probe endpoint. The main
+    // listener is already bound at this point, so the process is serving as soon
+    // as `ingest::serve` starts accepting on it.
+    let readiness = loom_lifecycle::Readiness::new();
+    if let Some(admin) = loom_lifecycle::admin_addr(&env)? {
+        loom_lifecycle::spawn_admin(admin, readiness.clone(), shutdown.signalled()).await?;
+    }
+    readiness.mark_ready();
+
     service_runtime::run_bounded(
         &shutdown,
         Box::pin(ingest::serve(

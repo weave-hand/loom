@@ -31,9 +31,15 @@ spec:
           ports:
             - name: http
               containerPort: {{ .Values.ingest.port }}
+            - name: admin
+              containerPort: {{ .Values.ingest.adminPort }}
           env:
             - name: LOOM_BIND_ADDR
               value: "0.0.0.0:{{ .Values.ingest.port }}"
+            # Admin listener: GET /healthz + /readyz and nothing else. Bound
+            # after the migrate gate, so the one-shot migrator never binds it.
+            - name: LOOM_ADMIN_ADDR
+              value: "0.0.0.0:{{ .Values.ingest.adminPort }}"
             {{- include "loom.objectStoreEnv" . | nindent 12 }}
             - name: LOOM_LOCK_TIMEOUT_MS
               value: {{ .Values.lockTimeoutMs | quote }}
@@ -43,6 +49,7 @@ spec:
               value: /tmp
             {{- include "loom.dbEnv" . | nindent 12 }}
             {{- include "loom.migrateOnBootEnv" . | nindent 12 }}
+            {{- include "loom.observabilityEnv" . | nindent 12 }}
           # /readyz round-trips ingest's one readiness dependency (the
           # control-plane Postgres); /livez touches nothing and answers 200 as
           # long as the process serves HTTP, so a Postgres blip de-registers the

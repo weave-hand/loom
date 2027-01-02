@@ -45,6 +45,7 @@ rust_binary(
         "//src/control-plane/core:core",
         "//src/control-plane/worker:worker",
         "//src/loom-config:loom-config",
+        "//src/observability:observability",
         "//src/services/datafusion-io:datafusion-io",
         "//src/services/engine-wire:engine-wire",
         "//src/services/lifecycle:lifecycle",

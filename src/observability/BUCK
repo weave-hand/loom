@@ -1,0 +1,134 @@
+load("//src:loom_rust.bzl", "rust_library", "rust_test")
+
+# loom's observability seam: process logging + the optional OTLP metrics push
+# pipeline + the one place every metric is named. A deliberate LEAF crate (peer
+# of //src/loom-config): no axum, no Postgres, no dependency on any
+# //src/services crate, so //src/control-plane/worker, the services, the
+# zero-pool worker-bin and the standalone composite can all depend on it.
+# The admin/health listener lives in //src/services/lifecycle instead,
+# specifically to keep axum/hyper/tower out of the control-plane tree.
+rust_library(
+    name = "observability",
+    crate = "loom_observability",
+    srcs = glob(["src/**/*.rs"]),
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    deps = [
+        "//src/loom-config:loom-config",
+        "//third-party:opentelemetry",
+        "//third-party:opentelemetry-otlp",
+        "//third-party:opentelemetry_sdk",
+        "//third-party:tracing",
+        "//third-party:tracing-subscriber",
+    ],
+    visibility = ["PUBLIC"],
+)
+
+# Shared stub `PushMetricExporter` for every metrics test in the tree.
+# `PushMetricExporter` is AFIT, hence not object-safe, so each test crate needs a
+# concrete stub — this is that stub, once, following the
+# //src/services/query-api:e2e-support pattern. Test targets add
+# "//src/observability:metrics-test-support" to their deps.
+rust_library(
+    name = "metrics-test-support",
+    crate = "metrics_test_support",
+    srcs = ["testing/stub.rs"],
+    crate_root = "testing/stub.rs",
+    edition = "2024",
+    deps = [
+        "//third-party:opentelemetry_sdk",
+    ],
+    visibility = ["PUBLIC"],
+)
+
+rust_test(
+    name = "config",
+    crate = "config",
+    srcs = ["tests/config.rs"],
+    crate_root = "tests/config.rs",
+    edition = "2024",
+    deps = [":observability"],
+)
+
+# Own test binary: asserts that NO exporter machinery started, which is only
+# meaningful in a process where no sibling test turned metrics on.
+rust_test(
+    name = "disabled-by-default",
+    crate = "disabled_by_default",
+    srcs = ["tests/disabled_by_default.rs"],
+    crate_root = "tests/disabled_by_default.rs",
+    edition = "2024",
+    deps = [":observability"],
+)
+
+# Own test binary: the tracing subscriber is process-global state.
+rust_test(
+    name = "idempotent",
+    crate = "idempotent",
+    srcs = ["tests/idempotent.rs"],
+    crate_root = "tests/idempotent.rs",
+    edition = "2024",
+    deps = [":observability"],
+)
+
+# Own test binary: installs a global meter provider mid-test, which no sibling
+# test may observe.
+rust_test(
+    name = "meter-ordering",
+    crate = "meter_ordering",
+    srcs = ["tests/meter_ordering.rs"],
+    crate_root = "tests/meter_ordering.rs",
+    edition = "2024",
+    deps = [
+        ":metrics-test-support",
+        ":observability",
+        "//third-party:opentelemetry",
+    ],
+)
+
+# Own test binary: installs a global meter provider pointed at a dead collector.
+rust_test(
+    name = "collector-down",
+    crate = "collector_down",
+    srcs = ["tests/collector_down.rs"],
+    crate_root = "tests/collector_down.rs",
+    edition = "2024",
+    deps = [
+        ":observability",
+        "//third-party:opentelemetry",
+        "//third-party:tokio",
+    ],
+)
+
+rust_test(
+    name = "instruments",
+    crate = "instruments",
+    srcs = ["tests/instruments.rs"],
+    crate_root = "tests/instruments.rs",
+    edition = "2024",
+    deps = [
+        ":metrics-test-support",
+        ":observability",
+        # Drift guard only: asserts this crate's duplicated KNOWN_JOB_KINDS still
+        # equals the control plane's. The library itself must NOT depend on core.
+        "//src/control-plane/core:core",
+        "//third-party:opentelemetry",
+    ],
+)
+
+rust_test(
+    name = "logging-exporter",
+    crate = "logging_exporter",
+    srcs = ["tests/logging_exporter.rs"],
+    crate_root = "tests/logging_exporter.rs",
+    edition = "2024",
+    deps = [
+        ":metrics-test-support",
+        ":observability",
+        "//third-party:opentelemetry",
+        "//third-party:opentelemetry_sdk",
+        "//third-party:tokio",
+        "//third-party:tracing",
+        "//third-party:tracing-test",
+    ],
+)

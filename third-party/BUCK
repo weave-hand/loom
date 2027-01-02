@@ -7684,7 +7684,10 @@ cargo.rust_library(
         "CARGO_PKG_VERSION_PATCH": "32",
         "CARGO_PKG_VERSION_PRE": "",
     },
-    features = ["std"],
+    features = [
+        "default",
+        "std",
+    ],
     visibility = [],
     deps = [
         ":futures-core-0.3",
@@ -14400,6 +14403,209 @@ cargo.rust_library(
         "CARGO_PKG_VERSION_PRE": "",
     },
     visibility = [],
+)
+
+alias(
+    name = "opentelemetry",
+    actual = ":opentelemetry-0.33",
+    visibility = ["PUBLIC"],
+)
+
+http_archive(
+    name = "opentelemetry-0.33.1.crate",
+    sha256 = "8c1f1a6ac9c875a4941e4c7c085b61e8f4daa326de03b4701768c3491a6ad9ee",
+    strip_prefix = "opentelemetry-0.33.1",
+    urls = ["https://static.crates.io/crates/opentelemetry/0.33.1/download"],
+    visibility = [],
+)
+
+cargo.rust_library(
+    name = "opentelemetry-0.33",
+    srcs = [":opentelemetry-0.33.1.crate"],
+    crate = "opentelemetry",
+    crate_root = "opentelemetry-0.33.1.crate/src/lib.rs",
+    edition = "2021",
+    env = {
+        "CARGO_BIN_NAME": "opentelemetry",
+        "CARGO_CRATE_NAME": "opentelemetry",
+        "CARGO_MANIFEST_DIR": "opentelemetry-0.33.1.crate",
+        "CARGO_PKG_AUTHORS": "",
+        "CARGO_PKG_DESCRIPTION": "OpenTelemetry API for Rust",
+        "CARGO_PKG_HOMEPAGE": "https://github.com/open-telemetry/opentelemetry-rust/tree/main/opentelemetry",
+        "CARGO_PKG_NAME": "opentelemetry",
+        "CARGO_PKG_README": "README.md",
+        "CARGO_PKG_REPOSITORY": "https://github.com/open-telemetry/opentelemetry-rust/tree/main/opentelemetry",
+        "CARGO_PKG_RUST_VERSION": "1.75.0",
+        "CARGO_PKG_VERSION": "0.33.1",
+        "CARGO_PKG_VERSION_MAJOR": "0",
+        "CARGO_PKG_VERSION_MINOR": "33",
+        "CARGO_PKG_VERSION_PATCH": "1",
+        "CARGO_PKG_VERSION_PRE": "",
+    },
+    features = ["metrics"],
+    platform = {
+        "wasm32": dict(
+            deps = [":js-sys-0.3"],
+        ),
+    },
+    visibility = [],
+)
+
+alias(
+    name = "opentelemetry-otlp",
+    actual = ":opentelemetry-otlp-0.33",
+    visibility = ["PUBLIC"],
+)
+
+http_archive(
+    name = "opentelemetry-otlp-0.33.1.crate",
+    sha256 = "0756af24841e367128ef31c831999937b8b5c5197d47914590d8f4e2e88c2e1a",
+    strip_prefix = "opentelemetry-otlp-0.33.1",
+    urls = ["https://static.crates.io/crates/opentelemetry-otlp/0.33.1/download"],
+    visibility = [],
+)
+
+cargo.rust_library(
+    name = "opentelemetry-otlp-0.33",
+    srcs = [":opentelemetry-otlp-0.33.1.crate"],
+    crate = "opentelemetry_otlp",
+    crate_root = "opentelemetry-otlp-0.33.1.crate/src/lib.rs",
+    edition = "2021",
+    env = {
+        "CARGO_BIN_NAME": "opentelemetry_otlp",
+        "CARGO_CRATE_NAME": "opentelemetry_otlp",
+        "CARGO_MANIFEST_DIR": "opentelemetry-otlp-0.33.1.crate",
+        "CARGO_PKG_AUTHORS": "",
+        "CARGO_PKG_DESCRIPTION": "Exporter for the OpenTelemetry Collector",
+        "CARGO_PKG_HOMEPAGE": "https://github.com/open-telemetry/opentelemetry-rust/tree/main/opentelemetry-otlp",
+        "CARGO_PKG_NAME": "opentelemetry-otlp",
+        "CARGO_PKG_README": "README.md",
+        "CARGO_PKG_REPOSITORY": "https://github.com/open-telemetry/opentelemetry-rust/tree/main/opentelemetry-otlp",
+        "CARGO_PKG_RUST_VERSION": "1.75.0",
+        "CARGO_PKG_VERSION": "0.33.1",
+        "CARGO_PKG_VERSION_MAJOR": "0",
+        "CARGO_PKG_VERSION_MINOR": "33",
+        "CARGO_PKG_VERSION_PATCH": "1",
+        "CARGO_PKG_VERSION_PRE": "",
+    },
+    features = [
+        "grpc-tonic",
+        "http",
+        "metrics",
+        "prost",
+        "tokio",
+        "tonic",
+        "tonic-types",
+    ],
+    visibility = [],
+    deps = [
+        ":http-1",
+        ":opentelemetry-0.33",
+        ":opentelemetry-proto-0.33",
+        ":opentelemetry_sdk-0.33",
+        ":prost-0.14",
+        ":thiserror-2",
+        ":tokio-1",
+        ":tonic-0.14",
+        ":tonic-types-0.14",
+    ],
+)
+
+http_archive(
+    name = "opentelemetry-proto-0.33.1.crate",
+    sha256 = "d576f5dddc3299341bcd85a04be17b2564844c0c9563214f02d85f2524d1afae",
+    strip_prefix = "opentelemetry-proto-0.33.1",
+    urls = ["https://static.crates.io/crates/opentelemetry-proto/0.33.1/download"],
+    visibility = [],
+)
+
+cargo.rust_library(
+    name = "opentelemetry-proto-0.33",
+    srcs = [":opentelemetry-proto-0.33.1.crate"],
+    crate = "opentelemetry_proto",
+    crate_root = "opentelemetry-proto-0.33.1.crate/src/lib.rs",
+    edition = "2021",
+    env = {
+        "CARGO_BIN_NAME": "opentelemetry_proto",
+        "CARGO_CRATE_NAME": "opentelemetry_proto",
+        "CARGO_MANIFEST_DIR": "opentelemetry-proto-0.33.1.crate",
+        "CARGO_PKG_AUTHORS": "",
+        "CARGO_PKG_DESCRIPTION": "Protobuf generated files and transformations.",
+        "CARGO_PKG_HOMEPAGE": "https://github.com/open-telemetry/opentelemetry-rust/tree/main/opentelemetry-proto",
+        "CARGO_PKG_NAME": "opentelemetry-proto",
+        "CARGO_PKG_README": "README.md",
+        "CARGO_PKG_REPOSITORY": "https://github.com/open-telemetry/opentelemetry-rust/tree/main/opentelemetry-proto",
+        "CARGO_PKG_RUST_VERSION": "1.75.0",
+        "CARGO_PKG_VERSION": "0.33.1",
+        "CARGO_PKG_VERSION_MAJOR": "0",
+        "CARGO_PKG_VERSION_MINOR": "33",
+        "CARGO_PKG_VERSION_PATCH": "1",
+        "CARGO_PKG_VERSION_PRE": "",
+    },
+    features = [
+        "gen-tonic",
+        "gen-tonic-messages",
+        "metrics",
+        "prost",
+        "tonic",
+        "tonic-prost",
+    ],
+    visibility = [],
+    deps = [
+        ":opentelemetry-0.33",
+        ":opentelemetry_sdk-0.33",
+        ":prost-0.14",
+        ":tonic-0.14",
+        ":tonic-prost-0.14",
+    ],
+)
+
+alias(
+    name = "opentelemetry_sdk",
+    actual = ":opentelemetry_sdk-0.33",
+    visibility = ["PUBLIC"],
+)
+
+http_archive(
+    name = "opentelemetry_sdk-0.33.1.crate",
+    sha256 = "372a912db2974d1990207006fd0e3aa0ef3fd4ad3be43c65cfaadf2206866061",
+    strip_prefix = "opentelemetry_sdk-0.33.1",
+    urls = ["https://static.crates.io/crates/opentelemetry_sdk/0.33.1/download"],
+    visibility = [],
+)
+
+cargo.rust_library(
+    name = "opentelemetry_sdk-0.33",
+    srcs = [":opentelemetry_sdk-0.33.1.crate"],
+    crate = "opentelemetry_sdk",
+    crate_root = "opentelemetry_sdk-0.33.1.crate/src/lib.rs",
+    edition = "2021",
+    env = {
+        "CARGO_BIN_NAME": "opentelemetry_sdk",
+        "CARGO_CRATE_NAME": "opentelemetry_sdk",
+        "CARGO_MANIFEST_DIR": "opentelemetry_sdk-0.33.1.crate",
+        "CARGO_PKG_AUTHORS": "",
+        "CARGO_PKG_DESCRIPTION": "The SDK for the OpenTelemetry metrics collection and distributed tracing framework",
+        "CARGO_PKG_HOMEPAGE": "https://github.com/open-telemetry/opentelemetry-rust/tree/main/opentelemetry-sdk",
+        "CARGO_PKG_NAME": "opentelemetry_sdk",
+        "CARGO_PKG_README": "README.md",
+        "CARGO_PKG_REPOSITORY": "https://github.com/open-telemetry/opentelemetry-rust/tree/main/opentelemetry-sdk",
+        "CARGO_PKG_RUST_VERSION": "1.75.0",
+        "CARGO_PKG_VERSION": "0.33.1",
+        "CARGO_PKG_VERSION_MAJOR": "0",
+        "CARGO_PKG_VERSION_MINOR": "33",
+        "CARGO_PKG_VERSION_PATCH": "1",
+        "CARGO_PKG_VERSION_PRE": "",
+    },
+    features = ["metrics"],
+    visibility = [],
+    deps = [
+        ":futures-channel-0.3",
+        ":futures-executor-0.3",
+        ":futures-util-0.3",
+        ":opentelemetry-0.33",
+        ":thiserror-2",
+    ],
 )
 
 http_archive(
@@ -21598,6 +21804,45 @@ cargo.rust_library(
         ":syn-2",
         ":tempfile-3",
         ":tonic-build-0.14",
+    ],
+)
+
+http_archive(
+    name = "tonic-types-0.14.6.crate",
+    sha256 = "73ab1b02061f83d519bba3caa167f88f261ef05720ab8ebc954ade70de3348e8",
+    strip_prefix = "tonic-types-0.14.6",
+    urls = ["https://static.crates.io/crates/tonic-types/0.14.6/download"],
+    visibility = [],
+)
+
+cargo.rust_library(
+    name = "tonic-types-0.14",
+    srcs = [":tonic-types-0.14.6.crate"],
+    crate = "tonic_types",
+    crate_root = "tonic-types-0.14.6.crate/src/lib.rs",
+    edition = "2024",
+    env = {
+        "CARGO_BIN_NAME": "tonic_types",
+        "CARGO_CRATE_NAME": "tonic_types",
+        "CARGO_MANIFEST_DIR": "tonic-types-0.14.6.crate",
+        "CARGO_PKG_AUTHORS": "Lucio Franco <luciofranco14@gmail.com>:Rafael Lemos <flemos.rafael.dev@gmail.com>",
+        "CARGO_PKG_DESCRIPTION": "A collection of useful protobuf types that can be used with `tonic`.\n",
+        "CARGO_PKG_HOMEPAGE": "https://github.com/hyperium/tonic",
+        "CARGO_PKG_NAME": "tonic-types",
+        "CARGO_PKG_README": "README.md",
+        "CARGO_PKG_REPOSITORY": "https://github.com/hyperium/tonic",
+        "CARGO_PKG_RUST_VERSION": "1.88",
+        "CARGO_PKG_VERSION": "0.14.6",
+        "CARGO_PKG_VERSION_MAJOR": "0",
+        "CARGO_PKG_VERSION_MINOR": "14",
+        "CARGO_PKG_VERSION_PATCH": "6",
+        "CARGO_PKG_VERSION_PRE": "",
+    },
+    visibility = [],
+    deps = [
+        ":prost-0.14",
+        ":prost-types-0.14",
+        ":tonic-0.14",
     ],
 )
 

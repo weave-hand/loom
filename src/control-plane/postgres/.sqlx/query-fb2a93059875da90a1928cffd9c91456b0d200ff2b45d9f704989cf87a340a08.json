@@ -1,0 +1,45 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "select kind, state, count(*) as job_count from queue.jobs where state in ('available', 'running') group by kind, state order by kind, state",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "queue.jobs",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "state",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "queue.jobs",
+            "name": "state"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "job_count",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "fb2a93059875da90a1928cffd9c91456b0d200ff2b45d9f704989cf87a340a08"
+}

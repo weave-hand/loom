@@ -18,6 +18,8 @@ rust_library(
         "//third-party:axum",
         "//third-party:iceberg",
         "//third-party:object_store",
+        # `serve()` takes the global meter to build its HTTP metrics recorder.
+        "//third-party:opentelemetry",
         "//third-party:serde",
         "//third-party:serde_json",
         "//third-party:sqlx",
@@ -41,6 +43,8 @@ rust_binary(
         ":ingest",
         "//src/control-plane/core:core",
         "//src/control-plane/postgres:postgres",
+        # Readiness + the admin listener (`LOOM_ADMIN_ADDR`).
+        "//src/services/lifecycle:lifecycle",
         "//src/services/runtime:runtime",
         "//third-party:iceberg",
         "//third-party:tokio",

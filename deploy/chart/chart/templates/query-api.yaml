@@ -31,9 +31,15 @@ spec:
           ports:
             - name: http
               containerPort: {{ .Values.queryApi.port }}
+            - name: admin
+              containerPort: {{ .Values.queryApi.adminPort }}
           env:
             - name: LOOM_BIND_ADDR
               value: "0.0.0.0:{{ .Values.queryApi.port }}"
+            # Admin listener: GET /healthz + /readyz and nothing else. Bound
+            # after the migrate gate, so the one-shot migrator never binds it.
+            - name: LOOM_ADMIN_ADDR
+              value: "0.0.0.0:{{ .Values.queryApi.adminPort }}"
             {{- include "loom.objectStoreEnv" . | nindent 12 }}
             - name: LOOM_LOCK_TIMEOUT_MS
               value: {{ .Values.lockTimeoutMs | quote }}
@@ -55,6 +61,7 @@ spec:
             {{- end }}
             {{- include "loom.dbEnv" . | nindent 12 }}
             {{- include "loom.migrateOnBootEnv" . | nindent 12 }}
+            {{- include "loom.observabilityEnv" . | nindent 12 }}
           # /readyz round-trips query-api's two readiness dependencies — the
           # control-plane Postgres, then the engine sidecar (an Arrow Flight
           # handshake over the shared UDS) — so the pod leaves the Service when
@@ -111,11 +118,20 @@ spec:
           workingDir: /tmp
           securityContext:
             {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          ports:
+            # The engine's only TCP listener. 9091 by default, not the 9090 its
+            # pod-mate uses: one pod, one network namespace (see engine.adminPort).
+            # The NAME differs too — ContainerPort.name is documented as unique
+            # within the pod, so the sidecar cannot also call its port `admin`.
+            - name: engine-admin
+              containerPort: {{ .Values.engine.adminPort }}
           env:
             # The engine serves on the unix socket, not TCP, but service_runtime's
             # Config::from_env still parses LOOM_BIND_ADDR — give it a placeholder.
             - name: LOOM_BIND_ADDR
               value: "127.0.0.1:{{ .Values.engine.port }}"
+            - name: LOOM_ADMIN_ADDR
+              value: "0.0.0.0:{{ .Values.engine.adminPort }}"
             {{- include "loom.objectStoreEnv" . | nindent 12 }}
             - name: LOOM_LOCK_TIMEOUT_MS
               value: {{ .Values.lockTimeoutMs | quote }}
@@ -127,16 +143,24 @@ spec:
               value: {{ .Values.engine.socketPath | quote }}
             {{- include "loom.dbEnv" . | nindent 12 }}
             {{- include "loom.migrateOnBootEnv" . | nindent 12 }}
-          # No readiness probe: the image is binary-only (no shell, no
-          # coreutils), so an exec probe has nothing to run (#356), and a
-          # container probe cannot order sibling startup anyway. The /livez and
-          # /readyz endpoints (#694) are HTTP routes on the two services that
-          # serve HTTP; the engine serves only Arrow Flight + control on the
-          # unix socket and exposes no HTTP port to httpGet-probe. It needs
-          # none: query-api's own /readyz probes the engine DIRECTLY, with a
-          # Flight handshake over this shared socket, so the pod reads Ready
-          # only once the sidecar answers — the probe covers the engine by
-          # checking it, not by inference.
+            {{- include "loom.observabilityEnv" . | nindent 12 }}
+          # Probed over the admin listener. The image is binary-only (no shell,
+          # no coreutils) so an exec probe has nothing to run (#356) and the
+          # Flight service is on a unix socket, not TCP — the admin port is the
+          # only thing the kubelet can reach. /readyz turns 200 once the engine
+          # is serving, which is what query-api's fail-loud socket connect needs.
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: engine-admin
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: engine-admin
+            initialDelaySeconds: 15
+            periodSeconds: 20
           volumeMounts:
             {{- if not .Values.objectStore.s3.enabled }}
             - name: data

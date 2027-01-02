@@ -32,6 +32,9 @@ rust_binary(
     edition = "2024",
     deps = [
         ":standalone",
+        # Readiness + the admin listener (`LOOM_ADMIN_ADDR`) — one listener for
+        # the whole composite.
+        "//src/services/lifecycle:lifecycle",
         "//src/services/runtime:runtime",
         "//src/services/managed-postgres-embed:managed-postgres-embed",
         "//third-party:tokio",
