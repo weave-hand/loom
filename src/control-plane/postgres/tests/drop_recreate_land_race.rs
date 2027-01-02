@@ -22,11 +22,12 @@
 use control_plane_core::{ColumnSpec, TableRef};
 use control_plane_postgres::fixture::PgFixture;
 use control_plane_postgres::iceberg_landing::framing_column_specs;
-use control_plane_postgres::iceberg_mirror::{ensure_table_witnessed, next_snapshot};
+use control_plane_postgres::iceberg_mirror::{ensure_table_witnessed, mark_dropped, next_snapshot};
 use control_plane_postgres::iceberg_sql_catalog::{
     CommitExtras, TABLE_IDENTITY_LOST_PREFIX, TableWitness,
 };
-use control_plane_postgres::iceberg_writer::append_batches_with_extras;
+use control_plane_postgres::iceberg_writer::{append_batches_on_tx, append_batches_with_extras};
+use control_plane_postgres::mv_floor::EndCapIntent;
 use control_plane_postgres::stream::{StreamDecl, reconcile_stream_mode};
 use end_cap_seed::live_file_count;
 use gc_test_support::live_tid;
@@ -238,5 +239,67 @@ async fn a_witnessed_commit_on_an_untouched_table_still_succeeds() {
         live_files_by_name(&pool, &table).await,
         before + 1,
         "the witnessed append must project exactly one new live file"
+    );
+}
+
+/// The stream path allocates offsets under a `table_id` it resolves in its own tx,
+/// then the commit tail re-resolves the row BY NAME (`write_mirror`'s `ensure_table`).
+/// Under READ COMMITTED a mirror end-cap committed in between makes the tail resolve a
+/// DIFFERENT row, so offsets and files would land under different incarnations. Driven
+/// by `mark_dropped` directly, which moves the mirror generation WITHOUT deleting the
+/// Iceberg pointer — the state Task 1's uuid compare cannot see.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_commit_whose_mirror_row_moved_under_it_is_refused() {
+    let fx = PgFixture::shared();
+    let (_cp, _db, _wh, catalog, pool) = harness(fx).await;
+    let table = table_ref();
+
+    seed_land(&pool, &catalog, &table).await;
+    let tid_before = live_tid(&pool, &table.schema, &table.name).await;
+    let ice = catalog.load_table(&ident(&table)).await.expect("load");
+
+    // Move the mirror generation; the pointer stays intact.
+    let mut conn = pool.acquire().await.expect("conn");
+    let at = next_snapshot(&mut conn, None).await.expect("snapshot");
+    mark_dropped(
+        &mut conn,
+        &table.schema,
+        &table.name,
+        at,
+        &EndCapIntent::Destroying { reason: "test" },
+    )
+    .await
+    .expect("mark_dropped");
+    drop(conn);
+
+    let mut tx = pool.begin().await.expect("begin");
+    let res = append_batches_on_tx(
+        &catalog,
+        &ice,
+        vec![ice_batch(&ice, vec![31])],
+        CommitExtras {
+            expect_table: Some(TableWitness {
+                metadata_uuid: ice.metadata().uuid(),
+                mirror_table_id: Some(tid_before),
+            }),
+            ..CommitExtras::default()
+        },
+        &mut tx,
+    )
+    .await;
+    drop(tx.rollback().await);
+
+    let err = res.err().expect(
+        "a commit whose mirror row moved under it must be refused, not projected under \
+         the new incarnation",
+    );
+    assert_eq!(
+        err.kind(),
+        ErrorKind::PreconditionFailed,
+        "nothing remaps this error (TxCommitCatalog::update_table is pure delegation): {err}"
+    );
+    assert!(
+        err.to_string().contains(TABLE_IDENTITY_LOST_PREFIX),
+        "the refusal must survive the catalog wrap; got: {err}"
     );
 }

@@ -1127,6 +1127,11 @@ async fn land_parquet_stream(
     let ns = NamespaceIdent::new(table.schema.clone());
     let ident = TableIdent::new(ns, table.name.clone());
     let mut ice_table = catalog.load_table(&ident).await.map_err(backend)?;
+    // The identity this write starts against, pinned OUTSIDE the attempt loop. It must
+    // come from this FIRST load and never from the reloaded `ice_table` below: the
+    // reload on a CAS conflict is exactly what would rebase the witness onto a table
+    // recreated under us, which is the race the witness exists to catch.
+    let pinned_uuid = ice_table.metadata().uuid();
     let full_columns = augment_with_framing(columns, true);
     // Checked BEFORE the attempt loop, so no offset run is ever reserved for a write whose
     // stamped framing `coerce_batch_to_ice` would silently drop.
@@ -1184,6 +1189,14 @@ async fn land_parquet_stream(
             data_trigger_tables: std::slice::from_ref(table),
             reuse_snapshot: Some(at),
             jobs,
+            // Both halves of the witness: the pre-loop uuid (never the reloaded
+            // `ice_table`, see above) and the mirror row this attempt ALREADY allocated
+            // its offset run under, so the commit tail refuses rather than projecting
+            // those files under a different incarnation.
+            expect_table: Some(crate::iceberg_sql_catalog::TableWitness {
+                metadata_uuid: pinned_uuid,
+                mirror_table_id: Some(tid),
+            }),
             ..CommitExtras::default()
         };
         match crate::iceberg_writer::append_batches_on_tx(

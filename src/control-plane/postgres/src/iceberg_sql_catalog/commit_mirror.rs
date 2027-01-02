@@ -199,8 +199,11 @@ impl SqlCatalog {
     /// common short-tx path ([`Self::do_update_table`]), or in-tx on the accepted
     /// long-tx stream direct-write path ([`Self::do_update_table_in_tx`]).
     ///
-    /// Returns the mirror snapshot it allocated so callers can use it for further
-    /// in-tx work (e.g. end-capping inline rows at the same snapshot).
+    /// Returns `(at, tid)` — the mirror snapshot it allocated, so callers can use it for
+    /// further in-tx work (e.g. end-capping inline rows at the same snapshot), and the
+    /// `iceberg_mirror.table.table_id` its `ensure_table` resolved, so the caller can
+    /// compare it against a [`TableWitness`] taken before the write staged any state
+    /// under a table id of its own.
     #[expect(
         clippy::too_many_arguments,
         reason = "one cohesive commit-projection call: the tx + table identity + \
@@ -220,7 +223,7 @@ impl SqlCatalog {
         blanket_inline_cap: bool,
         intent: &EndCapIntent<'_>,
         reuse_snapshot: Option<SnapshotId>,
-    ) -> control_plane_core::Result<SnapshotId> {
+    ) -> control_plane_core::Result<(SnapshotId, i64)> {
         use crate::iceberg_mirror::{
             end_cap_live_data_files, ensure_table, next_snapshot, project_files,
             reconcile_and_project, stamp_schema_version,
@@ -280,7 +283,7 @@ impl SqlCatalog {
         if let Some(cfg) = &self.compact_trigger {
             crate::iceberg_compact::maybe_enqueue_compact(conn, &table, cfg).await?;
         }
-        Ok(at)
+        Ok((at, tid))
     }
 
     /// The real commit: pointer CAS + mirror projection (+ optional lineage and/or
@@ -508,7 +511,7 @@ impl SqlCatalog {
         // `CommitExtras::end_cap`); non-overwrite commits never blanket-cap
         // regardless, so this only matters when `extras.overwrite` is set.
         let blanket_inline_cap = extras.overwrite && extras.end_cap.is_none();
-        let at = self
+        let (at, tid) = self
             .write_mirror(
                 &mut *tx,
                 &table_ident,
@@ -522,6 +525,29 @@ impl SqlCatalog {
             )
             .await
             .map_err(|e| Error::new(ErrorKind::Unexpected, e.to_string()))?;
+
+        // The mirror half of the identity witness: `write_mirror`'s `ensure_table`
+        // re-resolved the row BY NAME, so a mirror end-cap committed since the caller
+        // pinned its `mirror_table_id` (a drop that did NOT touch the Iceberg pointer —
+        // which is why `stage_commit`'s uuid compare cannot see it) hands this commit a
+        // DIFFERENT incarnation than the one the write already staged state under (the
+        // stream path's offset allocation).
+        //
+        // Unlike `stage_commit`'s compare, this one necessarily runs AFTER the
+        // projection: `tid` only exists once `ensure_table` has run, and the projection
+        // is keyed by it. That is safe because every caller rolls the commit tx back on
+        // a non-conflict error — `do_update_table`'s `Err(e) => { tx.rollback(); }` arm
+        // below, `iceberg_landing::land_parquet_stream`, and `iceberg_flush` — so the
+        // freshly-ensured mirror row and the files projected under it never persist.
+        if let Some(w) = extras.expect_table
+            && let Some(expected) = w.mirror_table_id
+            && expected != tid
+        {
+            return Err(table_identity_lost_error(
+                &table_ident,
+                "mirror table_id changed",
+            ));
+        }
 
         let table = TableRef {
             schema: table_ident.namespace().join("."),
