@@ -47,6 +47,41 @@ fn always_inline() -> InlineLimits {
     }
 }
 
+/// Declare `table` CDC (2 buckets, keyed on `id`, last-row merge) via the real `land_cdc`
+/// path, seeding it with a fresh 3-row body. Every caller in the "write addressed directly
+/// at a CDC changelog" test family needs exactly this arrangement first: `land_cdc` is what
+/// creates `<table>__changelog` WITH framing and stamps `table`'s registry row with
+/// `changelog_table_id`, so the changelog exists and is addressable before the caller's own
+/// (distinct) write attempt against it. Returns the changelog's `TableRef`
+/// (`changelog_table_ref(table)`) since every caller addresses its write there.
+async fn declare_cdc_changelog(
+    pool: &sqlx::PgPool,
+    catalog: &SqlCatalog,
+    table: &TableRef,
+) -> TableRef {
+    let (schema, batches) = body(3);
+    land_cdc(
+        pool,
+        catalog,
+        table,
+        &columns(),
+        schema,
+        batches,
+        never_inline(),
+        lineage(),
+        None,
+        Some(CdcDecl {
+            buckets: 2,
+            bucket_key: "id".into(),
+            merge_engine: MergeEngine::LastRow,
+        }),
+        &[],
+    )
+    .await
+    .expect("land cdc");
+    changelog_table_ref(table)
+}
+
 /// Column names of every live Parquet file at `at`, read with the real Parquet reader —
 /// the *file's* schema, not the table's, so it answers "did this write actually carry the
 /// framing columns into storage?". Empty when the snapshot has no live files (the green
@@ -194,29 +229,9 @@ async fn a_batch_land_direct_at_a_cdc_changelog_table_is_refused() {
 
     // Establish the CDC declaration on the base table: this creates `s.t__changelog`
     // WITH framing and points `s.t`'s registry row at it via `changelog_table_id`.
-    let (schema, batches) = body(3);
-    land_cdc(
-        &pool,
-        &catalog,
-        &table,
-        &columns(),
-        schema,
-        batches,
-        never_inline(),
-        lineage(),
-        None,
-        Some(CdcDecl {
-            buckets: 2,
-            bucket_key: "id".into(),
-            merge_engine: MergeEngine::LastRow,
-        }),
-        &[],
-    )
-    .await
-    .expect("land cdc");
+    let clog = declare_cdc_changelog(&pool, &catalog, &table).await;
 
     // A plain BATCH land addressed directly at the changelog table.
-    let clog = changelog_table_ref(&table);
     let (schema, batches) = body(3);
     let res = land(
         &pool,
@@ -349,29 +364,9 @@ async fn a_small_inline_land_at_a_cdc_changelog_is_refused() {
 
     // Establish the CDC declaration on the base table: creates `s.t__changelog` WITH
     // framing and stamps `changelog_table_id` on `s.t`'s registry row.
-    let (schema, batches) = body(3);
-    land_cdc(
-        &pool,
-        &catalog,
-        &table,
-        &columns(),
-        schema,
-        batches,
-        never_inline(),
-        lineage(),
-        None,
-        Some(CdcDecl {
-            buckets: 2,
-            bucket_key: "id".into(),
-            merge_engine: MergeEngine::LastRow,
-        }),
-        &[],
-    )
-    .await
-    .expect("land cdc");
+    let clog = declare_cdc_changelog(&pool, &catalog, &table).await;
 
     // A small (always-inline) land addressed directly at the changelog table.
-    let clog = changelog_table_ref(&table);
     let (schema, batches) = body(3);
     let res = land(
         &pool,
@@ -444,28 +439,8 @@ async fn a_direct_inline_append_at_a_cdc_changelog_is_refused() {
     let (_cp, _db, _wh, catalog, pool) = harness(fx).await;
     let table = table_ref();
 
-    let (schema, batches) = body(3);
-    land_cdc(
-        &pool,
-        &catalog,
-        &table,
-        &columns(),
-        schema,
-        batches,
-        never_inline(),
-        lineage(),
-        None,
-        Some(CdcDecl {
-            buckets: 2,
-            bucket_key: "id".into(),
-            merge_engine: MergeEngine::LastRow,
-        }),
-        &[],
-    )
-    .await
-    .expect("land cdc");
+    let clog = declare_cdc_changelog(&pool, &catalog, &table).await;
 
-    let clog = changelog_table_ref(&table);
     let (_schema, batches) = body(3);
     let res = inline_append(&pool, &clog, &columns(), &batches[0], lineage(), None, None).await;
 
@@ -493,28 +468,8 @@ async fn a_write_inline_delta_at_a_cdc_changelog_is_refused() {
     let (_cp, _db, _wh, catalog, pool) = harness(fx).await;
     let table = table_ref();
 
-    let (schema, batches) = body(3);
-    land_cdc(
-        &pool,
-        &catalog,
-        &table,
-        &columns(),
-        schema,
-        batches,
-        never_inline(),
-        lineage(),
-        None,
-        Some(CdcDecl {
-            buckets: 2,
-            bucket_key: "id".into(),
-            merge_engine: MergeEngine::LastRow,
-        }),
-        &[],
-    )
-    .await
-    .expect("land cdc");
+    let clog = declare_cdc_changelog(&pool, &catalog, &table).await;
 
-    let clog = changelog_table_ref(&table);
     let (_schema, batches) = body(3);
     let res = write_inline_delta(
         &pool,

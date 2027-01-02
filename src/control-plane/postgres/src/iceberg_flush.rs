@@ -262,43 +262,7 @@ async fn flush_locked_cdc(
     let full_columns = augment_with_framing(&columns, true);
     let clog_ref = changelog_table_ref(table);
 
-    // Diagnosis, not prevention (#703): Tasks 1-4 close every write path that could leave
-    // a CDC changelog's mirror unframed, but a deployment that was already poisoned BEFORE
-    // those fixes landed still has a changelog whose live mirror columns are the bare user
-    // list, not `full_columns`. Left uncaught, `checked_arrow_schema` below would classify
-    // the missing `loom_change_kind`/`loom_bucket`/`loom_offset` as a non-nullable additive
-    // column via `iceberg_mirror::reconcile_and_project` → `classify_schema_change`, and the
-    // whole flush would fail opaquely with `schema evolution unsupported: new column
-    // "loom_change_kind" is not nullable` — naming neither the changelog nor the cause. This
-    // pre-flight names it instead. It cannot fire on a healthy table (the changelog's mirror
-    // is written by `reconcile_and_project(augment_with_framing(columns, true))` from the
-    // same `columns` `full_columns` is built from, so the two name lists are equal by
-    // construction), nor on a brand-new/never-flushed changelog (its live mirror column set
-    // is empty, which is the healthy not-yet-written state, not a wedge). The REAL guard
-    // against a changelog ever going unframed in the first place is the inline refusal
-    // (Task 2's `stream-table target refused:`); this is only diagnosis for deployments that
-    // were already wedged before that guard existed.
-    let mut conn = pool.acquire().await.map_err(backend)?;
-    let clog_tid = live_table_id(&mut conn, &clog_ref.schema, &clog_ref.name).await?;
-    let clog_live = match clog_tid {
-        Some(tid) => live_columns(&mut conn, tid, current.id).await?,
-        None => Vec::new(),
-    };
-    drop(conn);
-    if !clog_live.is_empty() {
-        let got: Vec<&str> = clog_live.iter().map(|c| c.name.as_str()).collect();
-        let want: Vec<&str> = full_columns.iter().map(|c| c.name.as_str()).collect();
-        if got != want {
-            return Err(ControlPlaneError::Validation(format!(
-                "cdc flush: changelog {}.{} has an already-unframed mirror schema that \
-                 disagrees with the base's framed schema (#703) — this deployment was wedged \
-                 before loom's inline-write guards existed and needs manual repair (see \
-                 docs/system-capabilities/stream.md); changelog mirror columns {got:?}, \
-                 expected {want:?}",
-                clog_ref.schema, clog_ref.name,
-            )));
-        }
-    }
+    refuse_unframed_changelog(pool, &clog_ref, &full_columns, current.id).await?;
 
     let lineage = compaction_event(table, run_id);
     let end_cap = InlineEndCap {
@@ -419,6 +383,53 @@ async fn flush_locked_cdc(
     reset_inline_trigger(&mut conn, tid).await?;
 
     Ok(Some(new_snap))
+}
+
+/// Diagnosis, not prevention (#703): Tasks 1-4 close every write path that could leave
+/// a CDC changelog's mirror unframed, but a deployment that was already poisoned BEFORE
+/// those fixes landed still has a changelog whose live mirror columns are the bare user
+/// list, not `full_columns`. Left uncaught, `checked_arrow_schema` (in the caller's retry
+/// loop) would classify the missing `loom_change_kind`/`loom_bucket`/`loom_offset` as a
+/// non-nullable additive column via `iceberg_mirror::reconcile_and_project` →
+/// `classify_schema_change`, and the whole flush would fail opaquely with `schema
+/// evolution unsupported: new column "loom_change_kind" is not nullable` — naming neither
+/// the changelog nor the cause. This pre-flight names it instead. It cannot fire on a
+/// healthy table (the changelog's mirror is written by
+/// `reconcile_and_project(augment_with_framing(columns, true))` from the same `columns`
+/// `full_columns` is built from, so the two name lists are equal by construction), nor on
+/// a brand-new/never-flushed changelog (its live mirror column set is empty, which is the
+/// healthy not-yet-written state, not a wedge). The REAL guard against a changelog ever
+/// going unframed in the first place is the inline refusal (Task 2's `stream-table target
+/// refused:`); this is only diagnosis for deployments that were already wedged before
+/// that guard existed.
+async fn refuse_unframed_changelog(
+    pool: &PgPool,
+    clog_ref: &TableRef,
+    full_columns: &[ColumnSpec],
+    at: SnapshotId,
+) -> Result<()> {
+    let mut conn = pool.acquire().await.map_err(backend)?;
+    let clog_tid = live_table_id(&mut conn, &clog_ref.schema, &clog_ref.name).await?;
+    let clog_live = match clog_tid {
+        Some(tid) => live_columns(&mut conn, tid, at).await?,
+        None => Vec::new(),
+    };
+    drop(conn);
+    if !clog_live.is_empty() {
+        let got: Vec<&str> = clog_live.iter().map(|c| c.name.as_str()).collect();
+        let want: Vec<&str> = full_columns.iter().map(|c| c.name.as_str()).collect();
+        if got != want {
+            return Err(ControlPlaneError::Validation(format!(
+                "cdc flush: changelog {}.{} has an already-unframed mirror schema that \
+                 disagrees with the base's framed schema (#703) — this deployment was wedged \
+                 before loom's inline-write guards existed and needs manual repair (see \
+                 docs/system-capabilities/stream.md); changelog mirror columns {got:?}, \
+                 expected {want:?}",
+                clog_ref.schema, clog_ref.name,
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Filter `batch` (a stream-framed inline read, carrying `loom_change_kind`) to
