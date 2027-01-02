@@ -20,12 +20,15 @@ multi-surface workspace. Unauthenticated, it renders a login form that calls `PO
 Once authenticated, it renders the **`Workspace`** (`src/ui/src/main.rs`): the
 `Shell` chrome from `loom_ui_components` — a surface nav, a logout control, and a
 resizable, width-persisting drawer region — wrapping one of the surfaces in
-`src/ui/src/surfaces/`. Four are live: **Catalog** (`catalog.rs`), **Transforms**
-(`transforms.rs`) and **Ontology** (`ontology.rs` — a type list fed by
+`src/ui/src/surfaces/`. Five are live: **Catalog** (`catalog.rs`), **Transforms**
+(`transforms.rs`), **Ontology** (`ontology.rs` — a type list fed by
 `GET /ontology/types`, with a Properties/Links drawer whose details are eagerly
-loaded alongside the list from `GET /ontology/types/{name}`) are list-plus-drawer
-pane pairs; **Query** (`query.rs`) owns its whole pane, with no drawer;
-**Workbooks** and **Dashboards** render a `StubView` placeholder. `Workspace` owns the per-surface
+loaded alongside the list from `GET /ontology/types/{name}`) and **Objects**
+(`objects.rs` — the instance-level counterpart sitting right after Ontology in
+the nav: a type picker feeding `GET /objects/{type}` and a single Object tab
+drawer, accent `#56b6c2`) are list-plus-drawer pane pairs; **Query** (`query.rs`)
+owns its whole pane, with no drawer; **Workbooks** and **Dashboards** render a
+`StubView` placeholder. `Workspace` owns the per-surface
 load effects and passes state down and callbacks up. A 401 from any fetch fails
 closed to logout. The active surface, the selected row and the drawer tab all live
 in the URL fragment, and row selection is by **stable id, never a list index** (see
@@ -181,9 +184,11 @@ publish-time smoke test gates the image on a real `chrome-headless-shell
 
 ## Known gaps
 
-- `#fut-object-explorer-drawer-tabs` — the drawer's Links and Schema tabs
-  (link traversal, per-type property definitions).
-- `#fut-object-explorer-filtering` — filtering and search over the object table.
+- **Objects** (#687, below) ships the type-picker, paginated instance table and
+  single Object drawer tab; three things stay deliberately out of scope for this
+  slice: filtering/search over the instance table (#501), Links and Schema drawer
+  tabs — link traversal, per-type property definitions (#500) — and `as_of` time
+  travel.
 - `#fut-ui-sql-completion-polish` — unqualified SQL completion now **dedups**
   column names shared across input tables (a column present in two inputs is
   offered once; the first table's type wins and the table origin is dropped),
@@ -210,7 +215,9 @@ and a client-side alias/scope heuristic would only re-add false-positive risk.
 ## SQL query console (#621)
 
 A sixth live surface, **Query** (accent `#e06c75`), is the second `SqlEditor`
-consumer: a read-only "run this SQL, get rows back" console. Unlike the other
+consumer: a read-only "run this SQL, get rows back" console. (**Objects**,
+accent `#56b6c2`, joined later still as a seventh live surface — the instance
+browser described below, in [Objects instance browser](#objects-instance-browser-687).) Unlike the other
 surfaces (whose state lives in `Workspace`), `QueryView` is self-contained — it
 owns the SQL text, the last result, and the in-flight flag, so `Workspace` gains
 only a one-line dispatch arm. A **Run** button POSTs the editor's SQL to the new
@@ -293,14 +300,21 @@ URL grammar is independent of how the bundle is served — and the whole change 
 inside `src/ui/`, with no serving-path or deploy coupling.
 
 **What is in the URL:** the surface slug (`catalog`, `ontology`, `transforms`,
-`query`, `workbooks`, `dashboards`); the selection as a **stable id** —
+`query`, `objects`, `workbooks`, `dashboards`); the selection as a **stable id** —
 `"schema.name"` on Catalog, the type name on Ontology, the transform name on
-Transforms, percent-encoded so a name can't inject route punctuation; the active
-drawer tab (`?tab=`, validated against that surface's own tab vocabulary); and the
-Catalog list controls (`?sort=`, `?dir=`, `?project=`), which mirror the
-`GET /datasets` query params so a linked Catalog view reproduces the same
-server-side sort and filter. Defaults are omitted from the serialisation and params
-are emitted in a fixed order, so the common route is just `#/catalog` and the address
+Transforms, **the ontology type name on Objects**, percent-encoded so a name can't
+inject route punctuation; the active drawer tab (`?tab=`, validated against that
+surface's own tab vocabulary); the Catalog list controls (`?sort=`, `?dir=`,
+`?project=`), which mirror the `GET /datasets` query params so a linked Catalog
+view reproduces the same server-side sort and filter; and, **on Objects only**, a
+*second* selection level — `?obj=<identity value>`, the open instance within the
+picked type. Objects is the one surface with two selection levels in its route:
+the type is `selection` and the open object is this surface-scoped query param,
+following the same precedent as Catalog's `sort`/`dir`/`project`. `?obj=` is
+dropped by `with_surface`, by `with_selection` (a new type invalidates the old
+type's identity), and by `cleared`, and it is neither parsed nor serialised off
+the Objects surface. Defaults are omitted from the serialisation and params are
+emitted in a fixed order, so the common route is just `#/catalog` and the address
 bar is stable across renders.
 
 **Selection by id, not index.** An index moves when the list is re-sorted, filtered
@@ -365,3 +379,59 @@ force a whole-graph `reindeer update` (which the root CLAUDE.md warns can silent
 downgrade unrelated crates), and its `Routable` derive would put the codec inside the
 wasm crate, where nothing can `rust_test` it; a hand-written model in `loom_ui_core`
 keeps the whole grammar natively testable.
+
+## Objects instance browser (#687)
+
+**Objects** (`src/ui/src/surfaces/objects.rs`) is the seventh live surface, sitting
+immediately after Ontology in the nav: Ontology browses the *model* (types,
+properties, links), Objects browses the *instances* — one ontology type's rows at
+a time over `GET /objects/{type}`. `ObjectsList` is a type-picker (a chip per
+ontology type) plus that type's instance `DataTable`; `ObjectsDrawer` is a single
+**Object** tab listing the open instance's fields — the tab vocabulary is
+deliberately one element for this slice.
+
+The UI has no per-type column list, so the table's columns are the **key union of
+the loaded page** (`columns_from_objects`) rather than a declared schema, and a
+cell renders via `cell_to_string`. Paging is the endpoint's keyset cursor behind a
+**Load more** control: each page is folded into the accumulator with
+`ObjectsPage::appended` (rows extend, the newest `next` cursor wins) rather than
+replacing it, so clicking through pages grows the table instead of resetting it.
+Both the page fetch and the paging state are guarded by a `FetchGeneration`
+counter bumped on every fetch and on leaving the surface, so switching types
+mid-flight — or a late page arriving after the accumulator has been cleared —
+can't stale or repopulate the table.
+
+The drawer is gated on the open object being present in the loaded pages (the same
+pattern as Ontology's type gate): a deep link past the first page shows no drawer
+rather than a permanent "Loading…", because the object genuinely isn't loaded yet
+and there is no per-id fetch to resolve it directly. The identity *property name*
+an instance is addressed by comes from the picked type's eagerly-loaded
+`TypeDetail` (the same fetch Ontology's drawer uses), so a type with no declared
+identity property renders a table whose rows cannot be opened at all.
+
+Which of empty/loading/error/rows the list pane shows, and what sits in the footer
+under a loaded table, are pure selectors in `loom_ui_core` — `objects_list_state`
+and `objects_footer` — precisely so those states are unit-tested without a DOM;
+`NoType` wins first (rows left over from a previous type belong to nothing once
+the selection is gone), then loaded rows win over an in-flight or failed `Load
+more` so neither ever blanks a table the user already has. Together with the wire
+decode (`parse_objects_page`) and the row/identity/field projections
+(`object_row_cells`/`object_ref`/`object_index`/`object_fields`), this is the same
+pure-core module the [Testing](#how-its-built-served-and-tested) section's
+response-parsing coverage refers to. Browser coverage is
+`//src/ui/e2e:objects`: nav to Objects, pick a seeded governed `Customer` type,
+see rows, open a row's drawer, and reload to confirm the type and the open object
+both survive.
+
+Routing detail — the two selection levels (`selection` for the type, `?obj=` for
+the open instance) and where each is dropped — is covered above, under
+[What is in the URL](#routing-and-url-state-617).
+
+**Repaying the seventh surface.** Adding Objects to `fn workspace`'s per-surface
+`match` would have pushed the codebase's worst complexity hotspot further into the
+red, so the Catalog and Transforms arms were extracted into `catalog_panes`/
+`transforms_panes` (plus `transform_def_drawer`) as part of landing this surface,
+taking `fn workspace` from cyclomatic 114 / cognitive 84 / 803 SLOC to 96 / 72 / 663.
+
+**Out of scope for this slice:** filtering/search over the instance table (#501),
+Links and Schema drawer tabs (#500), and `as_of` time travel.

@@ -6,7 +6,7 @@ bundles to browser-loadable JS via wasm-bindgen.
 Once authenticated, the `app` renders the **`Workspace`** (`src/main.rs`): the
 `Shell` chrome from `loom_ui_components` (surface nav, logout, a resizable
 width-persisting drawer region) wrapping one of the surfaces in `src/surfaces/` —
-**Catalog**, **Transforms** and **Ontology** are live list+drawer pane
+**Catalog**, **Transforms**, **Ontology** and **Objects** are live list+drawer pane
 pairs, **Query** owns its whole pane (no drawer), **Workbooks**/**Dashboards** are
 `StubView` placeholders. `Workspace` owns
 the load effects and the per-surface state and passes it down / callbacks up; the
@@ -81,6 +81,22 @@ kept the whole change inside `src/ui/`.
   is a third gate**: its drawer renders only once the per-selection definition fetch
   (`get_transform`) has landed, so `#/transforms/does-not-exist` shows no drawer and
   no message.
+- **Objects is the one surface with TWO selection levels** — the type
+  (`selection`, e.g. `#/objects/Customer`) and one instance within it
+  (`?obj=<identity value>`, a surface-scoped query param following the Catalog
+  `sort`/`dir`/`project` precedent). `?obj=` is dropped by `with_surface`,
+  `with_selection` (a new type invalidates the old type's identity) and `cleared`,
+  and is neither parsed nor serialised off the Objects surface. The drawer is gated
+  on the object being present in the loaded pages (like Ontology's type gate), so a
+  deep link past the first page shows no drawer rather than a permanent "Loading…".
+  The identity *property name* comes from the type's eagerly-loaded `TypeDetail`, so
+  a type with no declared identity renders rows that cannot be opened.
+  The instance table's columns are the key union of the loaded page
+  (`columns_from_objects`), because the UI has no per-type column list; `Load more`
+  accumulates pages rather than replacing them (`ObjectsPage::appended`). The list
+  pane's empty/loading/error/rows decision is a **pure** selector in `loom_ui_core`
+  (`objects_list_state`/`objects_footer`) precisely so those states are unit-tested
+  without a DOM.
 - **Lazy drawer effects put `already_loaded` in their dependency tuple.** The
   row-select effect clears the cached body in the same commit, so a Back/Forward that
   changes selection while a non-default tab is active would otherwise bail on a stale
