@@ -27,6 +27,7 @@ use control_plane_postgres::iceberg_landing::{
 use control_plane_postgres::iceberg_mirror::{
     ProjectedColumn, ensure_table, next_snapshot, project_columns,
 };
+use control_plane_postgres::iceberg_sql_catalog::SqlCatalog;
 use loom_test_seed::create_iceberg_table;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use stream_race_support::{body, columns, harness, iceberg_field_names, lineage, never_inline};

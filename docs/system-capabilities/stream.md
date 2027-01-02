@@ -223,11 +223,12 @@ validated before any row is written:
   mismatch returns `Validation` naming the changelog and quoting both column lists. This is
   **diagnosis, not prevention** — it cannot repair the wedge itself, because the right fix
   depends on data the flush can't infer (whether the existing unframed rows are worth
-  keeping). **While an operator deliberates, the flush job is hot-looping, not waiting:**
-  this refusal is a deterministic `ControlPlaneError::Validation`, which today's queue
-  classifies retryable, so the flush retries forever until #704 ("deterministic flush
-  refusals are classified retryable, so a divergent table retries forever") lands — with
-  #704 this refusal abandons instead. An operator facing this error should: confirm which
+  keeping). Because the refusal is a deterministic `ControlPlaneError::Validation`, the
+  worker **abandons** the flush job rather than retrying it forever (#704, landed) — so the
+  error surfaces once in the abandon log and the table then sits un-flushed until an operator
+  acts, with its inline tier growing in the meantime. See *Recovering an abandoned flush*
+  below for how to re-arm the trigger afterwards. An operator facing this error should:
+  confirm which
   deployment window produced the unframed rows (anything committed before this door
   closed); decide whether those rows are disposable or must be preserved; and if
   disposable, drop the changelog's Iceberg table and its mirror/inline rows outright (not
