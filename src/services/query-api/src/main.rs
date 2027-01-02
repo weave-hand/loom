@@ -18,7 +18,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // what container runtimes send; SIGINT covers an interactive `^C`.
     // `run_bounded` (below) later stops a wedged request from holding the
     // process past the grace period.
-    let shutdown = service_runtime::Shutdown::install(service_runtime::shutdown_timeout(&env)?);
+    //
+    // `with_delay` wires in `LOOM_SHUTDOWN_DELAY_MS`: readiness flips to 503 at
+    // `shutdown.signalled()` — the signal itself — while the HTTP listener stays
+    // open and serving until `shutdown.draining()`, signal + delay, so kube-proxy
+    // and the gateway have that window to stop routing here before the listener
+    // closes. `run_bounded`'s own give-up deadline now spans signal + delay + the
+    // drain bound, so the pre-drain wait does not eat into the drain budget.
+    let shutdown = service_runtime::Shutdown::install(service_runtime::shutdown_timeout(&env)?)
+        .with_delay(service_runtime::shutdown_delay(&env)?);
 
     // `ctx` owns the embedded-PG handle (None here — query-api deploys
     // external), so the keep-alive is structural for the process lifetime.
@@ -52,9 +60,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             engine_socket,
             // query-api carries no sqlx dependency, so the `/readyz` Postgres
             // check is built here, from the pool `bootstrap` already opened.
-            service_runtime::pg_ready_check(ctx.pool.clone()),
+            // The shutdown check goes first so it heads the 503 body's
+            // `failed` array.
+            vec![
+                service_runtime::shutdown_ready_check(&shutdown),
+                service_runtime::pg_ready_check(ctx.pool.clone()),
+            ],
             listener,
-            shutdown.signalled(),
+            // `draining()`, not `signalled()`: the listener must stay open
+            // through the pre-drain delay, or axum drops it the instant the
+            // signal fires and the delay is pointless (#709).
+            shutdown.draining(),
         )),
     )
     .await

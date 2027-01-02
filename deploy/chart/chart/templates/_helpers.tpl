@@ -194,6 +194,49 @@ shared include) precisely so this stays a decision rather than an accident.
 {{- end -}}
 
 {{/*
+Graceful-shutdown drain-bound env, shared by all five service containers
+(ingest; query-api + its engine sidecar; worker + its engine sidecar): emits
+LOOM_SHUTDOWN_TIMEOUT_MS from shutdown.timeoutMs. Deliberately does NOT emit
+LOOM_SHUTDOWN_DELAY_MS — the pre-drain delay is wired inline on the ingest and
+query-api containers only (see their templates), since only those two are
+routed HTTP services that need to cover kube-proxy/the gateway lagging behind
+a pod's removal from ready endpoints. The worker's engine sidecar takes no
+delay because nothing ever routes to it on readiness, full stop — the worker
+itself has no routing-lag window either. The query-api pod's engine sidecar
+is different: its consumer is query-api, in the same pod, which IS still
+accepting during the window by design — but the sidecar itself is still not a
+routed Service endpoint, so it takes no delay of its own; adding one here
+would just lengthen every rollout for no benefit.
+
+Deliberately NOT included by templates/migrations-job.yaml: that Job runs the
+ingest image as a one-shot migrator which returns before it ever serves, so it
+has no drain to bound — same reasoning, and the same explicit-env-list
+decision, as loom.observabilityEnv's omission there.
+
+Also fails the render when delayMs + timeoutMs would not fit strictly inside
+terminationGracePeriodSeconds — a mis-set value must be a loud render error, not
+a pod that gets SIGKILLed by the kubelet mid-drain. The guard rejects equality
+too (`ge`, not `gt`): delay + timeout landing exactly on the grace period puts
+the drain's own give-up at the very same instant as the SIGKILL, which is a
+coin flip, not a guarantee the process exits on its own terms.
+*/}}
+{{- define "loom.shutdownEnv" -}}
+{{- /* int64-cast: values.yaml defaults decode as float64 (via the YAML->JSON
+       intermediate helm uses), while --set overrides decode as int64 — mixing
+       the two into a bare %d verb misrenders the float64 side (e.g.
+       "%!d(float64=20000)"), so every operand is cast before either the
+       arithmetic or the message. */ -}}
+{{- $delay := .Values.shutdown.delayMs | int64 -}}
+{{- $timeout := .Values.shutdown.timeoutMs | int64 -}}
+{{- $grace := .Values.shutdown.terminationGracePeriodSeconds | int64 -}}
+{{- if ge (add $delay $timeout) (mul $grace 1000) -}}
+{{- fail (printf "shutdown.delayMs (%d) + shutdown.timeoutMs (%d) must not meet or exceed shutdown.terminationGracePeriodSeconds * 1000 (%d)" $delay $timeout (mul $grace 1000)) -}}
+{{- end }}
+- name: LOOM_SHUTDOWN_TIMEOUT_MS
+  value: {{ $timeout | quote }}
+{{- end -}}
+
+{{/*
 Render a service container image ref: digest-pinned when .digest is set
 (release builds), else repository:tag.
 */}}

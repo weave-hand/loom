@@ -18,12 +18,17 @@ use crate::landing::{IcebergMaterializer, LandingMaterializer};
 
 type BoxErr = Box<dyn std::error::Error + Send + Sync>;
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the serve seam takes its whole composed context; grouping it into a struct would only move the same fields behind one more name"
+)]
 pub async fn serve(
     cfg: &service_runtime::Config,
     pool: sqlx::PgPool,
     cp: Arc<dyn ControlPlane>,
     auth: service_runtime::AuthState,
     max_ttl: Duration,
+    checks: Vec<Arc<dyn service_runtime::ReadyCheck>>,
     listener: tokio::net::TcpListener,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), BoxErr> {
@@ -74,9 +79,12 @@ pub async fn serve(
         // Merged as a sibling of the auth routes above, deliberately outside
         // `service_runtime::protect`'s `route_layer` gate — that is what
         // makes `/livez` + `/readyz` reachable with no bearer token (#694).
-        .merge(service_runtime::health_routes(vec![
-            service_runtime::pg_ready_check(health_pool),
-        ]));
+        .merge(service_runtime::health_routes(
+            checks
+                .into_iter()
+                .chain([service_runtime::pg_ready_check(health_pool)])
+                .collect(),
+        ));
     // Raise axum's stock 2 MB body cap: Arrow IPC bodies must be able to
     // exceed inline_byte_limit or the Parquet branch is unreachable (#370).
     let app = app.layer(axum::extract::DefaultBodyLimit::max(

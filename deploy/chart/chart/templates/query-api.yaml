@@ -18,6 +18,7 @@ spec:
         app.kubernetes.io/component: query-api
     spec:
       serviceAccountName: {{ include "loom.serviceAccountName" . }}
+      terminationGracePeriodSeconds: {{ .Values.shutdown.terminationGracePeriodSeconds }}
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
       containers:
@@ -62,6 +63,13 @@ spec:
             {{- include "loom.dbEnv" . | nindent 12 }}
             {{- include "loom.migrateOnBootEnv" . | nindent 12 }}
             {{- include "loom.observabilityEnv" . | nindent 12 }}
+            # Pre-drain delay: see values.yaml's `shutdown` block. query-api is a
+            # routed HTTP service, so its listener keeps accepting (answering an
+            # honest /readyz 503) for a short lag behind its removal from ready
+            # endpoints, while kube-proxy/the gateway catch up.
+            - name: LOOM_SHUTDOWN_DELAY_MS
+              value: {{ .Values.shutdown.delayMs | int64 | quote }}
+            {{- include "loom.shutdownEnv" . | nindent 12 }}
           {{- include "loom.startupProbe" (dict "path" "/livez" "port" "http" "failureThreshold" .Values.startupProbe.failureThreshold) | nindent 10 }}
           # /readyz round-trips query-api's two readiness dependencies — the
           # control-plane Postgres, then the engine sidecar (an Arrow Flight
@@ -145,6 +153,7 @@ spec:
             {{- include "loom.dbEnv" . | nindent 12 }}
             {{- include "loom.migrateOnBootEnv" . | nindent 12 }}
             {{- include "loom.observabilityEnv" . | nindent 12 }}
+            {{- include "loom.shutdownEnv" . | nindent 12 }}
           {{- include "loom.startupProbe" (dict "path" "/healthz" "port" "engine-admin" "failureThreshold" .Values.startupProbe.failureThreshold) | nindent 10 }}
           # Probed over the admin listener. The image is binary-only (no shell,
           # no coreutils) so an exec probe has nothing to run (#356) and the

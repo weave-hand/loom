@@ -99,3 +99,99 @@ async fn run_bounded_gives_up_on_stuck_work_after_the_bound_and_says_so() {
         "an expired drain must log loudly that work was severed"
     );
 }
+
+const DELAY: Duration = Duration::from_millis(200);
+
+#[tokio::test]
+async fn draining_does_not_resolve_before_the_signal_plus_the_delay() {
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let sd = Shutdown::driven_by(async move { drop(rx.await) }, BOUND).with_delay(DELAY);
+    let draining = sd.draining();
+    tx.send(()).unwrap();
+
+    // signalled() is immediate; draining() must still be pending well inside the delay.
+    tokio::time::timeout(Duration::from_secs(5), sd.signalled())
+        .await
+        .expect("signalled() must resolve at the signal, not at signal + delay");
+    assert!(
+        tokio::time::timeout(DELAY / 2, draining).await.is_err(),
+        "draining() resolved before the delay elapsed"
+    );
+}
+
+#[tokio::test]
+async fn draining_resolves_after_the_delay() {
+    let sd = Shutdown::driven_by(std::future::ready(()), BOUND).with_delay(DELAY);
+    let started = std::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(5), sd.draining())
+        .await
+        .expect("draining() never resolved");
+    assert!(
+        started.elapsed() >= DELAY,
+        "draining() short-changed the delay"
+    );
+}
+
+#[tokio::test]
+async fn with_a_zero_delay_draining_matches_signalled() {
+    // The binary default. Worker, engine, standalone and ^C must be unchanged.
+    let sd = Shutdown::driven_by(std::future::ready(()), BOUND);
+    assert_eq!(sd.delay(), Duration::ZERO);
+    tokio::time::timeout(Duration::from_millis(500), sd.draining())
+        .await
+        .expect("a zero-delay draining() must resolve as promptly as signalled()");
+}
+
+#[tokio::test]
+async fn the_drain_bound_is_measured_after_the_delay() {
+    let sd = Shutdown::driven_by(std::future::ready(()), BOUND).with_delay(DELAY);
+    let started = std::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(5), sd.drain_deadline())
+        .await
+        .expect("drain_deadline never fired");
+    assert!(
+        started.elapsed() >= DELAY + BOUND,
+        "the drain bound was measured from the signal, not from the end of the delay: {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn is_signalled_reports_the_signal_not_the_delay() {
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let sd = Shutdown::driven_by(async move { drop(rx.await) }, BOUND).with_delay(DELAY);
+    assert!(!sd.is_signalled(), "not signalled yet");
+    tx.send(()).unwrap();
+    sd.signalled().await;
+    assert!(sd.is_signalled(), "is_signalled must flip at the signal");
+}
+
+// Without this, a draining pod emits no record of having received SIGTERM at
+// all (the only other two log lines in this module are the handler-registration
+// failure and the drain-timeout, neither of which fires on a normal drain).
+// `#[traced_test]` names the captured span after this fn, so assert on the
+// MESSAGE/FIELD content, not the fn name — same gotcha as the test above.
+#[tokio::test]
+#[traced_test]
+async fn driven_by_logs_once_when_the_signal_arrives_with_the_bound() {
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let sd = Shutdown::driven_by(async move { drop(rx.await) }, BOUND);
+    tx.send(()).unwrap();
+
+    // No extra sleep needed here: the background task logs and calls
+    // `sig.cancel()` sequentially with no await point between them, so by the
+    // time `signalled()` (which awaits `token.cancelled()`) resolves, the log
+    // line has already been written — there is no race to wait out.
+    tokio::time::timeout(Duration::from_secs(5), sd.signalled())
+        .await
+        .expect("signalled() never resolved");
+
+    assert!(
+        logs_contain("shutdown signalled"),
+        "driven_by must log once when the signal arrives"
+    );
+    assert!(
+        logs_contain(&format!("timeout_ms={}", BOUND.as_millis())),
+        "the logged event must carry the configured bound"
+    );
+}

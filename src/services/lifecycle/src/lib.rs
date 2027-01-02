@@ -24,5 +24,6 @@ mod shutdown;
 
 pub use admin::{ADMIN_ADDR_VAR, Readiness, admin_addr, admin_router, spawn_admin};
 pub use shutdown::{
-    DEFAULT_SHUTDOWN_TIMEOUT_MS, Shutdown, run_bounded, shutdown_signal, shutdown_timeout,
+    DEFAULT_SHUTDOWN_DELAY_MS, DEFAULT_SHUTDOWN_TIMEOUT_MS, Shutdown, run_bounded, shutdown_delay,
+    shutdown_signal, shutdown_timeout,
 };

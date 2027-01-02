@@ -154,3 +154,36 @@ async fn readyz_timeout_logs_the_name_of_the_hung_dependency() {
 fn ready_check_timeout_is_one_second() {
     assert_eq!(service_runtime::READY_CHECK_TIMEOUT, Duration::from_secs(1));
 }
+
+#[tokio::test]
+async fn readyz_is_ready_until_shutdown_is_signalled() {
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let sd = service_runtime::Shutdown::driven_by(
+        async move { drop(rx.await) },
+        std::time::Duration::from_secs(1),
+    );
+    let check = service_runtime::shutdown_ready_check(&sd);
+
+    // NOTE the helper's shape: `get` takes the CHECKS VECTOR and calls
+    // `health_routes` itself (tests/health.rs:47). Do not pass a Router — that is
+    // tests/health_pg.rs's different `get`, and mixing them up is a compile error.
+    let (status, _) = get(vec![check.clone()], "/readyz").await;
+    assert_eq!(status, StatusCode::OK, "ready before the signal");
+
+    tx.send(()).unwrap();
+    sd.signalled().await;
+
+    let (status, body) = get(vec![check.clone()], "/readyz").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["failed"][0]["dependency"], "shutdown");
+    assert_eq!(body["failed"][0]["error"], "shutting down");
+
+    // Liveness must NOT flip: a draining pod is deliberately draining, not wedged,
+    // and a kubelet restart here would sever the very requests the delay protects.
+    let (status, _) = get(vec![check], "/livez").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "/livez must stay 200 while draining"
+    );
+}

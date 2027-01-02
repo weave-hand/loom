@@ -35,6 +35,13 @@ async fn main() -> Result<(), BoxErr> {
     // paths (`create-admin` returns before this point; migrate-and-exit below
     // just leaves this handle unused and it is dropped with the process).
     let shutdown = service_runtime::Shutdown::install(service_runtime::shutdown_timeout(&env)?);
+    // Read and validated, never applied — the exact twin of the
+    // `LOOM_SHUTDOWN_TIMEOUT_MS` treatment above. The composite's own drain is
+    // deliberately unbounded (see `spawn_ingest`/`spawn_query_api`), so
+    // `LOOM_SHUTDOWN_DELAY_MS` has nothing to wire into here; but a typo'd
+    // value must still fail startup rather than being silently ignored, as it
+    // would be if this binary never looked at the var at all.
+    let _validated_delay: std::time::Duration = service_runtime::shutdown_delay(&env)?;
 
     // Migrate-and-exit works for the loom image too (chart one-shot migrator).
     // This path targets an EXTERNAL/managed PG (it connects to `cfg.db`), so it runs

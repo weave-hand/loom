@@ -391,4 +391,76 @@ job "$OTLPOUT" | has 'name: LOOM_MIGRATE'
 job "$OTLPOUT" | hasnt 'LOOM_ADMIN_ADDR'
 job "$OTLPOUT" | hasnt 'LOOM_OTLP'
 
+env_value() { grep -A1 "name: $1\$" | grep -E '^ +value:' | tr -d ' "' | sed 's/^value://'; }
+
+echo "== graceful shutdown: delay on the two HTTP services only, bound on all five =="
+OUT="$(helm template loom "$CHART")"
+[ "$(ingest_deploy "$OUT" | container ingest | env_value LOOM_SHUTDOWN_DELAY_MS)" = "5000" ] \
+  || fail "ingest shutdown delay"
+[ "$(qapi_deploy "$OUT" | container query-api | env_value LOOM_SHUTDOWN_DELAY_MS)" = "5000" ] \
+  || fail "query-api shutdown delay"
+# Only ingest + query-api: nothing routes to the worker or the engine sidecar on
+# readiness, so a pre-drain delay there would just lengthen every rollout.
+[ "$(echo "$OUT" | grep -c 'name: LOOM_SHUTDOWN_DELAY_MS')" = "2" ] \
+  || fail "expected exactly 2 LOOM_SHUTDOWN_DELAY_MS"
+[ "$(echo "$OUT" | grep -c 'name: LOOM_SHUTDOWN_TIMEOUT_MS')" = "5" ] \
+  || fail "expected 5 LOOM_SHUTDOWN_TIMEOUT_MS"
+# Pin the bound's VALUE on the three main service containers, not just its
+# arity above — the arity count alone would still pass if a wiring bug
+# substituted the wrong source value (e.g. lockTimeoutMs for
+# shutdown.timeoutMs): both are non-empty, so only a value check catches it.
+[ "$(ingest_deploy "$OUT" | container ingest | env_value LOOM_SHUTDOWN_TIMEOUT_MS)" = "20000" ] \
+  || fail "ingest shutdown bound value"
+[ "$(qapi_deploy "$OUT" | container query-api | env_value LOOM_SHUTDOWN_TIMEOUT_MS)" = "20000" ] \
+  || fail "query-api shutdown bound value"
+[ "$(worker_container "$OUT" | env_value LOOM_SHUTDOWN_TIMEOUT_MS)" = "20000" ] \
+  || fail "worker shutdown bound value"
+# The one-shot migrator never serves, so it drains nothing.
+job "$OUT" | has 'name: LOOM_MIGRATE'
+job "$OUT" | hasnt 'LOOM_SHUTDOWN_'
+
+echo "== graceful shutdown: the grace period covers delay + bound =="
+# The env MUST be read through container(), not off the whole Deployment: the
+# query-api pod has TWO containers carrying LOOM_SHUTDOWN_TIMEOUT_MS (query-api
+# and its engine sidecar), so a Deployment-scoped `grep -A1 | tr -dc '0-9'`
+# deletes the newline between them and yields "2000020000". `| head -1` is NOT
+# the fix — it violates the read-to-EOF rule at the top of this file.
+# terminationGracePeriodSeconds is pod-level, so one per Deployment document.
+assert_grace() { # $1 = deployment extractor fn, $2 = main container name
+  local grace delay bound
+  grace="$("$1" "$OUT" | grep 'terminationGracePeriodSeconds:' | tr -dc '0-9')"
+  [ -n "$grace" ] || fail "$2: no terminationGracePeriodSeconds"
+  # `|| true` on both: the worker legitimately has NO LOOM_SHUTDOWN_DELAY_MS
+  # match (only the two routed HTTP services get the pre-drain delay, see
+  # loom.shutdownEnv), so env_value's internal grep finds nothing and the
+  # pipeline exits non-zero under pipefail. Without `|| true` that non-zero
+  # status propagates through the bare assignment and `set -e` kills the
+  # script right here — silently, with no ASSERT FAIL, same failure shape the
+  # read-to-EOF rule above warns about, just via -e-on-assignment rather than
+  # SIGPIPE. The explicit checks below (not this exit code) are what must catch
+  # a genuinely missing bound.
+  delay="$("$1" "$OUT" | container "$2" | env_value LOOM_SHUTDOWN_DELAY_MS)" || true
+  bound="$("$1" "$OUT" | container "$2" | env_value LOOM_SHUTDOWN_TIMEOUT_MS)" || true
+  delay="${delay:-0}"
+  [ -n "$bound" ] || fail "$2: missing shutdown bound env"
+  [ "$(( grace * 1000 ))" -ge "$(( delay + bound ))" ] \
+    || fail "$2: terminationGracePeriodSeconds ${grace}s is shorter than delay+bound $(( delay + bound ))ms"
+}
+assert_grace ingest_deploy ingest
+assert_grace qapi_deploy query-api
+# The worker takes no delay, but its pod must still declare the grace period
+# explicitly rather than inheriting Kubernetes' implicit default — otherwise
+# raising shutdown.terminationGracePeriodSeconds would silently skip it. Cross-
+# check it against the worker's own bound too (30s grace vs. 20s bound, no
+# delay), not just bare presence.
+assert_grace worker_deploy worker
+
+echo "== graceful shutdown: an over-long delay+bound is caught at render time =="
+# Capture stderr rather than discarding it: an exit-status-only check would be
+# satisfied by ANY render failure, not specifically the shutdown guard's — pin
+# it to the guard's own message.
+RENDER_ERR="$(helm template loom "$CHART" --set shutdown.delayMs=20000 2>&1 >/dev/null)" \
+  && fail "delayMs + timeoutMs exceeding the grace period should fail rendering"
+echo "$RENDER_ERR" | has 'must not meet or exceed'
+
 echo "ALL ASSERTIONS PASSED"
