@@ -186,6 +186,40 @@ single-node PVC.
   attaches an `HTTPRoute` to an existing parent Gateway *and* opens the single
   matching ingress NetworkPolicy rule. The `gatewayClassName` lives on the
   Gateway object (cluster-managed), not the route.
+- **Transport security: TLS terminates at the edge (#673).** loom's binaries
+  serve **plain HTTP** — no listener in any binary terminates TLS, and there is
+  no server-side TLS configuration anywhere in the tree. (rustls *is* linked
+  into every image, but only as the S3/MinIO **client** stack that
+  `object_store`'s `aws` feature pulls in; nothing serves with it.) Terminate at
+  the Gateway, or at any reverse proxy in front of it: the listener holding the
+  certificate lives on the parent `Gateway` object, outside this chart — the
+  same split as `gatewayClassName`. This is the **decided** posture, not a gap.
+  There is no in-cluster loom-to-loom TCP hop to protect either: the engine is a
+  unix-socket sidecar in both the query-api pod and the worker pod
+  (`templates/query-api.yaml` and `templates/worker.yaml` wire
+  `LOOM_ENGINE_SOCKET`), so every loom-to-loom call is a pod-local socket.
+  Internal mTLS becomes a question only if #576 moves the engine onto TCP, and
+  that issue owns it. The one hop the Gateway admits — gateway namespace → the
+  selected service's HTTP port — **is itself plaintext**; what protects it is
+  the default-deny NetworkPolicy and the cluster network, not TLS. Reach for a
+  service mesh if that is not acceptable in your cluster.
+- **The Gateway does not front every plaintext listener.** `LOOM_ADMIN_ADDR`
+  renders as `0.0.0.0:<adminPort>` on all five containers — ingest, query-api
+  and its engine sidecar, the worker and its engine sidecar — and the worker and
+  engine pods are never fronted by a Gateway at all, so their admin port is
+  protected by the default-deny NetworkPolicy and nothing else. It serves only
+  `/healthz` + `/readyz`, so the exposure is small, but terminating TLS in front
+  of the two HTTP ports has not covered it. Two further query-api listeners are
+  plaintext when enabled, and the chart exposes neither (no value, no
+  containerPort — the operator sets the raw env var): the governed Arrow Flight
+  export (`LOOM_FLIGHT_BIND_ADDR`, whose TLS story is tracked separately by
+  #505) and the external Flight SQL wire (`LOOM_SQL_WIRE_BIND_ADDR`). Put a
+  terminator in front of those too.
+- **Metrics egress is plaintext as well.** When `observability.otlpEndpoint` is
+  set, the push is **plaintext gRPC** to the collector port the `allow-otlp`
+  NetworkPolicy opens (off by default — see *Observability* above); loom's
+  `opentelemetry-otlp` build carries `grpc-tonic` with no TLS feature, so there
+  is no `https://` option to offer.
 - **Hardened containers**: `runAsNonRoot`, `readOnlyRootFilesystem`, all
   capabilities dropped, `seccompProfile: RuntimeDefault`,
   `automountServiceAccountToken: false`. A writable `emptyDir` is mounted at
@@ -535,25 +569,35 @@ The **chart** is the moving deployable: `bleeding-edge` (latest main), `X.Y.Z`
 ## Single-binary `loom`
 
 For local development, CI environments, and edge deployments where Kubernetes is
-unavailable, loom ships as a self-contained single binary that boots all three
-services (engine, ingest, query-api) in one process with an embedded Postgres.
+unavailable, loom ships as a self-contained single binary that boots all four
+services (engine, ingest, query-api, worker) in one process with an embedded
+Postgres.
 
 ### What it is
 
 `loom` (buck2 target `//src/services/standalone:loom`, shipped in #276) runs
 the engine gRPC service (tonic over a Unix-domain socket), the ingest HTTP
-service, and the query-api HTTP service as concurrent tasks in one tokio
-runtime, via the same library serve seams (`engine::run` / `ingest::serve` /
-`query_api::serve`) the lean per-service binaries use — the wiring exists once.
+service, the query-api HTTP service, and a worker as concurrent tasks in one
+tokio runtime, via the same library serve seams (`engine::run` /
+`ingest::serve` / `query_api::serve` / `worker::runtime::run_worker`) the lean
+per-service binaries use — the wiring exists once.
 In embedded mode it boots the bundled Postgres distribution exactly once,
 waits for the engine to be ready (an explicit readiness gate: listeners are
 bound synchronously before the serve loops spawn), then opens the two HTTP
-listeners. A single SIGINT or SIGTERM fans out graceful shutdown to all three
+listeners. A single SIGINT or SIGTERM fans out graceful shutdown to all four
 services, and the embedded Postgres is stopped cleanly (`pg_ctl stop -m fast`)
 last, after its clients have drained. If any one serve task exits with an
 error, the composite shuts the others down too and reports the originating
 service; the embedded Postgres is stopped cleanly on **every** exit path —
 clean shutdown, serve-task error, or startup failure (#278).
+
+`loom` serves **plain HTTP** on both its listeners, so **running the single
+binary directly on an untrusted network is unsupported** — put a
+TLS-terminating reverse proxy in front of `LOOM_QUERY_API_BIND_ADDR` and
+`LOOM_INGEST_BIND_ADDR`, the same terminate-at-the-edge posture the chart takes
+(#673; see *Security posture (defaults)* above). Clients are not the
+limitation: the Python SDK is httpx-based and takes a base URL, so it speaks
+`https://` to that proxy with certificate verification on by default.
 
 The binary is built the same way as the lean service images:
 
@@ -646,7 +690,8 @@ nor the `LOOM_DB_*` vars — config defaults them to the embedded socket, so
 | `LOOM_PG_MODE` | no | `external` | Set to `embedded` to start the bundled Postgres automatically. |
 | `LOOM_QUERY_API_BIND_ADDR` | no | `0.0.0.0:8080` | TCP address for the query-api HTTP listener. |
 | `LOOM_INGEST_BIND_ADDR` | no | `0.0.0.0:8081` | TCP address for the ingest HTTP listener. |
-| `LOOM_FLIGHT_BIND_ADDR` | no | — | If set, also exposes the engine's Arrow Flight SQL endpoint on this address. |
+| `LOOM_FLIGHT_BIND_ADDR` | no | — | If set, also exposes query-api's governed Arrow Flight **export** service on this address — not the engine's Flight SQL surface, which is never reachable over TCP. **Plaintext**; terminate TLS in front of it. |
+| `LOOM_SQL_WIRE_BIND_ADDR` | no | — | If set, also exposes query-api's external Flight SQL wire — bearer-authenticated arbitrary SQL — on this address. Also **plaintext**; terminate TLS in front of it. |
 | `LOOM_PG_BIN_DIR` | no | — | Path to an external `pg_ctl`/`postgres` install. **Optional in embedded mode** — the binary self-extracts its baked-in Postgres distribution to `<LOOM_DATA_PATH>/cache/pg-<version>/` and wires it automatically. |
 | `LOOM_MIGRATE` | no | — | Set to `apply` to run schema migrations and exit immediately (useful with an external/managed Postgres before starting the full process). |
 | `LOOM_DB_HOST`, `LOOM_DB_PORT`, `LOOM_DB_USER`, `LOOM_DB_PASSWORD`, `LOOM_DB_NAME` | external only | — | Control-plane database connection vars. In **external** mode all five are required and are the real connection settings. In **embedded** mode they are **optional** — they default to the bundled cluster's socket (`LOOM_DB_HOST` → `<LOOM_DATA_PATH>/pgrun`, `LOOM_DB_PORT` → `5432`, `LOOM_DB_USER` → `postgres`, trust password, `LOOM_DB_NAME` → `loom`); set `LOOM_DB_NAME` to rename the database, otherwise omit them. |
@@ -711,9 +756,11 @@ full context):
   an `s3://` warehouse (the chart's S3 path sets an inert value).
 - #586 — S3 credentials are static-secret
   only; no cloud workload identity (IRSA / GKE WI) yet.
-- #673 — TLS is not terminated in-process by any binary;
-  edge/gateway termination is the open decision (see *Graceful shutdown* above
-  for the signal-handling story, which is closed).
+- #673 — **decided, not a gap:** TLS terminates at the
+  edge (a Gateway or any reverse proxy) and no binary terminates it in process.
+  See *Transport security* under *Security posture (defaults)* above for the
+  full posture, including the plaintext listeners a Gateway does not front.
+  In-process TLS on loom's own listeners is the gated follow-on, #736.
 - #588 — `LOOM_CONFIG_FILE` is JSON-only; YAML authoring
   awaits a maintained YAML crate.
 
