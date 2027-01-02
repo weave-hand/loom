@@ -21,7 +21,7 @@
 
 use control_plane_core::{ColumnSpec, TableRef};
 use control_plane_postgres::fixture::PgFixture;
-use control_plane_postgres::iceberg_landing::{framing_column_specs, land};
+use control_plane_postgres::iceberg_landing::framing_column_specs;
 use control_plane_postgres::iceberg_mirror::{ensure_table_witnessed, next_snapshot};
 use control_plane_postgres::iceberg_sql_catalog::{
     CommitExtras, TABLE_IDENTITY_LOST_PREFIX, TableWitness,
@@ -34,7 +34,7 @@ use iceberg::table::Table;
 use iceberg::{Catalog, ErrorKind, NamespaceIdent, TableIdent};
 use loom_test_seed::create_iceberg_table;
 use stream_race_support::{
-    body, columns, harness, ice_batch, lineage, live_files_by_name, never_inline,
+    columns, harness, ice_batch, live_files_by_name, seed_land,
 };
 
 fn table_ref() -> TableRef {
@@ -69,20 +69,7 @@ async fn a_land_whose_table_was_dropped_and_recreated_is_refused_terminally() {
     let (_cp, _db, _wh, catalog, pool) = harness(fx).await;
     let table = table_ref();
 
-    let (schema, batches) = body(3);
-    land(
-        &pool,
-        &catalog,
-        &table,
-        &columns(),
-        schema,
-        batches,
-        never_inline(),
-        lineage(),
-        None,
-    )
-    .await
-    .expect("the seed batch land must commit");
+    seed_land(&pool, &catalog, &table).await;
     let tid_before = live_tid(&pool, &table.schema, &table.name).await;
     assert!(
         live_file_count(&pool, tid_before).await > 0,
@@ -136,20 +123,7 @@ async fn a_land_whose_table_was_dropped_with_no_recreate_projects_nothing() {
     let (_cp, _db, _wh, catalog, pool) = harness(fx).await;
     let table = table_ref();
 
-    let (schema, batches) = body(3);
-    land(
-        &pool,
-        &catalog,
-        &table,
-        &columns(),
-        schema,
-        batches,
-        never_inline(),
-        lineage(),
-        None,
-    )
-    .await
-    .expect("seed land");
+    seed_land(&pool, &catalog, &table).await;
     let stale = catalog
         .load_table(&ident(&table))
         .await
@@ -188,20 +162,7 @@ async fn a_batch_land_cannot_land_unframed_files_under_a_recreated_stream_table(
     let (_cp, _db, _wh, catalog, pool) = harness(fx).await;
     let table = table_ref();
 
-    let (schema, batches) = body(3);
-    land(
-        &pool,
-        &catalog,
-        &table,
-        &columns(),
-        schema,
-        batches,
-        never_inline(),
-        lineage(),
-        None,
-    )
-    .await
-    .expect("seed land");
+    seed_land(&pool, &catalog, &table).await;
     let stale = catalog
         .load_table(&ident(&table))
         .await
@@ -260,20 +221,7 @@ async fn a_witnessed_commit_on_an_untouched_table_still_succeeds() {
     let (_cp, _db, _wh, catalog, pool) = harness(fx).await;
     let table = table_ref();
 
-    let (schema, batches) = body(3);
-    land(
-        &pool,
-        &catalog,
-        &table,
-        &columns(),
-        schema,
-        batches,
-        never_inline(),
-        lineage(),
-        None,
-    )
-    .await
-    .expect("seed land");
+    seed_land(&pool, &catalog, &table).await;
     let ice = catalog.load_table(&ident(&table)).await.expect("load");
     let before = live_files_by_name(&pool, &table).await;
 

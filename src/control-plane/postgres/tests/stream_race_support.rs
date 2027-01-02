@@ -205,6 +205,32 @@ pub async fn losing_stream_declare(
     lander.await.expect("join lander")
 }
 
+/// The shared batch seed for the `tests/drop_recreate_land_race.rs` family (#701): a
+/// plain three-row Parquet `land` onto `table`, which creates the Iceberg table, the
+/// live mirror row, and one live data file — the "before" state every test in that
+/// family arranges its race against.
+///
+/// Extracted because all of those tests open with the identical call; the arguments are
+/// fixed on purpose ([`columns`] / [`body`] / [`never_inline`] / [`lineage`] and no
+/// stream declaration), so a test that needs a DIFFERENT seed must call `land` itself
+/// rather than widen this.
+pub async fn seed_land(pool: &PgPool, catalog: &SqlCatalog, table: &TableRef) {
+    let (schema, batches) = body(3);
+    land(
+        pool,
+        catalog,
+        table,
+        &columns(),
+        schema,
+        batches,
+        never_inline(),
+        lineage(),
+        None,
+    )
+    .await
+    .expect("the seed batch land must commit");
+}
+
 /// Field names of the Iceberg table's current physical schema, or `None` if the
 /// Iceberg table does not exist at all. `table_exists` is a plain catalog SELECT and
 /// does not require the namespace to exist, so "never created" comes back as `None`
