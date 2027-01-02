@@ -619,9 +619,10 @@ async fn a_cdc_declare_over_a_pre_existing_changelog_named_table_is_refused() {
 
 /// Regression pin (#703, Review Focus #4/#5): a SECOND `land_cdc` on the same base table must
 /// still succeed. The second land's `reconcile_stream_mode` takes the steady-state redeclare
-/// arm (`(Some, Some)`), never reaching `pg_first_declare` at all — and the changelog's bare
-/// mirror row the first declare created is not "adopted data" the new adoption guard should
-/// ever see, let alone refuse.
+/// arm (`(Some, Some)`) and never re-enters `pg_first_declare` at all — so this test pins
+/// "the adoption guard was not wrongly hoisted to run on EVERY declare," not "the guard sits
+/// inside the no-existing-row arm and correctly ignores the bare changelog": the redeclare
+/// path never reaches the guard to be ignored by it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_repeated_cdc_declare_does_not_trip_the_adoption_guard() {
     let fx = PgFixture::shared();

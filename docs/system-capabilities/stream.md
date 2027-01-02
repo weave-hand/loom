@@ -157,13 +157,7 @@ validated before any row is written:
   behaviour change.** `land_parquet`'s batch branch now calls `pg_refuse_stream_target`
   (`iceberg_landing.rs:1062`), joining the other **Parquet** write paths that already take
   this guard (`write_steps`, `IcebergTx::commit`, `overwrite_with_cap`); it was the last
-  *Parquet* path without it. That does **not** complete the set of write paths: the
-  **inline** tier carries no equivalent refusal (`iceberg_inline.rs` never calls
-  `pg_refuse_stream_target`), and `land_cdc` routes any write at or under
-  `inline_byte_limit` there rather than here (`iceberg_landing.rs:189-203`), so a
-  sufficiently *small* direct POST at `<base>__changelog` still reaches unguarded inline
-  storage. That door is tracked separately (see #703).
-  A plain batch land addressed directly at `<base>__changelog` —
+  *Parquet* path without it. A plain batch land addressed directly at `<base>__changelog` —
   which `land_cdc` creates WITH framing — previously took the batch branch and **wrote
   into framed storage**; it is now refused with `stream-table target refused:`. The guard
   is a pre-flight read on a pooled connection, the same shape `overwrite_with_cap` already
@@ -172,6 +166,62 @@ validated before any row is written:
   write) is backstopped by `assert_physical_schema_agrees` above, which re-reads the real
   Iceberg schema immediately before the write: a lost race still yields a `Validation`
   error rather than silent corruption.
+- **The inline door is now closed too (#703).** At the time the Parquet refusal above
+  landed, the **inline** tier carried no equivalent guard, and `land_cdc` routes any write
+  at or under `inline_byte_limit` there rather than through Parquet — so a sufficiently
+  *small* direct POST at `<base>__changelog` still reached unguarded inline storage,
+  registering an unframed mirror schema that wedged the base table's flush. Both
+  transactional inline writers now call the changelog-specific sibling guard
+  `pg_refuse_changelog_target` (`postgres/src/stream.rs`) before any projection:
+  `inline_append_decl` — and therefore its thin wrappers `inline_append` and
+  `inline_append_mv` — and `write_inline_delta`. Unlike the Parquet guard above, this check
+  runs **inside the write's own transaction**, not as a pre-flight read on a pooled
+  connection, so there is **no residual race window** to backstop on this door: a
+  concurrent CDC declare either commits its changelog before this transaction starts (the
+  guard sees it and refuses) or after this transaction has already committed its own write
+  (which, by construction, was not addressed at a changelog, since the declare had not yet
+  happened) — there is no interleaving that slips an unframed inline row past it. On the
+  action-write path, `IcebergActionWriter::write_object` maps the refusal's `Validation` to
+  a 4xx (`EngineServingError::Validation`), matching how its siblings `write_steps` and
+  `overwrite_table` already surface the Parquet guard's refusal.
+- **A CDC declare can no longer silently adopt a pre-existing `<base>__changelog` (#703).**
+  `land_cdc` creates the changelog's Iceberg metadata create-if-absent, and
+  `pg_first_declare`'s mirror-side resolve was likewise plain create-if-absent — so
+  declaring a base table CDC for the first time would adopt whatever already sat under its
+  computed changelog name, data and all, with no warning. `pg_first_declare` now resolves
+  the changelog via `ensure_table_witnessed` and, when the row was NOT freshly created,
+  calls `pg_refuse_changelog_adoption`: a `Validation` naming the changelog when it already
+  carries live mirror columns, committed Iceberg `data_file` rows, or live inline rows. A
+  genesis changelog (the only case a normal first declare reaches) has none of the three
+  and passes untouched. **Consequence, not a bug:** dropping a CDC base and redeclaring it
+  CDC again will find its OWN old changelog still present — a catalog drop of the base does
+  not cascade to the changelog — and the redeclare is refused by this same guard. Cascading
+  the drop is a follow-up, not something this guard does.
+- **A changelog whose mirror is already unframed makes the CDC flush refuse by name
+  (#703), with manual, not automatic, repair.** Tasks 1-4 above close every *production*
+  write path that could leave a CDC changelog's mirror schema unframed going forward, but a
+  deployment that was poisoned by the inline door **before** those guards existed still
+  carries a changelog whose live mirror columns are the bare user list, missing
+  `loom_change_kind`/`loom_bucket`/`loom_offset`. Left uncaught, the next flush's
+  schema-evolution reconcile would fail opaquely — `schema evolution unsupported: new
+  column "loom_change_kind" is not nullable`, naming neither the changelog nor the cause.
+  `flush_locked_cdc` (`iceberg_flush.rs`) now pre-flights this: it compares the changelog's
+  live mirror column names against the base-plus-framing list the flush is about to
+  project. An empty mirror (never written) or an already-matching one is untouched; a name
+  mismatch returns `Validation` naming the changelog and quoting both column lists. This is
+  **diagnosis, not prevention** — it cannot repair the wedge itself, because the right fix
+  depends on data the flush can't infer (whether the existing unframed rows are worth
+  keeping). An operator facing this error should: confirm which deployment window produced
+  the unframed rows (anything committed before this door closed); decide whether those rows
+  are disposable or must be preserved; and if disposable, drop the changelog's Iceberg table
+  and its mirror/inline rows outright (not through a CDC redeclare — the adoption guard
+  above will see the stale changelog row and refuse a redeclare until that row is actually
+  gone) so the next flush recreates it fresh and framed. If the rows must be preserved, the
+  repair is a one-off backfill outside any shipped code path: add the three framing columns
+  to the changelog's registered mirror schema and backfill `loom_change_kind`/
+  `loom_bucket`/`loom_offset` onto every already-committed Parquet file and inline row by
+  hand before the next flush runs. There is no tool for this; it is exactly the kind of
+  by-hand intervention the legacy-shadowed-log-table repair below also requires.
 - **The same "no retroactive conversion" policy is now also enforced
   structurally at the primitive (#625).** `pg_declare_stream`/`pg_declare_cdc`
   (`postgres/src/stream.rs`) each call a shared guard,
