@@ -1,0 +1,294 @@
+//! A land whose Iceberg table was dropped — and possibly recreated — under it must be
+//! refused terminally, never projected under the NEW table.
+//!
+//! `drop_table` has no production caller yet: it becomes reachable the day a
+//! drop-dataset endpoint ships, which is exactly why the guard is pinned here first
+//! rather than after the endpoint makes the window live.
+//!
+//! Iceberg's own `UuidMatch` requirement does NOT catch this. `fast_append` emits it
+//! (`transaction/snapshot.rs`), but `Transaction::do_commit` (`transaction/mod.rs`)
+//! calls `catalog.load_table(ident)` and rebases its base onto the refreshed table
+//! BEFORE generating requirements — so the requirement is derived from the RECREATED
+//! table and passes trivially.
+//!
+//! The witness therefore works only because it is pinned OUTSIDE every retry loop:
+//! `append_batches_with_extras` builds its `CommitExtrasCatalog` once, before
+//! `commit_append_with_retry`, so the pinned uuid survives every reload — iceberg's
+//! inner `do_commit` rebase, loom's own CAS-conflict retry, and the stream path's
+//! caller-driven retry alike. The refusal is deliberately NOT retryable: every one of
+//! those loops would otherwise rebase onto the recreated table and re-commit.
+//! loom_fixture_test (Postgres).
+
+use control_plane_core::{ColumnSpec, TableRef};
+use control_plane_postgres::fixture::PgFixture;
+use control_plane_postgres::iceberg_landing::{framing_column_specs, land};
+use control_plane_postgres::iceberg_mirror::{ensure_table_witnessed, next_snapshot};
+use control_plane_postgres::iceberg_sql_catalog::{
+    CommitExtras, TABLE_IDENTITY_LOST_PREFIX, TableWitness,
+};
+use control_plane_postgres::iceberg_writer::append_batches_with_extras;
+use control_plane_postgres::stream::{StreamDecl, reconcile_stream_mode};
+use end_cap_seed::live_file_count;
+use gc_test_support::live_tid;
+use iceberg::table::Table;
+use iceberg::{Catalog, ErrorKind, NamespaceIdent, TableIdent};
+use loom_test_seed::create_iceberg_table;
+use stream_race_support::{
+    body, columns, harness, ice_batch, lineage, live_files_by_name, never_inline,
+};
+
+fn table_ref() -> TableRef {
+    TableRef {
+        schema: "s".into(),
+        name: "t".into(),
+    }
+}
+
+fn ident(t: &TableRef) -> TableIdent {
+    TableIdent::new(NamespaceIdent::new(t.schema.clone()), t.name.clone())
+}
+
+/// The witness a real in-flight writer would carry: pinned from the handle it loaded
+/// BEFORE the drop, with no mirror id (the batch path resolves that at commit time).
+fn witness(stale: &Table) -> CommitExtras<'static> {
+    CommitExtras {
+        expect_table: Some(TableWitness {
+            metadata_uuid: stale.metadata().uuid(),
+            mirror_table_id: None,
+        }),
+        ..CommitExtras::default()
+    }
+}
+
+/// The race: a writer loads the table, the table is dropped and a fresh one created
+/// under the same name, and the writer then commits. Without the witness the commit
+/// lands its Parquet under the NEW table's mirror row — a silent cross-identity write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_land_whose_table_was_dropped_and_recreated_is_refused_terminally() {
+    let fx = PgFixture::shared();
+    let (_cp, _db, _wh, catalog, pool) = harness(fx).await;
+    let table = table_ref();
+
+    let (schema, batches) = body(3);
+    land(
+        &pool,
+        &catalog,
+        &table,
+        &columns(),
+        schema,
+        batches,
+        never_inline(),
+        lineage(),
+        None,
+    )
+    .await
+    .expect("the seed batch land must commit");
+    let tid_before = live_tid(&pool, &table.schema, &table.name).await;
+    assert!(
+        live_file_count(&pool, tid_before).await > 0,
+        "the seed land left live files"
+    );
+
+    // The in-flight writer's handle, taken BEFORE the drop.
+    let stale = catalog
+        .load_table(&ident(&table))
+        .await
+        .expect("stale handle");
+
+    catalog.drop_table(&ident(&table)).await.expect("drop");
+    create_iceberg_table(&catalog, &table, &columns()).await;
+
+    let res = append_batches_with_extras(
+        &catalog,
+        &stale,
+        vec![ice_batch(&stale, vec![7, 8])],
+        witness(&stale),
+    )
+    .await;
+
+    let err = res.err().expect(
+        "a land whose table was dropped and recreated must be refused, not projected \
+         under the new table",
+    );
+    assert_eq!(
+        err.kind(),
+        ErrorKind::PreconditionFailed,
+        "the refusal must NOT be CatalogCommitConflicts — all four retry loops would \
+         rebase onto the recreated table: {err}"
+    );
+    assert!(
+        err.to_string().contains(TABLE_IDENTITY_LOST_PREFIX),
+        "got: {err}"
+    );
+    assert_eq!(
+        live_files_by_name(&pool, &table).await,
+        0,
+        "the recreated table must carry none of the lost writer's files"
+    );
+}
+
+/// A bare drop (no recreate) is ALREADY terminal: `stage_commit`'s `load_table`
+/// returns `no_such_table_err`. Pinned so a future "resurrect on absent pointer"
+/// change cannot silently land files under a revived table.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_land_whose_table_was_dropped_with_no_recreate_projects_nothing() {
+    let fx = PgFixture::shared();
+    let (_cp, _db, _wh, catalog, pool) = harness(fx).await;
+    let table = table_ref();
+
+    let (schema, batches) = body(3);
+    land(
+        &pool,
+        &catalog,
+        &table,
+        &columns(),
+        schema,
+        batches,
+        never_inline(),
+        lineage(),
+        None,
+    )
+    .await
+    .expect("seed land");
+    let stale = catalog
+        .load_table(&ident(&table))
+        .await
+        .expect("stale handle");
+    catalog.drop_table(&ident(&table)).await.expect("drop");
+
+    let res = append_batches_with_extras(
+        &catalog,
+        &stale,
+        vec![ice_batch(&stale, vec![9])],
+        witness(&stale),
+    )
+    .await;
+
+    let err = res
+        .err()
+        .expect("a land onto a dropped table must be refused");
+    assert_ne!(
+        err.kind(),
+        ErrorKind::CatalogCommitConflicts,
+        "an absent pointer is terminal, not a retryable conflict: {err}"
+    );
+    assert_eq!(
+        live_files_by_name(&pool, &table).await,
+        0,
+        "a dropped table must not be resurrected with this writer's files"
+    );
+}
+
+/// The worst harm: a plain (unframed) batch writer's files projected under a table
+/// that, in its new incarnation, is a DECLARED stream table — unframed rows in a
+/// framed table, with the offset space left with a hole no MV can ever read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_land_cannot_land_unframed_files_under_a_recreated_stream_table() {
+    let fx = PgFixture::shared();
+    let (_cp, _db, _wh, catalog, pool) = harness(fx).await;
+    let table = table_ref();
+
+    let (schema, batches) = body(3);
+    land(
+        &pool,
+        &catalog,
+        &table,
+        &columns(),
+        schema,
+        batches,
+        never_inline(),
+        lineage(),
+        None,
+    )
+    .await
+    .expect("seed land");
+    let stale = catalog
+        .load_table(&ident(&table))
+        .await
+        .expect("stale handle");
+
+    catalog.drop_table(&ident(&table)).await.expect("drop");
+
+    // Recreate WITH framing. `augment_with_framing` is `pub(crate)`; chaining the
+    // public `framing_column_specs` appends in the identical fixed order.
+    let framed: Vec<ColumnSpec> = columns()
+        .into_iter()
+        .chain(framing_column_specs())
+        .collect();
+    create_iceberg_table(&catalog, &table, &framed).await;
+
+    // Stream-declare the new incarnation, so it is a declared stream table with no data.
+    let mut tx = pool.begin().await.expect("begin");
+    let at = next_snapshot(&mut tx, None).await.expect("snapshot");
+    let (tid_new, created) = ensure_table_witnessed(&mut tx, &table.schema, &table.name, at)
+        .await
+        .expect("ensure");
+    reconcile_stream_mode(&mut tx, tid_new, &StreamDecl::Log(2), !created, &table, at)
+        .await
+        .expect("the recreated table has no data, so a first declare must be accepted");
+    tx.commit().await.expect("commit the declaration");
+
+    let res = append_batches_with_extras(
+        &catalog,
+        &stale,
+        vec![ice_batch(&stale, vec![11])],
+        witness(&stale),
+    )
+    .await;
+
+    let err = res
+        .err()
+        .expect("an unframed batch write must not be projected under a declared stream table");
+    assert_eq!(err.kind(), ErrorKind::PreconditionFailed, "got: {err}");
+    assert!(
+        err.to_string().contains(TABLE_IDENTITY_LOST_PREFIX),
+        "got: {err}"
+    );
+    assert_eq!(
+        live_file_count(&pool, tid_new).await,
+        0,
+        "the declared stream table must carry no unframed files"
+    );
+}
+
+/// The witness must not break the overwhelmingly common case: a write whose table
+/// nobody touched. Deliberately NOT a drop/recreate arrangement — asserting that a
+/// raced write still succeeds would pin the very bug this issue closes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_witnessed_commit_on_an_untouched_table_still_succeeds() {
+    let fx = PgFixture::shared();
+    let (_cp, _db, _wh, catalog, pool) = harness(fx).await;
+    let table = table_ref();
+
+    let (schema, batches) = body(3);
+    land(
+        &pool,
+        &catalog,
+        &table,
+        &columns(),
+        schema,
+        batches,
+        never_inline(),
+        lineage(),
+        None,
+    )
+    .await
+    .expect("seed land");
+    let ice = catalog.load_table(&ident(&table)).await.expect("load");
+    let before = live_files_by_name(&pool, &table).await;
+
+    append_batches_with_extras(
+        &catalog,
+        &ice,
+        vec![ice_batch(&ice, vec![21])],
+        witness(&ice),
+    )
+    .await
+    .expect("a witnessed commit on an untouched table must still commit");
+
+    assert_eq!(
+        live_files_by_name(&pool, &table).await,
+        before + 1,
+        "the witnessed append must project exactly one new live file"
+    );
+}

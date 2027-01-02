@@ -12,6 +12,10 @@
 //! and `tests/stream_batch_land_reroute.rs`, plus `tests/stream_parquet_atomic.rs`
 //! as the read-back consumer of the Parquet framing helpers below.
 //!
+//! The writer-shaped helpers ([`ice_batch`] / [`live_files_by_name`]) are shared with
+//! `tests/drop_recreate_land_race.rs` (#701), which drives the `append_batches_*` writer
+//! primitives directly rather than through `land`.
+//!
 //! The first two tests arrange the *same* race: connection A holds an uncommitted
 //! `iceberg_mirror.table` insert for `s.t`, a stream-declaring `land` blocks on it,
 //! and A commits once the lander is observably blocked — so the lander takes exactly
@@ -37,6 +41,7 @@ use control_plane_postgres::iceberg_catalog::IcebergCatalog;
 use control_plane_postgres::iceberg_landing::{InlineLimits, land};
 use control_plane_postgres::iceberg_mirror::next_snapshot;
 use control_plane_postgres::iceberg_sql_catalog::SqlCatalog;
+use iceberg::table::Table;
 use iceberg::{Catalog, NamespaceIdent, TableIdent};
 use loom_test_seed::local_sql_catalog;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
@@ -223,6 +228,37 @@ pub async fn iceberg_field_names(catalog: &SqlCatalog, table: &TableRef) -> Opti
             .map(|f| f.name.clone())
             .collect(),
     )
+}
+
+/// A batch of `ids` under `ice`'s FIELD-ID-BEARING arrow schema — the shape the
+/// `append_batches_*` writer primitives require. [`body`] builds a BARE arrow schema,
+/// which `land` coerces internally but the primitives do not; production's coercion
+/// helper (`iceberg_landing::coerce_batch_to_ice`) is `pub(crate)` and unreachable
+/// from a test, so derive the schema the way `compact_trigger.rs:142-147` does.
+pub fn ice_batch(ice: &Table, ids: Vec<i64>) -> RecordBatch {
+    let arrow = Arc::new(
+        iceberg::arrow::schema_to_arrow_schema(ice.metadata().current_schema())
+            .expect("arrow schema"),
+    );
+    RecordBatch::try_new(arrow, vec![Arc::new(Int64Array::from(ids))]).expect("batch")
+}
+
+/// Live `iceberg_mirror.data_file` rows under whichever incarnation currently holds
+/// `(schema, name)`. Both `end_snapshot is null` predicates are load-bearing: the
+/// TABLE one makes this 0 when the name has no live row at all (the post-drop state),
+/// and the DATA_FILE one excludes files a drop end-capped.
+pub async fn live_files_by_name(pool: &PgPool, t: &TableRef) -> i64 {
+    sqlx::query_scalar(
+        "select count(*) from iceberg_mirror.data_file d \
+         join iceberg_mirror.\"table\" tb on tb.table_id = d.table_id \
+         where tb.table_namespace = $1 and tb.table_name = $2 \
+           and tb.end_snapshot is null and d.end_snapshot is null",
+    )
+    .bind(&t.schema)
+    .bind(&t.name)
+    .fetch_one(pool)
+    .await
+    .expect("count live files by name")
 }
 
 /// Read every live Parquet file's `(id, loom_bucket, loom_offset)` rows at `at`, via

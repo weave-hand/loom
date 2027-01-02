@@ -66,6 +66,45 @@ pub struct CommitExtras<'a> {
     /// `Reframing`**: it end-caps inline rows and re-projects those SAME rows into live
     /// Parquet at the SAME `(loom_bucket, loom_offset)`, so no MV can miss one.
     pub intent: EndCapIntent<'a>,
+    /// Pin of the table identity this write started against — see [`TableWitness`].
+    /// `None` (the `Default`) disables the check, preserving today's behavior exactly.
+    pub expect_table: Option<TableWitness>,
+}
+
+/// Pin of the table identity a write started against, carried UNCHANGED across every
+/// commit retry — including iceberg's own `Transaction::commit` loop, which rebases
+/// its `UuidMatch` onto a reloaded table and therefore cannot detect this itself.
+/// `None` (the `Default` of [`CommitExtras::expect_table`]) disables the check,
+/// preserving today's behavior exactly.
+#[derive(Clone, Copy, Debug)]
+pub struct TableWitness {
+    /// Iceberg metadata UUID of the FIRST-loaded table. Compared in `stage_commit`.
+    pub metadata_uuid: uuid::Uuid,
+    /// `iceberg_mirror.table.table_id` this write already staged state under (stream
+    /// offset allocation). Compared in the commit tail. `None` = not pre-resolved.
+    pub mirror_table_id: Option<i64>,
+}
+
+/// Stable marker prefix of the lost-identity refusal. MATCH ON THE MESSAGE, NOT THE
+/// VARIANT: this module wraps `ControlPlaneError` into `iceberg::Error` and `lib.rs`'s
+/// `backend` wraps it back, so only the `Display` string survives.
+pub const TABLE_IDENTITY_LOST_PREFIX: &str = "table identity lost:";
+
+/// Build the terminal lost-identity refusal for `ident`, explaining `detail`.
+///
+/// Deliberately NOT `.with_retryable(true)`: every retry loop above this point
+/// (iceberg's own `Transaction::do_commit`, [`crate::iceberg_writer`]'s
+/// `commit_append_with_retry`, the stream path's caller-driven retry, and the queue
+/// worker's `RetryPolicy`) re-loads the table before re-staging, so a retry would
+/// simply rebase onto the recreated table and commit the very write this refuses.
+pub fn table_identity_lost_error(ident: &TableIdent, detail: &str) -> Error {
+    Error::new(
+        ErrorKind::PreconditionFailed,
+        format!(
+            "{TABLE_IDENTITY_LOST_PREFIX} {ident} was dropped or recreated during the \
+             write ({detail})"
+        ),
+    )
 }
 
 /// Mark inline rows `loom_row_id = ANY(row_ids)` of `iceberg_mirror.inline_<table_id>`
@@ -267,7 +306,7 @@ impl SqlCatalog {
     ) -> Result<Table> {
         // STAGING first — all object-store I/O happens here, BEFORE begin(), so the
         // short tx opened below never awaits object storage.
-        let staged = self.stage_commit(commit).await?;
+        let staged = self.stage_commit(commit, extras.expect_table).await?;
 
         let mut tx = self.connection.begin().await.map_err(from_sqlx_error)?;
         match self
@@ -306,9 +345,29 @@ impl SqlCatalog {
     /// before `begin()` (common path) or in-tx (stream path) — is a read of durable
     /// state with no read-after-write hazard; the CAS in the tail still guards the
     /// pointer.
-    async fn stage_commit(&self, commit: TableCommit) -> Result<StagedCommit> {
+    async fn stage_commit(
+        &self,
+        commit: TableCommit,
+        expect: Option<TableWitness>,
+    ) -> Result<StagedCommit> {
         let table_ident = commit.identifier().clone();
         let current_table = self.load_table(&table_ident).await?;
+
+        // Identity check BEFORE `commit.apply` — so a write whose table was dropped and
+        // recreated under it writes NO staged metadata and touches no object storage
+        // beyond the load it already did. iceberg's own `UuidMatch` requirement cannot
+        // stand in for this: `Transaction::do_commit` reloads the table and rebases its
+        // base onto it before generating requirements, so the requirement is derived
+        // from the RECREATED table and passes.
+        if let Some(w) = expect
+            && w.metadata_uuid != current_table.metadata().uuid()
+        {
+            return Err(table_identity_lost_error(
+                &table_ident,
+                "metadata uuid changed",
+            ));
+        }
+
         let current_metadata_location = current_table.metadata_location_result()?.to_string();
 
         let staged_table = commit.apply(current_table)?;
@@ -366,7 +425,7 @@ impl SqlCatalog {
         extras: CommitExtras<'_>,
     ) -> Result<Table> {
         // Stream long-tx path: staging runs IN the caller's tx (accepted tradeoff).
-        let staged = self.stage_commit(commit).await?;
+        let staged = self.stage_commit(commit, extras.expect_table).await?;
         self.commit_mirror_in_tx(
             tx,
             staged.staged_table,
