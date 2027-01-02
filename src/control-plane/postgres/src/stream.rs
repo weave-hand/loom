@@ -375,11 +375,59 @@ async fn pg_first_declare(
     validate_against_recorded(decl, n, requested_kind, &stored, table, Recorded::Race)?;
     if matches!(decl, StreamDecl::Cdc { .. }) {
         let clog = crate::iceberg_landing::changelog_table_ref(table);
-        let clog_tid =
-            crate::iceberg_mirror::ensure_table(&mut *conn, &clog.schema, &clog.name, at).await?;
+        let (clog_tid, created) =
+            crate::iceberg_mirror::ensure_table_witnessed(&mut *conn, &clog.schema, &clog.name, at)
+                .await?;
+        if !created {
+            pg_refuse_changelog_adoption(&mut *conn, clog_tid, &clog, at).await?;
+        }
         pg_set_changelog_table_id(&mut *conn, tid, clog_tid).await?;
     }
     Ok(stored.bucket_count)
+}
+
+/// Refuse a CDC declare whose computed changelog name (`<base>__changelog`) already names a
+/// table with real data — the adoption guard `pg_first_declare` is missing before #703.
+///
+/// `land_cdc` creates the changelog's Iceberg metadata with `ensure_iceberg_table(clog, …,
+/// true)` (create-if-absent), and the mirror-side resolve above is likewise create-if-absent
+/// (`ensure_table_witnessed`) — so without this guard, declaring a base table CDC would
+/// silently ADOPT whatever already sits under its changelog's name: a pre-existing user
+/// table's live columns, its committed Iceberg `data_file` rows, or its inline rows, all
+/// folded into the changelog role with no warning. A GENESIS changelog (the only case a
+/// normal declare reaches — `ensure_table_witnessed` just created the row) has none of the
+/// three, so it passes untouched.
+///
+/// One consequence this does NOT fix: dropping a CDC base and redeclaring it CDC again will
+/// find ITS OWN old changelog still sitting there (a drop does not cascade to the changelog)
+/// and refuse the redeclare. Cascading the drop is a follow-up, not this guard's job — this
+/// guard only tells genuinely pre-existing data apart from a normal first declare.
+///
+/// `Validation`, never `Backend`/`Conflict`, naming `{clog.schema}.{clog.name}`.
+async fn pg_refuse_changelog_adoption(
+    conn: &mut sqlx::PgConnection,
+    clog_tid: i64,
+    clog: &TableRef,
+    at: SnapshotId,
+) -> Result<()> {
+    let live_cols = crate::iceberg_mirror::live_columns(&mut *conn, clog_tid, at).await?;
+    if !live_cols.is_empty() {
+        return Err(ControlPlaneError::Validation(format!(
+            "cannot declare a CDC table whose changelog name {}.{} already names a table \
+             with live columns (no silent adoption of a pre-existing table as a changelog)",
+            clog.schema, clog.name
+        )));
+    }
+    pg_refuse_declare_over_data(&mut *conn, clog_tid)
+        .await
+        .map_err(|err| match err {
+            ControlPlaneError::Validation(_) => ControlPlaneError::Validation(format!(
+                "cannot declare a CDC table whose changelog name {}.{} already names a table \
+                 with data (no silent adoption of a pre-existing table as a changelog)",
+                clog.schema, clog.name
+            )),
+            other => other,
+        })
 }
 
 /// Allocate a contiguous run of `count` offsets for `(table_id, bucket)` on the

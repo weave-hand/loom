@@ -536,3 +536,132 @@ async fn a_write_inline_delta_at_a_cdc_changelog_is_refused() {
          refusal, not accepted; got {res:?}"
     );
 }
+
+/// A CDC declare whose computed changelog name (`s.t__changelog`) already names a REAL user
+/// table — landed as a plain BATCH table before the CDC declare ever runs. `land_cdc` creates
+/// the changelog's Iceberg metadata with create-if-absent (`ensure_iceberg_table(clog, …,
+/// true)`), and `pg_first_declare`'s mirror resolve was a plain `ensure_table`, which ADOPTS
+/// whatever already sits under that name — silently folding a pre-existing user table's data
+/// into the changelog role. Must be refused, naming the changelog in the message, and must
+/// leave `s.t`'s `stream.stream_table` row with no live changelog pointer (#703).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cdc_declare_over_a_pre_existing_changelog_named_table_is_refused() {
+    let fx = PgFixture::shared();
+    let (_cp, _db, _wh, catalog, pool) = harness(fx).await;
+    let table = table_ref();
+    let clog = changelog_table_ref(&table);
+
+    // Plant the pre-existing user table under the NAME a CDC declare on `s.t` would compute
+    // for its changelog — landed as an ordinary BATCH table, before any CDC declaration.
+    let (schema, batches) = body(3);
+    land(
+        &pool,
+        &catalog,
+        &clog,
+        &columns(),
+        schema,
+        batches,
+        never_inline(),
+        lineage(),
+        None,
+    )
+    .await
+    .expect("land the pre-existing changelog-named table");
+
+    // Now declare `s.t` CDC: the first-declare path must refuse rather than adopt.
+    let (schema, batches) = body(3);
+    let res = land_cdc(
+        &pool,
+        &catalog,
+        &table,
+        &columns(),
+        schema,
+        batches,
+        never_inline(),
+        lineage(),
+        None,
+        Some(CdcDecl {
+            buckets: 2,
+            bucket_key: "id".into(),
+            merge_engine: MergeEngine::LastRow,
+        }),
+        &[],
+    )
+    .await;
+
+    assert!(
+        matches!(&res, Err(ControlPlaneError::Validation(msg)) if msg.contains("s.t__changelog")),
+        "a CDC declare whose changelog name already names a real user table must be refused, \
+         naming s.t__changelog; got {res:?}"
+    );
+
+    // The refused first-declare must not have stamped the changelog pointer on `s.t`'s
+    // registry row. The whole first-declare transaction may roll back on refusal, in which
+    // case there is no row at all rather than a row with a NULL pointer — accept either.
+    let clog_ptr: Option<Option<i64>> = sqlx::query_scalar(sqlx::AssertSqlSafe(
+        "select st.changelog_table_id from stream.stream_table st \
+         join iceberg_mirror.table t on t.table_id = st.table_id \
+         where t.table_namespace = $1 and t.table_name = $2 and t.end_snapshot is null",
+    ))
+    .bind(&table.schema)
+    .bind(&table.name)
+    .fetch_optional(&pool)
+    .await
+    .expect("query s.t's stream_table row");
+    assert!(
+        clog_ptr.is_none() || clog_ptr == Some(None),
+        "a refused CDC declare must not have stamped s.t's changelog_table_id pointer; got \
+         {clog_ptr:?}"
+    );
+}
+
+/// Regression pin (#703, Review Focus #4/#5): a SECOND `land_cdc` on the same base table must
+/// still succeed. The second land's `reconcile_stream_mode` takes the steady-state redeclare
+/// arm (`(Some, Some)`), never reaching `pg_first_declare` at all — and the changelog's bare
+/// mirror row the first declare created is not "adopted data" the new adoption guard should
+/// ever see, let alone refuse.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_repeated_cdc_declare_does_not_trip_the_adoption_guard() {
+    let fx = PgFixture::shared();
+    let (_cp, _db, _wh, catalog, pool) = harness(fx).await;
+    let table = table_ref();
+    let decl = Some(CdcDecl {
+        buckets: 2,
+        bucket_key: "id".into(),
+        merge_engine: MergeEngine::LastRow,
+    });
+
+    let (schema, batches) = body(3);
+    land_cdc(
+        &pool,
+        &catalog,
+        &table,
+        &columns(),
+        schema,
+        batches,
+        never_inline(),
+        lineage(),
+        None,
+        decl.clone(),
+        &[],
+    )
+    .await
+    .expect("land cdc");
+
+    let (schema, batches) = body(3);
+    land_cdc(
+        &pool,
+        &catalog,
+        &table,
+        &columns(),
+        schema,
+        batches,
+        never_inline(),
+        lineage(),
+        None,
+        decl,
+        &[],
+    )
+    .await
+    .expect("land cdc");
+}
