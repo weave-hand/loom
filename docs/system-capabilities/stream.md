@@ -512,8 +512,14 @@ The CDC fold itself:
   every live inline row via plain `overwrite_parquet_snapshot`, which could
   silently drop such a race). Also clears `has_shadow` and disarms the
   consolidate trigger (below).
-- **Never touches the changelog** — it is the durable, always-resumable log;
-  its retention rides the age-based `gc_table` pass, not compaction.
+- **Never folds the changelog** — it is the durable, always-resumable log;
+  its retention rides the age-based `gc_table` pass, not consolidation. This
+  is narrower than it once was: `compact_table` (#480) now *coalesces* a
+  changelog's own small files — one rewritten file set per `loom_bucket`
+  group, so every output file stays single-bucket — without folding anything;
+  `consolidate_stream` still never touches the changelog at all. The two jobs
+  can run concurrently, since `write_inline_delta` flags `has_shadow` only on
+  the CDC base, never on the changelog's own table id.
 - A non-CDC table, or a CDC table with no snapshot yet, is a documented
   no-op returning snapshot id `0`.
 
