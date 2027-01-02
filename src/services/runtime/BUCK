@@ -326,6 +326,23 @@ rust_test(
     ],
 )
 
+rust_test(
+    name = "health",
+    crate = "health",
+    srcs = ["tests/health.rs"],
+    crate_root = "tests/health.rs",
+    edition = "2024",
+    deps = [
+        ":runtime",
+        "//third-party:async-trait",
+        "//third-party:axum",
+        "//third-party:http-body-util",
+        "//third-party:serde_json",
+        "//third-party:tokio",
+        "//third-party:tower",
+    ],
+)
+
 # bootstrap() end-to-end: migrate gate, Ready context, TTL fail-fast ordering.
 # Boots a hermetic Postgres via EmbeddedPg, so it must route local.
 loom_fixture_test(
@@ -375,5 +392,23 @@ loom_fixture_test(
         "//src/control-plane/core:core",
         "//third-party:tempfile",
         "//third-party:tokio",
+    ],
+)
+
+# /readyz against a real pooled Postgres, including a mid-test cluster stop.
+loom_fixture_test(
+    name = "health-pg",
+    crate = "health_pg",
+    srcs = ["tests/health_pg.rs"],
+    crate_root = "tests/health_pg.rs",
+    edition = "2024",
+    deps = [
+        ":runtime",
+        "//src/control-plane/postgres:postgres",
+        "//third-party:axum",
+        "//third-party:http-body-util",
+        "//third-party:serde_json",
+        "//third-party:tokio",
+        "//third-party:tower",
     ],
 )
