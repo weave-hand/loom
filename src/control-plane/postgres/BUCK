@@ -2044,6 +2044,7 @@ loom_fixture_test(
         "//src/testing:seed",
         "//third-party:iceberg",
         "//third-party:parquet",
+        "//third-party:sqlx",
         "//third-party:tokio",
         "//third-party:uuid",
     ],

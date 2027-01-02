@@ -20,9 +20,9 @@ use control_plane_core::{
 use control_plane_postgres::fixture::PgFixture;
 use control_plane_postgres::iceberg_catalog::IcebergCatalog;
 use control_plane_postgres::iceberg_flush::flush_table;
-use control_plane_postgres::iceberg_inline::inline_append;
+use control_plane_postgres::iceberg_inline::{inline_append, write_inline_delta};
 use control_plane_postgres::iceberg_landing::{
-    CdcDecl, changelog_table_ref, framing_column_specs, land, land_cdc,
+    CdcDecl, InlineLimits, changelog_table_ref, framing_column_specs, land, land_cdc,
 };
 use control_plane_postgres::iceberg_mirror::{ensure_table, next_snapshot};
 use loom_test_seed::create_iceberg_table;
@@ -33,6 +33,15 @@ fn table_ref() -> TableRef {
     TableRef {
         schema: "s".into(),
         name: "t".into(),
+    }
+}
+
+/// Inline-tier limits that always inline (never route to Parquet), copied verbatim from
+/// `tests/stream_merge_declare.rs`.
+fn always_inline() -> InlineLimits {
+    InlineLimits {
+        inline_byte_limit: usize::MAX,
+        flush_byte_threshold: i64::MAX,
     }
 }
 
@@ -318,5 +327,212 @@ async fn a_cdc_flush_into_an_unframed_changelog_is_refused() {
                  if name == &format!("{}.{}", clog.schema, clog.name)),
         "the refused CDC flush must have committed nothing for the changelog — not even a \
          mirror row — got {snap:?} (changelog parquet fields {written:?})"
+    );
+}
+
+/// A SMALL (always-inline) land addressed directly at a CDC table's durable changelog
+/// (#703). `land_cdc`'s inline branch (`inline_append_decl`, via `land`) historically had
+/// no refusal for this target: it would register an UNFRAMED mirror schema for the
+/// changelog's pre-existing (empty) mirror row — created by the CDC declare's
+/// `ensure_table` stamp of `changelog_table_id` — permanently wedging the base table's CDC
+/// drain (the flush loads the changelog's mirror columns, which this write just clobbered
+/// with a bare, unframed projection). Must be refused with the registry's `stream-table
+/// target refused:` prefix, leaving the changelog's mirror with zero live columns and the
+/// base table's flush still working afterward.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_small_inline_land_at_a_cdc_changelog_is_refused() {
+    let fx = PgFixture::shared();
+    let (_cp, _db, _wh, catalog, pool) = harness(fx).await;
+    let table = table_ref();
+
+    // Establish the CDC declaration on the base table: creates `s.t__changelog` WITH
+    // framing and stamps `changelog_table_id` on `s.t`'s registry row.
+    let (schema, batches) = body(3);
+    land_cdc(
+        &pool,
+        &catalog,
+        &table,
+        &columns(),
+        schema,
+        batches,
+        never_inline(),
+        lineage(),
+        None,
+        Some(CdcDecl {
+            buckets: 2,
+            bucket_key: "id".into(),
+            merge_engine: MergeEngine::LastRow,
+        }),
+        &[],
+    )
+    .await
+    .expect("land cdc");
+
+    // A small (always-inline) land addressed directly at the changelog table.
+    let clog = changelog_table_ref(&table);
+    let (schema, batches) = body(3);
+    let res = land(
+        &pool,
+        &catalog,
+        &clog,
+        &columns(),
+        schema,
+        batches,
+        always_inline(),
+        lineage(),
+        None,
+    )
+    .await;
+
+    assert!(
+        matches!(&res, Err(ControlPlaneError::Validation(msg))
+                 if msg.contains("stream-table target refused:")),
+        "a small inline land at a CDC changelog table must be refused with the stream-table \
+         refusal, not accepted; got {res:?}"
+    );
+
+    // The refusal must leave the changelog's live mirror with ZERO columns — no unframed
+    // projection committed on the way to the refusal.
+    let live_cols: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(
+        "select count(*) from iceberg_mirror.column c join iceberg_mirror.table t \
+         on t.table_id = c.table_id \
+         where t.table_namespace = $1 and t.table_name = $2 \
+           and t.end_snapshot is null and c.end_snapshot is null",
+    ))
+    .bind(&clog.schema)
+    .bind(&clog.name)
+    .fetch_one(&pool)
+    .await
+    .expect("live column count for the changelog");
+    assert_eq!(
+        live_cols, 0,
+        "the refused inline land must not have registered any live mirror columns for the \
+         changelog, got {live_cols}"
+    );
+
+    // And the wedge must actually be gone: a normal flush of the BASE table must still
+    // succeed after the refused write.
+    let (_schema, seed_batches) = body(3);
+    inline_append(
+        &pool,
+        &table,
+        &columns(),
+        &seed_batches[0],
+        lineage(),
+        None,
+        None,
+    )
+    .await
+    .expect("seed base inline rows");
+    let flush_res = flush_table(&catalog, &pool, &table, RunId(uuid::Uuid::new_v4())).await;
+    assert!(
+        flush_res.is_ok(),
+        "the base table's flush must still succeed after the refused changelog write — the \
+         wedge must be gone, not merely reported; got {flush_res:?}"
+    );
+}
+
+/// A direct `inline_append` addressed at a CDC table's durable changelog (#703) — the
+/// thin-wrapper entrypoint `inline_append_decl` forwards for. Same refusal as the `land`
+/// case above, exercised through the narrower primitive `inline_append`/`inline_append_mv`
+/// forward to.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_direct_inline_append_at_a_cdc_changelog_is_refused() {
+    let fx = PgFixture::shared();
+    let (_cp, _db, _wh, catalog, pool) = harness(fx).await;
+    let table = table_ref();
+
+    let (schema, batches) = body(3);
+    land_cdc(
+        &pool,
+        &catalog,
+        &table,
+        &columns(),
+        schema,
+        batches,
+        never_inline(),
+        lineage(),
+        None,
+        Some(CdcDecl {
+            buckets: 2,
+            bucket_key: "id".into(),
+            merge_engine: MergeEngine::LastRow,
+        }),
+        &[],
+    )
+    .await
+    .expect("land cdc");
+
+    let clog = changelog_table_ref(&table);
+    let (_schema, batches) = body(3);
+    let res = inline_append(&pool, &clog, &columns(), &batches[0], lineage(), None, None).await;
+
+    assert!(
+        matches!(&res, Err(ControlPlaneError::Validation(msg))
+                 if msg.contains("stream-table target refused:")),
+        "a direct inline_append at a CDC changelog table must be refused with the \
+         stream-table refusal, not accepted; got {res:?}"
+    );
+}
+
+/// A `write_inline_delta` addressed at a CDC table's durable changelog (#703) — the typed
+/// UPDATE/DELETE inline primitive, whose own transaction needs the guard independently of
+/// `inline_append_decl`'s. Pre-fix this does NOT return `Ok`: it clears `live_table_id`
+/// (the CDC declare's `ensure_table` stamp left an empty mirror row for the changelog),
+/// `pg_stream_meta_for_typed_write` returns `None` (no refusal there — the changelog
+/// carries no `stream_table` row of its own), `full_live_column_specs` then returns an
+/// empty vec, `ensure_inline_schema` creates `inline_<tid>` with reserved columns only, and
+/// `read_max_version` queries an `id` column that does not exist on that reserved-only
+/// table — a `ControlPlaneError::Backend` carrying a SQL error, not the `Validation` this
+/// guard produces post-fix.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_inline_delta_at_a_cdc_changelog_is_refused() {
+    let fx = PgFixture::shared();
+    let (_cp, _db, _wh, catalog, pool) = harness(fx).await;
+    let table = table_ref();
+
+    let (schema, batches) = body(3);
+    land_cdc(
+        &pool,
+        &catalog,
+        &table,
+        &columns(),
+        schema,
+        batches,
+        never_inline(),
+        lineage(),
+        None,
+        Some(CdcDecl {
+            buckets: 2,
+            bucket_key: "id".into(),
+            merge_engine: MergeEngine::LastRow,
+        }),
+        &[],
+    )
+    .await
+    .expect("land cdc");
+
+    let clog = changelog_table_ref(&table);
+    let (_schema, batches) = body(3);
+    let res = write_inline_delta(
+        &pool,
+        &clog,
+        &columns(),
+        "id",
+        false,
+        &batches[0],
+        None,
+        lineage(),
+        0,
+        None,
+        &[],
+    )
+    .await;
+
+    assert!(
+        matches!(&res, Err(ControlPlaneError::Validation(msg))
+                 if msg.contains("stream-table target refused:")),
+        "a write_inline_delta at a CDC changelog table must be refused with the stream-table \
+         refusal, not accepted; got {res:?}"
     );
 }
