@@ -5,90 +5,12 @@
 use std::time::Duration;
 
 use control_plane_core::{
-    Acl, Action, ActionDef, ActionName, CompareOp, ControlPlaneError, Effect, LinkDef, ObjectType,
-    Ontology, Page, PageReq, Policy, PolicyTarget, RoleId, RowFilter, ScalarValue, SubjectId,
-    TableRef, TypeName, VectorIndexDef,
+    Acl, Action, CompareOp, ControlPlaneError, Effect, ObjectType, Ontology, Policy, PolicyTarget,
+    RoleId, RowFilter, ScalarValue, SubjectId, TypeName,
 };
 use control_plane_memory::MemoryControlPlane;
 use query_api::governed::{OnMissing, resolve_governed};
 use query_api::handler::QueryError;
-
-/// An `Ontology` stub whose `get_type` unconditionally reports `NotFound`, standing in
-/// for a corrupt-ontology-state read (e.g. an ACL grant that outlived its type). Every
-/// other method is unreachable in these tests — `resolve_governed` only ever calls
-/// `get_type`.
-struct MissingType;
-
-#[async_trait::async_trait]
-impl Ontology for MissingType {
-    async fn define_type(&self, _ty: ObjectType) -> control_plane_core::Result<()> {
-        unreachable!("not exercised by resolve_governed")
-    }
-    async fn define_link(&self, _link: LinkDef) -> control_plane_core::Result<()> {
-        unreachable!("not exercised by resolve_governed")
-    }
-    async fn delete_link(&self, _from: &TypeName, _name: &str) -> control_plane_core::Result<()> {
-        unreachable!("not exercised by resolve_governed")
-    }
-    async fn derived_properties_referencing(
-        &self,
-        _from: &TypeName,
-        _name: &str,
-    ) -> control_plane_core::Result<Vec<String>> {
-        unreachable!("not exercised by resolve_governed")
-    }
-    async fn get_type(&self, name: &TypeName) -> control_plane_core::Result<ObjectType> {
-        Err(ControlPlaneError::NotFound(format!("type {}", name.0)))
-    }
-    async fn list_types(&self, _page: PageReq) -> control_plane_core::Result<Page<ObjectType>> {
-        unreachable!("not exercised by resolve_governed")
-    }
-    async fn links(
-        &self,
-        _name: &TypeName,
-        _page: PageReq,
-    ) -> control_plane_core::Result<Page<LinkDef>> {
-        unreachable!("not exercised by resolve_governed")
-    }
-    async fn links_to(
-        &self,
-        _name: &TypeName,
-        _page: PageReq,
-    ) -> control_plane_core::Result<Page<LinkDef>> {
-        unreachable!("not exercised by resolve_governed")
-    }
-    async fn resolve(&self, _name: &TypeName) -> control_plane_core::Result<TableRef> {
-        unreachable!("not exercised by resolve_governed")
-    }
-    async fn define_action(&self, _action: ActionDef) -> control_plane_core::Result<()> {
-        unreachable!("not exercised by resolve_governed")
-    }
-    async fn delete_action(&self, _name: &ActionName) -> control_plane_core::Result<()> {
-        unreachable!("not exercised by resolve_governed")
-    }
-    async fn get_action(&self, _name: &ActionName) -> control_plane_core::Result<ActionDef> {
-        unreachable!("not exercised by resolve_governed")
-    }
-    async fn list_actions(&self, _page: PageReq) -> control_plane_core::Result<Page<ActionDef>> {
-        unreachable!("not exercised by resolve_governed")
-    }
-    async fn define_vector_index(&self, _def: VectorIndexDef) -> control_plane_core::Result<()> {
-        unreachable!("not exercised by resolve_governed")
-    }
-    async fn get_vector_index(
-        &self,
-        _type_name: &TypeName,
-        _name: &str,
-    ) -> control_plane_core::Result<Option<VectorIndexDef>> {
-        unreachable!("not exercised by resolve_governed")
-    }
-    async fn vector_indexes_for(
-        &self,
-        _type_name: &TypeName,
-    ) -> control_plane_core::Result<Vec<VectorIndexDef>> {
-        unreachable!("not exercised by resolve_governed")
-    }
-}
 
 fn order_type() -> ObjectType {
     ObjectType::build("Order", ("main", "orders"))
@@ -143,9 +65,10 @@ async fn granted_but_missing_type_maps_per_on_missing() {
     let reader = RoleId("reader".into());
     // MemoryControlPlane's `grant` validates that a `Type` target exists at grant time
     // (it has no type-deletion API to un-define it afterward), so define "Ghost" here
-    // purely to satisfy that check. The `resolve_governed` calls below are given the
-    // `MissingType` ontology stub instead of `&cp`, so at read time the type genuinely
-    // resolves to `NotFound` — the granted-but-missing state `OnMissing` maps.
+    // purely to satisfy that check. The `resolve_governed` calls below are given
+    // `missing`, a second, empty `MemoryControlPlane` that never defines "Ghost",
+    // instead of `&cp`, so at read time the type genuinely resolves to `NotFound`
+    // — the granted-but-missing state `OnMissing` maps.
     cp.define_type(ObjectType::build("Ghost", ("main", "ghost")).done())
         .await
         .unwrap();
@@ -158,7 +81,7 @@ async fn granted_but_missing_type_maps_per_on_missing() {
     .await
     .unwrap();
 
-    let missing = MissingType;
+    let missing = MemoryControlPlane::new(Duration::from_millis(300));
 
     let err = resolve_governed(
         &missing,

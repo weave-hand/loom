@@ -17,11 +17,10 @@ use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use control_plane_core::{
-    Acl, Action, ActionDef, ActionName, Auth, Catalog, ControlPlane, ControlPlaneError, Effect,
-    Lineage, LinkDef, ObjectType, Ontology, Page, PageReq, PolicyTarget, Queue, RoleId, SubjectId,
-    TableRef, Transforms, Tx, TypeName, VectorIndexDef,
+    Acl, Action, Effect, ObjectType, Ontology, PolicyTarget, RoleId, SubjectId, TableRef, TypeName,
 };
 use control_plane_memory::MemoryControlPlane;
+use control_plane_testkit::DelegatingControlPlane;
 use http_body_util::BodyExt;
 use query_api::http::{AppState, router};
 use query_api::serving::{ActionEngine, Rows, ServingEngine, ServingError, SqlValue};
@@ -75,129 +74,6 @@ impl ActionEngine for StubAction {
     }
 }
 
-/// An `Ontology` that resolves ONLY the `widget` type it is constructed with;
-/// every other name (including a type granted -- but never defined here, e.g.
-/// "Nope") is genuinely `NotFound`. This decouples "what the real
-/// `MemoryControlPlane` needed to exist for `grant()` to validate" from "what
-/// this test's read path sees" -- the same trick `resolve_governed.rs`'s
-/// `MissingType` stub uses, letting the HTTP-level test exercise the
-/// granted-but-unknown-type 404 without a `delete_type` API. Every method
-/// beyond `get_type` is unreachable on the `/objects/{type}/changes` path.
-struct GatedOntology {
-    widget: ObjectType,
-}
-
-#[async_trait]
-impl Ontology for GatedOntology {
-    async fn get_type(&self, name: &TypeName) -> control_plane_core::Result<ObjectType> {
-        if name.0 == self.widget.name.0 {
-            Ok(self.widget.clone())
-        } else {
-            Err(ControlPlaneError::NotFound(format!("type {}", name.0)))
-        }
-    }
-    async fn define_type(&self, _ty: ObjectType) -> control_plane_core::Result<()> {
-        unreachable!("not exercised by the changes route")
-    }
-    async fn define_link(&self, _link: LinkDef) -> control_plane_core::Result<()> {
-        unreachable!("not exercised by the changes route")
-    }
-    async fn delete_link(&self, _from: &TypeName, _name: &str) -> control_plane_core::Result<()> {
-        unreachable!("not exercised by the changes route")
-    }
-    async fn derived_properties_referencing(
-        &self,
-        _from: &TypeName,
-        _name: &str,
-    ) -> control_plane_core::Result<Vec<String>> {
-        unreachable!("not exercised by the changes route")
-    }
-    async fn list_types(&self, _page: PageReq) -> control_plane_core::Result<Page<ObjectType>> {
-        unreachable!("not exercised by the changes route")
-    }
-    async fn links(
-        &self,
-        _name: &TypeName,
-        _page: PageReq,
-    ) -> control_plane_core::Result<Page<LinkDef>> {
-        unreachable!("not exercised by the changes route")
-    }
-    async fn links_to(
-        &self,
-        _name: &TypeName,
-        _page: PageReq,
-    ) -> control_plane_core::Result<Page<LinkDef>> {
-        unreachable!("not exercised by the changes route")
-    }
-    async fn resolve(&self, _name: &TypeName) -> control_plane_core::Result<TableRef> {
-        unreachable!("not exercised by the changes route")
-    }
-    async fn define_action(&self, _action: ActionDef) -> control_plane_core::Result<()> {
-        unreachable!("not exercised by the changes route")
-    }
-    async fn delete_action(&self, _name: &ActionName) -> control_plane_core::Result<()> {
-        unreachable!("not exercised by the changes route")
-    }
-    async fn get_action(&self, _name: &ActionName) -> control_plane_core::Result<ActionDef> {
-        unreachable!("not exercised by the changes route")
-    }
-    async fn list_actions(&self, _page: PageReq) -> control_plane_core::Result<Page<ActionDef>> {
-        unreachable!("not exercised by the changes route")
-    }
-    async fn define_vector_index(&self, _def: VectorIndexDef) -> control_plane_core::Result<()> {
-        unreachable!("not exercised by the changes route")
-    }
-    async fn get_vector_index(
-        &self,
-        _type_name: &TypeName,
-        _name: &str,
-    ) -> control_plane_core::Result<Option<VectorIndexDef>> {
-        unreachable!("not exercised by the changes route")
-    }
-    async fn vector_indexes_for(
-        &self,
-        _type_name: &TypeName,
-    ) -> control_plane_core::Result<Vec<VectorIndexDef>> {
-        unreachable!("not exercised by the changes route")
-    }
-}
-
-/// A `ControlPlane` composing the real memory adapter (acl/catalog/lineage/queue/
-/// transforms/auth/begin) with the gated ontology above -- so a subject can hold
-/// a valid grant on a type name the read path still cannot resolve.
-struct GatedControlPlane {
-    mem: MemoryControlPlane,
-    ontology: GatedOntology,
-}
-
-#[async_trait]
-impl ControlPlane for GatedControlPlane {
-    fn catalog(&self) -> &(dyn Catalog + Send + Sync) {
-        self.mem.catalog()
-    }
-    fn ontology(&self) -> &(dyn Ontology + Send + Sync) {
-        &self.ontology
-    }
-    fn acl(&self) -> &(dyn Acl + Send + Sync) {
-        self.mem.acl()
-    }
-    fn lineage(&self) -> &(dyn Lineage + Send + Sync) {
-        self.mem.lineage()
-    }
-    fn queue(&self) -> &(dyn Queue + Send + Sync) {
-        self.mem.queue()
-    }
-    fn transforms(&self) -> &(dyn Transforms + Send + Sync) {
-        self.mem.transforms()
-    }
-    fn auth(&self) -> &(dyn Auth + Send + Sync) {
-        self.mem.auth()
-    }
-    async fn begin(&self) -> control_plane_core::Result<Box<dyn Tx + Send>> {
-        self.mem.begin().await
-    }
-}
-
 fn widget_type() -> ObjectType {
     ObjectType::build("Widget", ("main", "widget"))
         .prop_req("id", "Long")
@@ -207,10 +83,10 @@ fn widget_type() -> ObjectType {
 }
 
 /// Seed the real memory control plane: "Widget" (granted to "reader") and
-/// "Nope" (granted to "reader_all", but never registered in `GatedOntology`
-/// -- so it is 404 on read despite the grant). "stranger" is defined with no
-/// grant at all.
-async fn seeded() -> GatedControlPlane {
+/// "Nope" (granted to "reader_all", but never registered in `gated`'s
+/// ontology -- so it is 404 on read despite the grant). "stranger" is defined
+/// with no grant at all.
+async fn seeded() -> DelegatingControlPlane {
     let mem = MemoryControlPlane::new(Duration::from_millis(300));
     mem.define_type(widget_type()).await.unwrap();
     mem.define_type(ObjectType::build("Nope", ("main", "nope")).done())
@@ -250,12 +126,16 @@ async fn seeded() -> GatedControlPlane {
         }
     }
 
-    GatedControlPlane {
-        mem,
-        ontology: GatedOntology {
-            widget: widget_type(),
-        },
-    }
+    // A second, narrower `MemoryControlPlane` stands in for the real plane as the
+    // *ontology* override: `mem.grant()` above needed "Nope" to exist to pass its
+    // grant-time type-existence check, but `gated` only ever defines "Widget", so
+    // a read against "Nope" genuinely 404s at read time despite the grant. This
+    // gives up the old `GatedOntology`'s `unreachable!` tripwires on every other
+    // method -- an unexpected ontology call now returns real memory behaviour
+    // (e.g. `NotFound` with different message text) instead of panicking.
+    let gated = MemoryControlPlane::new(Duration::from_millis(300));
+    gated.define_type(widget_type()).await.unwrap();
+    DelegatingControlPlane::new(Arc::new(mem)).with_ontology(Arc::new(gated))
 }
 
 async fn get(uri: &str, subject: &str) -> (StatusCode, String) {

@@ -27,10 +27,12 @@ use control_plane_core::{
 use time::OffsetDateTime;
 
 pub mod acl;
+pub mod doubles;
 pub mod ontology;
 pub mod transforms;
 
 pub use acl::acl_contract;
+pub use doubles::{DelegatingControlPlane, FaultAcl, FaultAuth};
 pub use ontology::ontology_contract;
 pub use transforms::{
     transform_data_trigger_contract, transform_run_commit_success_contract, transforms_contract,

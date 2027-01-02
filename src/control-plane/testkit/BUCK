@@ -1,4 +1,4 @@
-load("//src:loom_rust.bzl", "rust_library")
+load("//src:loom_rust.bzl", "rust_library", "rust_test")
 
 rust_library(
     name = "testkit",
@@ -15,4 +15,20 @@ rust_library(
         "//third-party:uuid",
     ],
     visibility = ["PUBLIC"],
+)
+
+rust_test(
+    name = "doubles",
+    crate = "doubles",
+    srcs = ["tests/doubles.rs"],
+    crate_root = "tests/doubles.rs",
+    edition = "2024",
+    deps = [
+        ":testkit",
+        "//src/control-plane/core:core",
+        "//src/control-plane/memory:memory",
+        "//third-party:serde_json",
+        "//third-party:time",
+        "//third-party:tokio",
+    ],
 )
