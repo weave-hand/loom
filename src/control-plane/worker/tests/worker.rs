@@ -293,6 +293,43 @@ async fn emits_tracing_event_on_contained_panic() {
     );
 }
 
+// An abandoned job is operator-visible work-stoppage, not a transient blip: the
+// flush trigger that enqueued it stays armed, so the table stops auto-flushing
+// until someone acts (#704). It must not share the retry's warn! level.
+#[tokio::test]
+#[traced_test]
+async fn an_abandoned_flush_logs_at_error_level() {
+    let cp = MemoryControlPlane::new(LOCK_TIMEOUT);
+    cp.enqueue(job("flush_table")).await.unwrap();
+
+    let token = CancellationToken::new();
+    let t = token.clone();
+    let worker =
+        Worker::new(cp.clone(), "w1", LOCK_TIMEOUT).with_poll_interval(Duration::from_millis(50));
+    let handle = tokio::spawn(async move {
+        worker
+            .run(&["flush_table".to_string()], t, move |_job| async move {
+                Err(JobFailure::abandon(
+                    "flush: physical schema disagrees: main.widget has 3 columns, write has 4",
+                ))
+            })
+            .await
+    });
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    token.cancel();
+    handle.await.unwrap().unwrap();
+
+    assert!(
+        logs_contain("job abandoned"),
+        "abandoned jobs must log at error!, distinct from the retry path's warn!"
+    );
+    assert!(
+        logs_contain("physical schema disagrees:"),
+        "the refusal detail must be present in the event"
+    );
+}
+
 // A SIGTERM drain must let the IN-FLIGHT job finish and be completed (its lease
 // released), not sever it mid-handler. `Worker::run` claims it observes
 // cancellation only between jobs and while idle; nothing asserted it until now.
