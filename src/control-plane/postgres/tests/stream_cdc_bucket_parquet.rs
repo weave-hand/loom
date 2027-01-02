@@ -1,14 +1,16 @@
-//! #700: the bulk direct-write Parquet path (`land`/`land_cdc` → `land_parquet_stream` →
-//! `allocate_row_framing`) buckets every stream row round-robin (`row_index %
-//! bucket_count`), while the inline path hashes the declared CDC identity
-//! (`iceberg_inline::cdc_bucket`). A CDC key's events therefore scatter across
-//! buckets on the bulk tier, and since `loom_offset` is a PER-BUCKET sequence, the
-//! read/consolidate fold (`partition by <identity> order by loom_offset`) can
-//! return the wrong "current" row.
+//! #700 (fixed on this tree): the bulk direct-write Parquet path (`land`/`land_cdc` →
+//! `land_parquet_stream`) used to bucket every stream row round-robin (`row_index %
+//! bucket_count`) via its own separate framing primitive, while the inline path hashed
+//! the declared CDC identity (`iceberg_inline::cdc_bucket`). A CDC key's events therefore
+//! scattered across buckets on the bulk tier, and since `loom_offset` is a PER-BUCKET
+//! sequence, the read/consolidate fold (`partition by <identity> order by loom_offset`)
+//! could return the wrong "current" row. The fix deleted that separate primitive and
+//! replaced both tiers' call sites with one shared primitive, `iceberg_inline::assign_row_framing`,
+//! so they can no longer drift.
 //!
-//! This file writes ONLY the failing/guard tests that pin the bug and the
-//! behavior that must NOT change — no production code changes. Cases (a), (b),
-//! (e) are expected to FAIL on this tree; (c), (d) are expected to PASS (guards,
+//! This file pins that regression: the tests below are the failing/guard tests that
+//! caught the bug and the behavior that must NOT change — no production code changes.
+//! Cases (a), (b), (e) failed on the pre-fix tree; (c), (d) passed throughout (guards,
 //! not provers — see their doc comments). loom_fixture_test (Postgres).
 
 use std::sync::Arc;
@@ -361,9 +363,11 @@ async fn a_log_table_on_the_parquet_path_is_still_round_robin() {
 /// first `land_cdc` that both declares the `CdcDecl` and passes `columns` that
 /// omit the bucket key (a later land's `checked_arrow_schema`/`align_to_columns`
 /// would refuse the shrunken schema before ever reaching the primitive — see the
-/// plan brief). On this tree, `allocate_row_framing` (the bulk path) never reads
-/// `bucket_key` at all, so the land SUCCEEDS instead of erroring — the fix this
-/// test pins.
+/// plan brief). Before the fix, the bulk path's own (now-deleted) framing primitive
+/// never read `bucket_key` at all, so the land SUCCEEDED instead of erroring; today
+/// the bulk path calls the same `assign_row_framing` primitive the inline tier uses,
+/// which does read `bucket_key`, so this case now errors as it should — the
+/// regression this test pins.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cdc_declare_whose_bucket_key_is_not_in_columns_is_a_loud_error() {
     let fx = PgFixture::shared();
