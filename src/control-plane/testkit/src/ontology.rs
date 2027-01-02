@@ -6,12 +6,11 @@ use control_plane_core::{
 
 use crate::tref;
 
-/// Contract for the `Ontology` read+write surface. Self-seeds via `define_*`
-/// (loom owns the ontology schema), so it needs only an `Ontology` handle.
-pub async fn ontology_contract<O: Ontology>(o: &O) {
-    let tn = |s: &str| TypeName(s.to_string());
+fn tn(s: &str) -> TypeName {
+    TypeName(s.to_string())
+}
 
-    // define + get round-trips with ordered properties and the backing table.
+async fn seed_customer<O: Ontology>(o: &O) -> ObjectType {
     let customer = ObjectType::build("Customer", ("main", "customer"))
         .prop_req("id", "Long")
         .prop_req("email", "EmailAddress")
@@ -21,11 +20,44 @@ pub async fn ontology_contract<O: Ontology>(o: &O) {
     o.define_type(customer.clone())
         .await
         .expect("define Customer");
+    customer
+}
+
+async fn seed_order<O: Ontology>(o: &O) -> ObjectType {
     let order = ObjectType::build("Order", ("main", "orders"))
         .prop_req("total", "Currency")
         .prop("note", "Text")
         .done();
     o.define_type(order.clone()).await.expect("define Order");
+    order
+}
+
+async fn seed_document<O: Ontology>(o: &O) -> ObjectType {
+    let doc = ObjectType::build("Document", ("main", "document"))
+        .prop_req("id", "Long")
+        .prop_req("embedding", "vector(8)")
+        .prop("title", "Text")
+        .identity("id")
+        .done();
+    o.define_type(doc.clone()).await.expect("define Document");
+    doc
+}
+
+/// Contract for the `Ontology` read+write surface. Self-seeds via `define_*`
+/// (loom owns the ontology schema), so it needs only an `Ontology` handle.
+pub async fn ontology_contract<O: Ontology>(o: &O) {
+    types_and_versioning_contract(o).await;
+    constraints_and_derived_contract(o).await;
+    links_contract(o).await;
+    actions_contract(o).await;
+    vector_indexes_contract(o).await;
+    descriptions_contract(o).await;
+}
+
+pub async fn types_and_versioning_contract<O: Ontology>(o: &O) {
+    // define + get round-trips with ordered properties and the backing table.
+    seed_customer(o).await;
+    let order = seed_order(o).await;
 
     assert_eq!(
         o.get_type(&tn("Order")).await.unwrap(),
@@ -102,6 +134,51 @@ pub async fn ontology_contract<O: Ontology>(o: &O) {
         "redefine replaces properties"
     );
 
+    // --- Multi-step action (Order + LineItem, bind on step 1) ---
+    // A two-step action persists ALL steps in the normalized per-step tables and
+    // round-trips unchanged. Step 1 (`Order`) carries a `bind`; step 2 (`LineItem`)
+    // carries its own params + a computed assignment. Both target types must exist.
+    o.define_type(
+        ObjectType::build("Order", ("main", "order"))
+            .prop_req("id", "Long")
+            .prop("status", "String")
+            .done(),
+    )
+    .await
+    .expect("define Order");
+    o.define_type(
+        ObjectType::build("LineItem", ("main", "line_item"))
+            .prop_req("id", "Long")
+            .prop("qty", "Long")
+            .prop("total", "Double")
+            .done(),
+    )
+    .await
+    .expect("define LineItem");
+
+    let place_order = ActionDef::build("placeOrder", "Order", ActionKind::Insert)
+        .param_req("id", "Long")
+        .assign("status", serde_json::json!("open"))
+        .bind("order")
+        .step("LineItem", ActionKind::Insert)
+        .param_req("id", "Long")
+        .param("qty", "Long")
+        .assign_expr("total", "qty * 10")
+        .done();
+    assert_eq!(place_order.steps.len(), 2, "two steps built");
+    o.define_action(place_order.clone())
+        .await
+        .expect("define multi-step action");
+    assert_eq!(
+        o.get_action(&ActionName("placeOrder".into()))
+            .await
+            .unwrap(),
+        place_order,
+        "multi-step action round-trips unchanged (both steps, bind preserved)",
+    );
+}
+
+pub async fn constraints_and_derived_contract<O: Ontology>(o: &O) {
     // --- Model constraints: round-trip + define-time rejection. ---
     let constrained = ObjectType::build("Account", ("main", "account"))
         .add_prop(PropertyDef::new("id", "Long").required().constrained(
@@ -172,6 +249,148 @@ pub async fn ontology_contract<O: Ontology>(o: &O) {
         ),
         "invalid regex is a define-time Validation error"
     );
+
+    // --- Derived properties ---
+    o.define_type(
+        ObjectType::build("Account", ("main", "account"))
+            .prop_req("id", "Long")
+            .derived(DerivedPropertyDef::new(
+                "txnCount",
+                "Long",
+                "transactions",
+                Aggregation::Count,
+            ))
+            .derived(DerivedPropertyDef::new(
+                "balance",
+                "Double",
+                "transactions",
+                Aggregation::Sum("amount".into()),
+            ))
+            .done(),
+    )
+    .await
+    .expect("define Account with derived");
+    let got = o.get_type(&tn("Account")).await.unwrap();
+    assert_eq!(
+        got.derived
+            .iter()
+            .map(|d| d.name.clone())
+            .collect::<Vec<_>>(),
+        vec!["txnCount".to_string(), "balance".to_string()],
+        "derived order preserved"
+    );
+    assert_eq!(got.derived[0].agg, Aggregation::Count);
+    assert_eq!(got.derived[1].agg, Aggregation::Sum("amount".into()));
+    // Redefine with fewer derived -> replaced.
+    o.define_type(
+        ObjectType::build("Account", ("main", "account"))
+            .prop_req("id", "Long")
+            .done(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        o.get_type(&tn("Account")).await.unwrap().derived.is_empty(),
+        "redefine replaces derived"
+    );
+
+    // --- Surface-2: define-time validation of a derived property's aggregate
+    // column against its link's target type (only when the link+target resolve).
+    // Concrete target + link so Surface-2 validation resolves.
+    o.define_type(
+        ObjectType::build("Transaction", ("main", "txn"))
+            .prop("id", "Long")
+            .prop("amount", "Double")
+            .prop("note", "String")
+            .done(),
+    )
+    .await
+    .expect("define Transaction");
+    // define_link requires both endpoints to pre-exist; Account is defined above.
+    o.define_link(LinkDef::fk(
+        "transactions",
+        "Account",
+        "Transaction",
+        Cardinality::Many,
+        "id",
+        "account_id",
+    ))
+    .await
+    .expect("define transactions link");
+
+    // resolvable link + UNDECLARED agg column (`nope` is not a Transaction property)
+    // → Ok. A derived aggregate may read a catalog-only column the type doesn't declare;
+    // best-effort validation SKIPS it (the ingest `bind` seam is the catalog-aware backstop).
+    o.define_type(
+        ObjectType::build("Account", ("main", "account"))
+            .prop("id", "Long")
+            .derived(DerivedPropertyDef::new(
+                "x",
+                "Double",
+                "transactions",
+                Aggregation::Sum("nope".into()),
+            ))
+            .done(),
+    )
+    .await
+    .expect("undeclared agg column is skipped (best-effort)");
+
+    // resolvable link + NON-NUMERIC agg column (note: String) under Sum → Validation.
+    let non_numeric = o
+        .define_type(
+            ObjectType::build("Account", ("main", "account"))
+                .prop("id", "Long")
+                .derived(DerivedPropertyDef::new(
+                    "x",
+                    "String",
+                    "transactions",
+                    Aggregation::Sum("note".into()),
+                ))
+                .done(),
+        )
+        .await;
+    assert!(
+        matches!(
+            non_numeric,
+            Err(control_plane_core::ControlPlaneError::Validation(_))
+        ),
+        "Sum over non-numeric → Validation: {non_numeric:?}"
+    );
+
+    // valid Sum over a numeric column (amount: Double) → Ok.
+    o.define_type(
+        ObjectType::build("Account", ("main", "account"))
+            .prop("id", "Long")
+            .derived(DerivedPropertyDef::new(
+                "balance",
+                "Double",
+                "transactions",
+                Aggregation::Sum("amount".into()),
+            ))
+            .done(),
+    )
+    .await
+    .expect("valid Sum over numeric column");
+
+    // unresolvable link (target link undefined) → Ok (deferred; read path still omits).
+    o.define_type(
+        ObjectType::build("Account", ("main", "account"))
+            .prop("id", "Long")
+            .derived(DerivedPropertyDef::new(
+                "y",
+                "Double",
+                "ghostlink",
+                Aggregation::Sum("whatever".into()),
+            ))
+            .done(),
+    )
+    .await
+    .expect("unresolvable link defers validation");
+}
+
+pub async fn links_contract<O: Ontology>(o: &O) {
+    seed_customer(o).await;
+    seed_order(o).await;
 
     // link between existing types, then read it back.
     let link = LinkDef::fk(
@@ -298,6 +517,106 @@ pub async fn ontology_contract<O: Ontology>(o: &O) {
         Err(control_plane_core::ControlPlaneError::NotFound(_))
     ));
 
+    // --- delete_link: gone from reads, idempotent, re-definable ---
+    // Uses the `customer` link (Order -> Customer) defined above; fetched before
+    // deletion so the exact definition can be re-defined afterwards.
+    let customer_link_def = o
+        .links(&tn("Order"), PageReq::unbounded())
+        .await
+        .expect("links before delete")
+        .items
+        .into_iter()
+        .find(|l| l.name == "customer")
+        .expect("customer link in scope");
+    o.delete_link(&tn("Order"), "customer")
+        .await
+        .expect("delete_link");
+    assert!(
+        !o.links(&tn("Order"), PageReq::unbounded())
+            .await
+            .expect("links after delete")
+            .items
+            .iter()
+            .any(|l| l.name == "customer"),
+        "deleted link no longer listed"
+    );
+    o.delete_link(&tn("Order"), "customer")
+        .await
+        .expect("delete_link is idempotent");
+    o.define_link(customer_link_def.clone())
+        .await
+        .expect("re-define link after delete");
+    assert!(
+        o.links(&tn("Order"), PageReq::unbounded())
+            .await
+            .expect("links after re-define")
+            .items
+            .iter()
+            .any(|l| l.name == "customer"),
+        "re-defined link listed again"
+    );
+
+    // --- referrer guard: a derived property naming a link blocks its deletion ---
+    // (Runs after the delete_link block re-defined `customer`, so it is present here.)
+    let order_ty = o.get_type(&tn("Order")).await.expect("Order exists");
+    let mut order_with_derived = order_ty.clone();
+    // Count: no agg column, so Surface-2 validation is a no-op here.
+    order_with_derived.derived = vec![DerivedPropertyDef::new(
+        "customerCount",
+        "Long",
+        "customer",
+        Aggregation::Count,
+    )];
+    o.define_type(order_with_derived)
+        .await
+        .expect("Order with derived");
+
+    // derived_properties_referencing reports the referrer; [] for an unreferenced link.
+    assert_eq!(
+        o.derived_properties_referencing(&tn("Order"), "customer")
+            .await
+            .unwrap(),
+        vec!["customerCount".to_string()],
+    );
+    assert!(
+        o.derived_properties_referencing(&tn("Order"), "no_such_link")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // delete_link is BLOCKED with Conflict; the link is untouched.
+    let blocked = o.delete_link(&tn("Order"), "customer").await;
+    assert!(
+        matches!(
+            blocked,
+            Err(control_plane_core::ControlPlaneError::Conflict(_))
+        ),
+        "referenced link 409s: {blocked:?}"
+    );
+    assert!(
+        o.links(&tn("Order"), PageReq::unbounded())
+            .await
+            .unwrap()
+            .items
+            .iter()
+            .any(|l| l.name == "customer"),
+        "blocked delete left the link in place",
+    );
+
+    // Redefine Order WITHOUT the derived property → delete now succeeds, idempotent again.
+    o.define_type(order_ty.clone())
+        .await
+        .expect("Order without derived");
+    o.delete_link(&tn("Order"), "customer")
+        .await
+        .expect("delete after derived removed");
+    o.delete_link(&tn("Order"), "customer")
+        .await
+        .expect("idempotent re-delete");
+}
+
+pub async fn actions_contract<O: Ontology>(o: &O) {
     // --- Actions ---
     // The target type must exist (FK in the pg adapter).
     o.define_type(
@@ -474,49 +793,6 @@ pub async fn ontology_contract<O: Ontology>(o: &O) {
         "redefine clears binds"
     );
 
-    // --- Multi-step action (Order + LineItem, bind on step 1) ---
-    // A two-step action persists ALL steps in the normalized per-step tables and
-    // round-trips unchanged. Step 1 (`Order`) carries a `bind`; step 2 (`LineItem`)
-    // carries its own params + a computed assignment. Both target types must exist.
-    o.define_type(
-        ObjectType::build("Order", ("main", "order"))
-            .prop_req("id", "Long")
-            .prop("status", "String")
-            .done(),
-    )
-    .await
-    .expect("define Order");
-    o.define_type(
-        ObjectType::build("LineItem", ("main", "line_item"))
-            .prop_req("id", "Long")
-            .prop("qty", "Long")
-            .prop("total", "Double")
-            .done(),
-    )
-    .await
-    .expect("define LineItem");
-
-    let place_order = ActionDef::build("placeOrder", "Order", ActionKind::Insert)
-        .param_req("id", "Long")
-        .assign("status", serde_json::json!("open"))
-        .bind("order")
-        .step("LineItem", ActionKind::Insert)
-        .param_req("id", "Long")
-        .param("qty", "Long")
-        .assign_expr("total", "qty * 10")
-        .done();
-    assert_eq!(place_order.steps.len(), 2, "two steps built");
-    o.define_action(place_order.clone())
-        .await
-        .expect("define multi-step action");
-    assert_eq!(
-        o.get_action(&ActionName("placeOrder".into()))
-            .await
-            .unwrap(),
-        place_order,
-        "multi-step action round-trips unchanged (both steps, bind preserved)",
-    );
-
     // --- Action downstream round-trip (slice 4) ---
     // An action WITH downstream templates round-trips unchanged on both adapters
     // (memory + postgres). `Gadget` is already seeded above with an `id` property,
@@ -569,151 +845,44 @@ pub async fn ontology_contract<O: Ontology>(o: &O) {
         "action without downstream returns empty downstream (back-compat)"
     );
 
-    // --- Derived properties ---
-    o.define_type(
-        ObjectType::build("Account", ("main", "account"))
-            .prop_req("id", "Long")
-            .derived(DerivedPropertyDef::new(
-                "txnCount",
-                "Long",
-                "transactions",
-                Aggregation::Count,
-            ))
-            .derived(DerivedPropertyDef::new(
-                "balance",
-                "Double",
-                "transactions",
-                Aggregation::Sum("amount".into()),
-            ))
-            .done(),
-    )
-    .await
-    .expect("define Account with derived");
-    let got = o.get_type(&tn("Account")).await.unwrap();
-    assert_eq!(
-        got.derived
+    // --- delete_action: gone from get + list, idempotent, re-definable ---
+    let create_widget_again = o
+        .get_action(&ActionName("createWidget".into()))
+        .await
+        .expect("fetch action before delete");
+    o.delete_action(&ActionName("createWidget".into()))
+        .await
+        .expect("delete_action");
+    assert!(matches!(
+        o.get_action(&ActionName("createWidget".into())).await,
+        Err(ControlPlaneError::NotFound(_))
+    ));
+    assert!(
+        !o.list_actions(PageReq::unbounded())
+            .await
+            .expect("list after delete")
+            .items
             .iter()
-            .map(|d| d.name.clone())
-            .collect::<Vec<_>>(),
-        vec!["txnCount".to_string(), "balance".to_string()],
-        "derived order preserved"
+            .any(|a| a.name.0 == "createWidget"),
+        "deleted action not listed"
     );
-    assert_eq!(got.derived[0].agg, Aggregation::Count);
-    assert_eq!(got.derived[1].agg, Aggregation::Sum("amount".into()));
-    // Redefine with fewer derived -> replaced.
-    o.define_type(
-        ObjectType::build("Account", ("main", "account"))
-            .prop_req("id", "Long")
-            .done(),
-    )
-    .await
-    .unwrap();
+    o.delete_action(&ActionName("createWidget".into()))
+        .await
+        .expect("delete_action is idempotent");
+    o.define_action(create_widget_again)
+        .await
+        .expect("re-define action after delete");
     assert!(
-        o.get_type(&tn("Account")).await.unwrap().derived.is_empty(),
-        "redefine replaces derived"
+        o.get_action(&ActionName("createWidget".into()))
+            .await
+            .is_ok(),
+        "re-defined action readable"
     );
+}
 
-    // --- Surface-2: define-time validation of a derived property's aggregate
-    // column against its link's target type (only when the link+target resolve).
-    // Concrete target + link so Surface-2 validation resolves.
-    o.define_type(
-        ObjectType::build("Transaction", ("main", "txn"))
-            .prop("id", "Long")
-            .prop("amount", "Double")
-            .prop("note", "String")
-            .done(),
-    )
-    .await
-    .expect("define Transaction");
-    // define_link requires both endpoints to pre-exist; Account is defined above.
-    o.define_link(LinkDef::fk(
-        "transactions",
-        "Account",
-        "Transaction",
-        Cardinality::Many,
-        "id",
-        "account_id",
-    ))
-    .await
-    .expect("define transactions link");
-
-    // resolvable link + UNDECLARED agg column (`nope` is not a Transaction property)
-    // → Ok. A derived aggregate may read a catalog-only column the type doesn't declare;
-    // best-effort validation SKIPS it (the ingest `bind` seam is the catalog-aware backstop).
-    o.define_type(
-        ObjectType::build("Account", ("main", "account"))
-            .prop("id", "Long")
-            .derived(DerivedPropertyDef::new(
-                "x",
-                "Double",
-                "transactions",
-                Aggregation::Sum("nope".into()),
-            ))
-            .done(),
-    )
-    .await
-    .expect("undeclared agg column is skipped (best-effort)");
-
-    // resolvable link + NON-NUMERIC agg column (note: String) under Sum → Validation.
-    let non_numeric = o
-        .define_type(
-            ObjectType::build("Account", ("main", "account"))
-                .prop("id", "Long")
-                .derived(DerivedPropertyDef::new(
-                    "x",
-                    "String",
-                    "transactions",
-                    Aggregation::Sum("note".into()),
-                ))
-                .done(),
-        )
-        .await;
-    assert!(
-        matches!(
-            non_numeric,
-            Err(control_plane_core::ControlPlaneError::Validation(_))
-        ),
-        "Sum over non-numeric → Validation: {non_numeric:?}"
-    );
-
-    // valid Sum over a numeric column (amount: Double) → Ok.
-    o.define_type(
-        ObjectType::build("Account", ("main", "account"))
-            .prop("id", "Long")
-            .derived(DerivedPropertyDef::new(
-                "balance",
-                "Double",
-                "transactions",
-                Aggregation::Sum("amount".into()),
-            ))
-            .done(),
-    )
-    .await
-    .expect("valid Sum over numeric column");
-
-    // unresolvable link (target link undefined) → Ok (deferred; read path still omits).
-    o.define_type(
-        ObjectType::build("Account", ("main", "account"))
-            .prop("id", "Long")
-            .derived(DerivedPropertyDef::new(
-                "y",
-                "Double",
-                "ghostlink",
-                Aggregation::Sum("whatever".into()),
-            ))
-            .done(),
-    )
-    .await
-    .expect("unresolvable link defers validation");
-
+pub async fn vector_indexes_contract<O: Ontology>(o: &O) {
     // --- vector index declarations -------------------------------------------
-    let doc = ObjectType::build("Document", ("main", "document"))
-        .prop_req("id", "Long")
-        .prop_req("embedding", "vector(8)")
-        .prop("title", "Text")
-        .identity("id")
-        .done();
-    o.define_type(doc.clone()).await.expect("define Document");
+    seed_document(o).await;
 
     let by_sim = VectorIndexDef::new(
         "by_sim",
@@ -811,138 +980,11 @@ pub async fn ontology_contract<O: Ontology>(o: &O) {
         ),
         "unknown type is NotFound, not Validation"
     );
+}
 
-    // --- delete_link: gone from reads, idempotent, re-definable ---
-    // Uses the `customer` link (Order -> Customer) defined above; fetched before
-    // deletion so the exact definition can be re-defined afterwards.
-    let customer_link_def = o
-        .links(&tn("Order"), PageReq::unbounded())
-        .await
-        .expect("links before delete")
-        .items
-        .into_iter()
-        .find(|l| l.name == "customer")
-        .expect("customer link in scope");
-    o.delete_link(&tn("Order"), "customer")
-        .await
-        .expect("delete_link");
-    assert!(
-        !o.links(&tn("Order"), PageReq::unbounded())
-            .await
-            .expect("links after delete")
-            .items
-            .iter()
-            .any(|l| l.name == "customer"),
-        "deleted link no longer listed"
-    );
-    o.delete_link(&tn("Order"), "customer")
-        .await
-        .expect("delete_link is idempotent");
-    o.define_link(customer_link_def.clone())
-        .await
-        .expect("re-define link after delete");
-    assert!(
-        o.links(&tn("Order"), PageReq::unbounded())
-            .await
-            .expect("links after re-define")
-            .items
-            .iter()
-            .any(|l| l.name == "customer"),
-        "re-defined link listed again"
-    );
-
-    // --- referrer guard: a derived property naming a link blocks its deletion ---
-    // (Runs after the delete_link block re-defined `customer`, so it is present here.)
-    let order_ty = o.get_type(&tn("Order")).await.expect("Order exists");
-    let mut order_with_derived = order_ty.clone();
-    // Count: no agg column, so Surface-2 validation is a no-op here.
-    order_with_derived.derived = vec![DerivedPropertyDef::new(
-        "customerCount",
-        "Long",
-        "customer",
-        Aggregation::Count,
-    )];
-    o.define_type(order_with_derived)
-        .await
-        .expect("Order with derived");
-
-    // derived_properties_referencing reports the referrer; [] for an unreferenced link.
-    assert_eq!(
-        o.derived_properties_referencing(&tn("Order"), "customer")
-            .await
-            .unwrap(),
-        vec!["customerCount".to_string()],
-    );
-    assert!(
-        o.derived_properties_referencing(&tn("Order"), "no_such_link")
-            .await
-            .unwrap()
-            .is_empty()
-    );
-
-    // delete_link is BLOCKED with Conflict; the link is untouched.
-    let blocked = o.delete_link(&tn("Order"), "customer").await;
-    assert!(
-        matches!(
-            blocked,
-            Err(control_plane_core::ControlPlaneError::Conflict(_))
-        ),
-        "referenced link 409s: {blocked:?}"
-    );
-    assert!(
-        o.links(&tn("Order"), PageReq::unbounded())
-            .await
-            .unwrap()
-            .items
-            .iter()
-            .any(|l| l.name == "customer"),
-        "blocked delete left the link in place",
-    );
-
-    // Redefine Order WITHOUT the derived property → delete now succeeds, idempotent again.
-    o.define_type(order_ty.clone())
-        .await
-        .expect("Order without derived");
-    o.delete_link(&tn("Order"), "customer")
-        .await
-        .expect("delete after derived removed");
-    o.delete_link(&tn("Order"), "customer")
-        .await
-        .expect("idempotent re-delete");
-
-    // --- delete_action: gone from get + list, idempotent, re-definable ---
-    let create_widget_again = o
-        .get_action(&ActionName("createWidget".into()))
-        .await
-        .expect("fetch action before delete");
-    o.delete_action(&ActionName("createWidget".into()))
-        .await
-        .expect("delete_action");
-    assert!(matches!(
-        o.get_action(&ActionName("createWidget".into())).await,
-        Err(ControlPlaneError::NotFound(_))
-    ));
-    assert!(
-        !o.list_actions(PageReq::unbounded())
-            .await
-            .expect("list after delete")
-            .items
-            .iter()
-            .any(|a| a.name.0 == "createWidget"),
-        "deleted action not listed"
-    );
-    o.delete_action(&ActionName("createWidget".into()))
-        .await
-        .expect("delete_action is idempotent");
-    o.define_action(create_widget_again)
-        .await
-        .expect("re-define action after delete");
-    assert!(
-        o.get_action(&ActionName("createWidget".into()))
-            .await
-            .is_ok(),
-        "re-defined action readable"
-    );
+pub async fn descriptions_contract<O: Ontology>(o: &O) {
+    seed_order(o).await;
+    seed_document(o).await;
 
     // --- descriptions: round-trip on all 7 declarable entities, undescribed
     // siblings stay None, and redefining without a description clears it. ---
