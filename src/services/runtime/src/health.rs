@@ -139,9 +139,9 @@ impl ReadyCheck for ShutdownReadyCheck {
     async fn check(&self) -> Result<(), String> {
         // Deliberately no `tracing::warn!` here, unlike `PgReadyCheck`: this
         // fires on EVERY `/readyz` poll of a terminating pod for the whole
-        // pre-drain delay window, and the drain itself already logs once when
-        // the signal arrives — duplicating that per-poll would flood the log
-        // for no new information.
+        // pre-drain delay window, and `Shutdown::driven_by`'s background watch
+        // task already logs once, at INFO, when the signal itself arrives —
+        // duplicating that per-poll would flood the log for no new information.
         if self.sd.is_signalled() {
             Err("shutting down".to_owned())
         } else {

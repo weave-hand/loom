@@ -268,21 +268,33 @@ What draining means is per-service:
 exposes three moments off the one signal: `signalled()` resolves the instant
 SIGINT/SIGTERM lands; `draining()` resolves `LOOM_SHUTDOWN_DELAY_MS` later;
 `drain_deadline()` resolves `LOOM_SHUTDOWN_DELAY_MS + LOOM_SHUTDOWN_TIMEOUT_MS`
-after that. ingest and query-api flip `/readyz`'s `shutdown` dependency (see
+after the signal. ingest and query-api flip `/readyz`'s `shutdown` dependency (see
 *Health probes* below) at `signalled()` — the earliest honest moment — but
 keep the axum listener open, still accepting connections and still answering
 that 503, until `draining()`; only then does axum stop accepting, and the
 drain bound that `run_bounded` enforces is gated on `drain_deadline()`, not on
 the signal directly, so the pre-drain wait does not eat into the drain
-budget. **A 503 alone does not make this safe to skip:** Kubernetes removes a
+budget. What the window buys is the **probe surface** staying answerable —
+`/readyz` keeps reporting honestly and ingest's own requests keep being
+served — not full service: the engine sidecar takes no delay of its own (see
+below), so a query-api pod in its delay window answers probes and anything
+not engine-backed, but its engine-backed reads fail for that whole window,
+because the engine stops accepting connections the instant it is signalled.
+That is not a regression from this branch — before it, those same requests
+failed with connection-refused once query-api's own listener was already
+gone — and it does not undermine the probe-honesty goal, which is about
+`/readyz`, not about every route. **A 503 alone does not make this safe to skip:** Kubernetes removes a
 Terminating pod from its Service's ready endpoints the moment it sets
 `deletionTimestamp`, independently of what the readiness probe reports, and
 kube-proxy/the gateway lag behind that removal by some interval of their own;
 separately, the kubelet's own probe cadence (`periodSeconds: 10`, default
-`failureThreshold: 3`) cannot register three consecutive failures — the usual
-way a probe flip reaches kube-proxy — inside a 30 s termination grace period
-in the first place. The delay exists to cover routing lag behind an
-already-independent removal, not to buy the probe time to fire.
+`failureThreshold: 3`) cannot **reliably** register three consecutive
+failures — the usual way a probe flip reaches kube-proxy — inside a 30 s
+termination grace period in time (three failures at a 10 s cadence plus up to
+one period of phase offset can land as late as 20-30 s in) — and even when it
+does, the EndpointSlice write and kube-proxy reprogramming follow after that.
+The delay exists to cover routing lag
+behind an already-independent removal, not to buy the probe time to fire.
 
 | Variable | Applies to | Default | Purpose |
 | --- | --- | --- | --- |
@@ -290,13 +302,21 @@ already-independent removal, not to buy the probe time to fire.
 | `LOOM_SHUTDOWN_TIMEOUT_MS` | the four service binaries (ingest, query-api, worker, engine) only | `20000` | Bounds how long a signalled process waits for its drain to finish before exiting anyway, measured from the **end of the pre-drain delay** (signal + delay + this bound) rather than from the signal itself; on worker/engine, which take no delay, the two are the same instant. When it fires, the process logs at ERROR (`graceful shutdown timed out; exiting with work still in flight`, now naming both `delay_ms` and `timeout_ms`) and exits cleanly; a severed job's lease lapses and reclaim re-runs it. |
 
 **worker, engine, and the standalone `loom` composite take no pre-drain
-delay.** Nothing routes HTTP traffic to any of them on readiness — the
-worker's and the engine sidecar's own `/readyz` (served on the admin
-listener) answers only whether the process has finished binding and started
-serving, never a dependency probe, so there is no routing-lag window to
-cover — and standalone's own drain is deliberately unbounded, for the same
-reason as below. The **standalone `loom` binary nonetheless reads and
-validates `LOOM_SHUTDOWN_DELAY_MS`** — a malformed value still fails its
+delay** — for two different reasons. Nothing routes HTTP traffic to worker
+or the engine sidecar on readiness: the worker's and the engine sidecar's own
+`/readyz` (served on the admin listener) answers only whether the process has
+finished binding and started serving, never a dependency probe, so there is
+no routing-lag window to cover. Standalone is different: it *does* serve the
+real ingest and query-api routers (it is the all-in-one binary), so the same
+"nothing routes to it" reasoning does not apply — its drain is instead
+deliberately unbounded, which makes a pre-drain delay moot before routing lag
+even enters into it. Standalone also registers **no shutdown readiness check
+at all**: `spawn_ingest` passes an empty checks `Vec::new()`
+and `spawn_query_api` passes only `vec![pg_ready_check(...)]` — no
+`shutdown_ready_check` in either (`src/services/standalone/src/lib.rs`) — so
+its `/readyz` stays a plain 200 through an entire drain. #709 is deliberately
+unfixed for the composite. The **standalone `loom` binary nonetheless reads
+and validates `LOOM_SHUTDOWN_DELAY_MS`** — a malformed value still fails its
 startup — the same treatment it already gives `LOOM_SHUTDOWN_TIMEOUT_MS`: it
 drains its own `JoinSet` and stops the embedded Postgres on shutdown, and
 cutting that drain short would skip stopping the embedded Postgres, orphaning

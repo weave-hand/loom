@@ -29,8 +29,12 @@ use tokio::time::sleep;
 /// Pre-drain delay: how long the listener is held open past the signal.
 const DELAY: Duration = Duration::from_millis(400);
 /// The `/slow` handler's sleep: long enough that the signal lands mid-request
-/// and that the drain-bound (30s) never comes into play in this test.
-const SLOW: Duration = Duration::from_millis(900);
+/// and that the drain-bound (30s) never comes into play in this test. Kept
+/// well clear of the pre-drain window's close (signal + `DELAY` ≈ 450ms) so
+/// `assert_serve_still_draining`'s check — which lands at ≈550ms — has a real
+/// margin against `/slow` resolving out from under it under scheduler
+/// contention, rather than the ~350ms margin a tighter value would leave.
+const SLOW: Duration = Duration::from_millis(1800);
 
 #[tokio::test]
 async fn readyz_answers_503_through_the_delay_then_refuses() {
@@ -92,19 +96,19 @@ async fn readyz_answers_503_through_the_delay_then_refuses() {
     assert_probes_mid_drain(addr).await;
 
     // From t≈100ms, sleep the full DELAY again, landing at t≈500ms — ~50ms
-    // past the t≈450ms window close, with ~400ms still left before `/slow`
-    // answers at t≈900ms. Deliberately not sleeping to land at exactly
-    // t≈450ms: axum only drops the listener when its accept `select!` next
-    // polls, so a wake-up at the exact boundary is a coin flip between
-    // "already dropped" and "not yet" — landing 50ms past it removes that
-    // race (a timer-wheel deadline separation, serviced in order, not a
-    // margin that contention could erode) while still leaving ~400ms before
-    // `/slow` would otherwise resolve and confound the ordering assertion
-    // below.
+    // past the t≈450ms window close, with well over a second still left
+    // before `/slow` answers at t≈1800ms. Deliberately not sleeping to land
+    // at exactly t≈450ms: axum only drops the listener when its accept
+    // `select!` next polls, so a wake-up at the exact boundary is a coin flip
+    // between "already dropped" and "not yet" — landing 50ms past it removes
+    // that race (a timer-wheel deadline separation, serviced in order, not a
+    // margin that contention could erode) while still leaving a wide margin
+    // before `/slow` would otherwise resolve and confound the ordering
+    // assertion below.
     sleep(DELAY).await;
     assert_fresh_dial_refused(addr).await;
 
-    // Still well inside `/slow`'s 900ms sleep (we're at t≈500ms): if `serve`
+    // Still well inside `/slow`'s 1800ms sleep (we're at t≈500ms): if `serve`
     // had already returned, that would mean the drain did not wait for the
     // in-flight request, which the ordering assertion below would then be
     // unable to distinguish from a correct-but-coincidentally-late response.

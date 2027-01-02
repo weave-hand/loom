@@ -65,9 +65,10 @@ spec:
             {{- include "loom.observabilityEnv" . | nindent 12 }}
             # Pre-drain delay: see values.yaml's `shutdown` block. query-api is a
             # routed HTTP service, so its listener keeps accepting (answering an
-            # honest /readyz 503) across the removal-from-endpoints lag.
+            # honest /readyz 503) for a short lag behind its removal from ready
+            # endpoints, while kube-proxy/the gateway catch up.
             - name: LOOM_SHUTDOWN_DELAY_MS
-              value: {{ .Values.shutdown.delayMs | quote }}
+              value: {{ .Values.shutdown.delayMs | int64 | quote }}
             {{- include "loom.shutdownEnv" . | nindent 12 }}
           {{- include "loom.startupProbe" (dict "path" "/livez" "port" "http" "failureThreshold" .Values.startupProbe.failureThreshold) | nindent 10 }}
           # /readyz round-trips query-api's two readiness dependencies — the

@@ -456,8 +456,11 @@ assert_grace qapi_deploy query-api
 assert_grace worker_deploy worker
 
 echo "== graceful shutdown: an over-long delay+bound is caught at render time =="
-if helm template loom "$CHART" --set shutdown.delayMs=20000 >/dev/null 2>&1; then
-  fail "delayMs + timeoutMs exceeding the grace period should fail rendering"
-fi
+# Capture stderr rather than discarding it: an exit-status-only check would be
+# satisfied by ANY render failure, not specifically the shutdown guard's — pin
+# it to the guard's own message.
+RENDER_ERR="$(helm template loom "$CHART" --set shutdown.delayMs=20000 2>&1 >/dev/null)" \
+  && fail "delayMs + timeoutMs exceeding the grace period should fail rendering"
+echo "$RENDER_ERR" | has 'must not meet or exceed'
 
 echo "ALL ASSERTIONS PASSED"

@@ -165,3 +165,37 @@ async fn is_signalled_reports_the_signal_not_the_delay() {
     sd.signalled().await;
     assert!(sd.is_signalled(), "is_signalled must flip at the signal");
 }
+
+// Without this, a draining pod emits no record of having received SIGTERM at
+// all (the only other two log lines in this module are the handler-registration
+// failure and the drain-timeout, neither of which fires on a normal drain).
+// `#[traced_test]` names the captured span after this fn, so assert on the
+// MESSAGE/FIELD content, not the fn name — same gotcha as the test above.
+#[tokio::test]
+#[traced_test]
+async fn driven_by_logs_once_when_the_signal_arrives_with_the_delay_and_bound() {
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let sd = Shutdown::driven_by(async move { drop(rx.await) }, BOUND).with_delay(DELAY);
+    tx.send(()).unwrap();
+
+    tokio::time::timeout(Duration::from_secs(5), sd.signalled())
+        .await
+        .expect("signalled() never resolved");
+    // The background task logs right after `signal.await`, which races the
+    // token cancellation `signalled()` awaits on the very same line — give it
+    // a moment to actually emit before asserting.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    assert!(
+        logs_contain("shutdown signalled"),
+        "driven_by must log once when the signal arrives"
+    );
+    assert!(
+        logs_contain(&format!("delay_ms={}", DELAY.as_millis())),
+        "the logged event must carry the configured delay"
+    );
+    assert!(
+        logs_contain(&format!("timeout_ms={}", BOUND.as_millis())),
+        "the logged event must carry the configured bound"
+    );
+}
