@@ -30,7 +30,9 @@ pub use openapi::{
 };
 
 mod health;
-pub use health::{READY_CHECK_TIMEOUT, ReadyCheck, health_routes, pg_ready_check};
+pub use health::{
+    READY_CHECK_TIMEOUT, ReadyCheck, health_routes, pg_ready_check, shutdown_ready_check,
+};
 mod http_metrics;
 pub use http_metrics::{UNMATCHED_ROUTE, with_http_metrics};
 
@@ -61,7 +63,8 @@ pub use loom_config::{
 // `worker-bin` can share these without pulling the control plane into its closure.
 // Re-exported here so binaries that already depend on service_runtime keep one import.
 pub use loom_lifecycle::{
-    DEFAULT_SHUTDOWN_TIMEOUT_MS, Shutdown, run_bounded, shutdown_signal, shutdown_timeout,
+    DEFAULT_SHUTDOWN_DELAY_MS, DEFAULT_SHUTDOWN_TIMEOUT_MS, Shutdown, run_bounded, shutdown_delay,
+    shutdown_signal, shutdown_timeout,
 };
 
 // Logging + the optional OTLP metrics pipeline live in the leaf

@@ -112,6 +112,54 @@ pub fn pg_ready_check(pool: sqlx::PgPool) -> Arc<dyn ReadyCheck> {
     Arc::new(PgReadyCheck { pool })
 }
 
+/// Readiness flip on process shutdown: fails from the instant
+/// [`loom_lifecycle::Shutdown::signalled`] resolves.
+///
+/// This is expressed as an ordinary [`ReadyCheck`] rather than a branch inside
+/// `readyz` so `health_routes`, the 503 status and the `failed:[{dependency,error}]`
+/// body shape all stay unchanged — the router has no idea this check is any
+/// different from `postgres`. Register it **first** in the checks vector so
+/// `shutdown` leads the `failed` list, matching the fact that it is the very
+/// first dependency to go unready on SIGTERM.
+///
+/// Must NOT be registered on the admin listener's `/readyz`
+/// ([`loom_lifecycle::admin_router`]) — that listener serves the worker and
+/// engine, and nothing routes HTTP traffic on their readiness, so wiring a
+/// shutdown flip there would add ceremony with no consumer.
+struct ShutdownReadyCheck {
+    sd: loom_lifecycle::Shutdown,
+}
+
+#[async_trait::async_trait]
+impl ReadyCheck for ShutdownReadyCheck {
+    fn name(&self) -> &'static str {
+        "shutdown"
+    }
+
+    async fn check(&self) -> Result<(), String> {
+        // Deliberately no `tracing::warn!` here, unlike `PgReadyCheck`: this
+        // fires on EVERY `/readyz` poll of a terminating pod for the whole
+        // pre-drain delay window, and the drain itself already logs once when
+        // the signal arrives — duplicating that per-poll would flood the log
+        // for no new information.
+        if self.sd.is_signalled() {
+            Err("shutting down".to_owned())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// A [`ReadyCheck`] that fails with dependency `shutdown` once `sd` has seen
+/// SIGINT/SIGTERM, so `/readyz` turns 503 the instant shutdown is signalled —
+/// the earliest honest moment to tell kube-proxy and the gateway to stop
+/// routing here, while the process itself keeps serving for the pre-drain
+/// delay (see [`loom_lifecycle::Shutdown::draining`]).
+#[must_use = "the check must be registered with health_routes to have any effect"]
+pub fn shutdown_ready_check(sd: &loom_lifecycle::Shutdown) -> Arc<dyn ReadyCheck> {
+    Arc::new(ShutdownReadyCheck { sd: sd.clone() })
+}
+
 type Checks = Arc<Vec<Arc<dyn ReadyCheck>>>;
 
 /// The unauthenticated probe router: `GET /livez` + `GET /readyz`.
