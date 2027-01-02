@@ -60,6 +60,7 @@ loom_fixture_test(
     deps = [
         ":e2e-support",
         "//third-party:fantoccini",
+        "//third-party:reqwest",
         "//third-party:tokio",
         "//src/control-plane/postgres:postgres",
     ],

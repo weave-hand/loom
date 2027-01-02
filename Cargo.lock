@@ -3742,6 +3742,7 @@ version = "0.0.0"
 dependencies = [
  "axum 0.7.9",
  "fantoccini",
+ "reqwest",
  "serde_json",
  "tempfile",
  "tokio",

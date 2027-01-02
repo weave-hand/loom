@@ -100,5 +100,24 @@ async fn login_flow() {
         "a session token should be stored on success, got {tok:?}"
     );
 
+    // 4. A path the router does not serve is an honest 404 even with the UI
+    //    bundle mounted (#710) — the SPA fallback used to answer 200+index.html
+    //    here, which made any route regression (notably the un-gated /livez and
+    //    /readyz probes) pass vacuously.
+    let res = reqwest::Client::new()
+        .get(format!("{}/objects/nope/extra", backend.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        res.status(),
+        reqwest::StatusCode::NOT_FOUND,
+        "unknown path must 404 with LOOM_UI_DIR set"
+    );
+    assert!(
+        res.text().await.unwrap().is_empty(),
+        "the 404 must not carry the UI bundle"
+    );
+
     c.clone().close().await.unwrap();
 }
