@@ -277,7 +277,7 @@ the signal directly, so the pre-drain wait does not eat into the drain
 budget. **A 503 alone does not make this safe to skip:** Kubernetes removes a
 Terminating pod from its Service's ready endpoints the moment it sets
 `deletionTimestamp`, independently of what the readiness probe reports, and
-kube-proxy/the gateway lag that removal by some interval of their own;
+kube-proxy/the gateway lag behind that removal by some interval of their own;
 separately, the kubelet's own probe cadence (`periodSeconds: 10`, default
 `failureThreshold: 3`) cannot register three consecutive failures — the usual
 way a probe flip reaches kube-proxy — inside a 30 s termination grace period
