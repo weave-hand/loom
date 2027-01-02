@@ -239,6 +239,47 @@ cross-crate equivalence test asserts the two entry points return identical
 `ColumnStat`s for the same buffer, and `parquet_stats` is now the single file a future
 parquet major bump has to touch.
 
+A commit can lose a race against a concurrent `DROP`/recreate of its own target
+table (#701): a write that resolved `table` before the drop, and is still retrying
+when the recreate lands, would otherwise project its files under the wrong
+incarnation with no error. Iceberg's own commit cannot catch this on its own —
+`fast_append` does emit a `TableRequirement::UuidMatch`, and `TableCommit::apply`
+does check it, but `Transaction::do_commit` reloads the table and rebases its base
+onto the reload *before* generating requirements, so the requirement is derived
+from the recreated table and passes. The fix is a witness pinned outside every
+retry loop: `CommitExtras::expect_table` carries an optional `TableWitness`
+(`metadata_uuid`, the Iceberg metadata UUID the write first loaded; `mirror_table_id`,
+the `iceberg_mirror.table.table_id` a stream write already staged offset allocation
+under). `stage_commit` compares `metadata_uuid` against the freshly-reloaded table
+*before* `commit.apply`, so a lost write stages no metadata and touches no object
+storage beyond the load it already did; `commit_mirror_in_tx` compares
+`mirror_table_id` against the id `write_mirror`'s `ensure_table` just re-resolved by
+name — necessarily *after* the projection, which is safe only because every caller
+rolls the commit tx back on a non-conflict error. Either refusal is a terminal
+`iceberg::ErrorKind::PreconditionFailed` naming `TABLE_IDENTITY_LOST_PREFIX`
+("table identity lost:"), deliberately never `.with_retryable(true)`: every retry
+loop above this point — iceberg's own `Transaction::do_commit`, `iceberg_writer`'s
+`commit_append_with_retry`, the stream path's own attempt loop, and the queue
+worker's `RetryPolicy` — reloads the table before re-staging, so a retryable
+refusal would just rebase onto the recreated table and commit the very write
+being refused. `commit_error` maps it to a typed `Conflict`, normalizing the
+message to start at the prefix (the vendored `iceberg::Error`'s `Display` would
+otherwise prepend its internal `ErrorKind` name); ingest's `IngestError::into_api`
+renders a `Conflict` as a **400 echoing the message verbatim**, so that normalization
+is load-bearing, not cosmetic.
+
+`append_batches_with_extras` and `append_batches_on_tx` default the witness from
+the `&Table` they are handed — `.or_else`, so a caller that already pinned one is
+never clobbered — which covers every ordinary commit. `land_parquet_stream` cannot
+rely on that default: it owns its own attempt loop and reloads the table each
+retry, so it pins `metadata_uuid` from a binding taken *before* the loop starts, and
+passes `mirror_table_id` explicitly once its first attempt has allocated an offset
+run. There is **no drop-side change**: `mark_dropped`'s deliberate MV-floor bypass
+(`EndCapIntent::Destroying`, logged as `"catalog drop"`) is untouched — an operator
+drop still end-caps the mirror unconditionally, whether or not a racing write is
+in flight; the witness is what makes that race a clean refusal instead of silent
+corruption.
+
 ## Catalog views
 
 A **view** is a first-class virtual dataset — a named row/column subset of one
@@ -739,3 +780,21 @@ lives entirely in the service layer.
 - `#fut-multi-tenancy` — tenant_id partitioning
 - `#fut-wider-tx-composition` — wider `Tx` composition
 - `#fut-metrics-crate` — metrics counters and histograms
+- `#fut-mirror-only-commit-witness` — the mirror-only commit paths
+  (`land_additive`, `write_steps`, `IcebergTx::commit` for `CommitTransform`/
+  compaction, `overwrite_truncate`) carry no pointer CAS and no `TableWitness`;
+  they need a mirror-row generation lock of their own, a prerequisite of a
+  future drop-dataset feature.
+- `#fut-drop-no-recreate-window` — the witness only catches a drop-then-*recreate*
+  under the same name. A land that resolved its `table_id` before a drop with
+  **no** recreate can still write rows under an end-capped id — inferred from the
+  commit shape, not traced with a reproducing test.
+- `#fut-inline-only-table-drop` — a table with a mirror row but no Iceberg pointer
+  (inline-only) cannot be dropped at all; `#701`'s fix is pointer-keyed and has
+  nothing to say about that case.
+- `#fut-flush-witness-attempt-zero` — the flush loop (`iceberg_flush.rs`,
+  untouched here — a sibling worker owns it on #703) reloads its tables inside
+  its own retry loop, so the uuid half of the witness re-pins every attempt and
+  only guards attempt 0; `append_batches_on_tx`'s default sets
+  `mirror_table_id: None`, so the mirror half is a no-op for flush regardless of
+  attempt.
