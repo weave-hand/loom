@@ -165,7 +165,7 @@ attribution and libtest parallelism at zero slot cost. `testkit` now also
 ships shared test *doubles* — `DelegatingControlPlane` (an `Arc<dyn
 ControlPlane>` inner plus one optional override per concern, `begin()`
 always delegating to inner) and the factory-driven `FaultAcl`/`FaultAuth` —
-which retired five hand-rolled doubles: `FaultAcl`/`FaultAclCp`/`FaultAuth`
+which retired six hand-rolled doubles: `FaultAcl`/`FaultAclCp`/`FaultAuth`
 and `GatedControlPlane` (runtime's `fail_closed_logging` and query-api's
 `subscribe_http`) onto the kit, and `GatedOntology`/`MissingType` onto a
 second, narrowly-seeded `MemoryControlPlane`; the cost is the loss of the
