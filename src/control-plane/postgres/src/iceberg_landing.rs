@@ -1083,7 +1083,7 @@ async fn land_parquet(
 /// offsets into the written Parquet so the offset allocation commits **iff** the
 /// snapshot commits. The whole attempt — allocate offsets, stamp, write Parquet,
 /// CAS-commit — rides ONE Postgres transaction (via
-/// [`crate::iceberg_writer::append_batches_on_tx`], Task 4's caller-tx commit), so a
+/// [`crate::iceberg_writer::append_batches_on_tx`], the caller-tx commit), so a
 /// rolled-back attempt frees the offset run and orphans the Parquet, and a retry
 /// re-allocates + re-writes fresh files.
 ///

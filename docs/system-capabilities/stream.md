@@ -187,7 +187,7 @@ validated before any row is written:
   the only case either guard is built to see — there is no interleaving that slips an
   unframed inline row past both. It is not airtight against every reachable mirror state,
   though: if the changelog's mirror row already exists committed with **zero live columns**
-  (reachable via `overwrite_truncate`'s bare `ensure_table` call, `iceberg_landing.rs:1548`,
+  (reachable via `overwrite_truncate`'s bare `ensure_table` call in `iceberg_landing.rs`,
   against a not-yet-existing `s.foo__changelog` — it creates the row and projects no
   columns), a declare's `live_columns` read can land before a concurrent inline write
   commits while that inline write's own guard read landed before the declare committed:
