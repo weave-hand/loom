@@ -170,6 +170,27 @@ rust_test(
 )
 
 rust_test(
+    name = "fail-closed-logging",
+    crate = "fail_closed_logging",
+    srcs = ["tests/fail_closed_logging.rs"],
+    crate_root = "tests/fail_closed_logging.rs",
+    edition = "2024",
+    deps = [
+        ":runtime",
+        "//src/control-plane/core:core",
+        "//src/control-plane/memory:memory",
+        "//third-party:async-trait",
+        "//third-party:axum",
+        "//third-party:http-body-util",
+        "//third-party:time",
+        "//third-party:tokio",
+        "//third-party:tower",
+        "//third-party:tracing",
+        "//third-party:tracing-test",
+    ],
+)
+
+rust_test(
     name = "admin-management",
     crate = "admin_management",
     srcs = ["tests/admin_management.rs"],
@@ -272,6 +293,22 @@ rust_test(
         "//third-party:tokio",
         "//third-party:tower",
         "//third-party:utoipa",
+    ],
+)
+
+rust_test(
+    name = "error",
+    crate = "error",
+    srcs = ["tests/error.rs"],
+    crate_root = "tests/error.rs",
+    edition = "2024",
+    deps = [
+        ":runtime",
+        "//third-party:axum",
+        "//third-party:http-body-util",
+        "//third-party:tokio",
+        "//third-party:tracing",
+        "//third-party:tracing-test",
     ],
 )
 

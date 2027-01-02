@@ -25,7 +25,7 @@ use control_plane_core::{
     GC_JOB_KIND, LinkDef, NewJob, PageReq, RunId, SubjectId, TableRef, TypeName, VectorIndexDef,
 };
 use lineage_naming::LineageNaming;
-use service_runtime::Subject;
+use service_runtime::{Fault, Subject};
 
 /// Upper bound on a single `/search` request's `k` — caps per-request work.
 pub const K_MAX: usize = 1000;
@@ -56,11 +56,11 @@ pub fn validate_search_request(req: &VectorSearchRequest) -> Result<(), String> 
 }
 
 /// Log a backend/serving fault server-side, then return the opaque 500 the client
-/// sees. The detail (`error = %e`) is for operators only — the response body
-/// carries no internal detail (SQL fragments, table/column names).
-fn internal_error(context: &str, e: impl Display) -> axum::response::Response {
-    tracing::error!(error = %e, "{context}");
-    (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response()
+/// sees. Delegates to `service_runtime::Fault`, which owns the contract: the
+/// detail (`error = %e`) is for operators only — the response body carries no
+/// internal detail (SQL fragments, table/column names).
+fn internal_error(context: &'static str, e: impl Display) -> axum::response::Response {
+    Fault::new(context, e).into_response()
 }
 
 /// Shared, owned dependencies. Holds the control plane as one object-safe facade
@@ -157,7 +157,7 @@ async fn list_ontology_types(State(st): State<AppState>, _subject: Subject) -> i
 /// Map a control-plane metadata-read fault: `NotFound` is the caller's 404 (the message
 /// carries the identifiers of the read — caller-supplied names, plus the resolved
 /// snapshot id on the schema read); anything else is the opaque logged 500.
-fn cp_read_error(context: &str, e: ControlPlaneError) -> axum::response::Response {
+fn cp_read_error(context: &'static str, e: ControlPlaneError) -> axum::response::Response {
     match e {
         ControlPlaneError::NotFound(m) => (StatusCode::NOT_FOUND, m).into_response(),
         other => internal_error(context, other),

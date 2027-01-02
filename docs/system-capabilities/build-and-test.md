@@ -351,8 +351,6 @@ all held to the same route-set drift guards (#346).
   `BindViolation`/`Violation` enums into core.
 - `#fut-clippy-promote-pedantic` — promote the allowlisted cheap-mechanical
   pedantic lints to enforced.
-- `#fut-service-runtime-error-idiom` — hoist ingest's `ApiError` idiom into
-  `service_runtime` for all governance-fronted services.
 - `#fut-create-admin-noecho-password` — hidden no-echo password prompt for
   `loom create-admin`.
 - `#fut-openapi-per-subject-catalog` — per-subject filtering of the (currently
