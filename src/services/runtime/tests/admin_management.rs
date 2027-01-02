@@ -1095,14 +1095,12 @@ async fn define_trigger_cycle_is_rejected_400() {
                  "sql": "select 1"},
         "on_input_commit": true
     });
-    // NOTE: `define_transform_route`'s error arm is a bare
-    // `status_for(&e).into_response()` — service_runtime admin routes don't
-    // yet surface `ControlPlaneError`'s Display text in the body (tracked as
-    // the deliberately-deferred `fut-service-runtime-error-idiom`, unrelated
-    // to this slice). So only the status is asserted here; the underlying
-    // `ControlPlaneError::Validation` message itself does say "data-trigger
-    // cycle among transforms: ..." (see `validate_no_trigger_cycle`), just
-    // not wired through to this HTTP response yet.
+    // NOTE: `define_transform_route`'s error arm is `error_response(&e)`, which
+    // since #364 does carry a client error's Display text as `{"error": <msg>}`
+    // (server errors stay bodyless). This test predates that and asserts only
+    // the status; the underlying `ControlPlaneError::Validation` message says
+    // "data-trigger cycle among transforms: ..." (see `validate_no_trigger_cycle`)
+    // and is now reachable in the body, it is simply not asserted here.
     let (status, _body) = send(
         app(cp),
         req_json("POST", "/admin/transforms", &token, &dt_b.to_string()),

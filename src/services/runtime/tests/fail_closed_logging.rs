@@ -30,6 +30,10 @@ async fn error_response_logs_a_server_fault_and_stays_bodyless() {
     let body = resp.into_body().collect().await.unwrap().to_bytes();
     assert!(body.is_empty(), "server-error branch stays bodyless");
     assert!(logs_contain("pool-exhausted-boom"));
+    // Pin the message too: two sites now emit the same `error = %e` field shape,
+    // so the detail alone would be satisfied by the other one. The message is
+    // what a log-based alert keys on.
+    assert!(logs_contain("control-plane fault"));
 }
 
 /// A client-error variant carries its message to the caller and must NOT be
@@ -206,5 +210,9 @@ async fn admin_gate_logs_a_lookup_fault_and_still_403s() {
     assert!(
         logs_contain("acl-backend-down-boom"),
         "the swallowed fault must reach the operator"
+    );
+    assert!(
+        logs_contain("admin role lookup fault"),
+        "the message identifies which fail-closed arm fired"
     );
 }
