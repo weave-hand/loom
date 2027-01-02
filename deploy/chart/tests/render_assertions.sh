@@ -7,29 +7,36 @@
 set -euo pipefail
 CHART="$(cd "$(dirname "$0")/../chart" && pwd)"
 fail() { echo "ASSERT FAIL: $*" >&2; exit 1; }
-has()  { grep -q "$1" || fail "expected to find: $1"; }
-hasnt() { if grep -q "$1"; then fail "expected NOT to find: $1"; fi; }
+# Every stage of these pipelines must read its input to EOF. Under `pipefail` a
+# reader that stops early (`grep -q` on its first match, an awk `exit`) closes
+# the pipe while the stage upstream is still writing; that writer dies of
+# SIGPIPE, the pipeline reports 141, and `set -e` ends the script silently —
+# no ASSERT FAIL, no ALL ASSERTIONS PASSED. So: no `grep -q`, and the awk
+# extractors below stop PRINTING at their boundary (a `done` flag) rather than
+# exiting.
+has()  { grep "$1" >/dev/null || fail "expected to find: $1"; }
+hasnt() { if grep "$1" >/dev/null; then fail "expected NOT to find: $1"; fi; }
 
 # Extract just the Job document (from its `kind: Job` to the next `---`).
-job() { echo "$1" | awk '/^kind: Job$/{f=1} f; /^---$/{if(f)exit}'; }
+job() { echo "$1" | awk '/^kind: Job$/{f=1} f && !x; /^---$/{if(f)x=1}'; }
 # Extract the query-api Deployment document (podAffinity lives only there, but the
 # `component: query-api` label also tags the Service — scope to the Deployment).
-qapi_deploy() { echo "$1" | awk '/^kind: Deployment$/{d=1} d && /component: query-api/{p=1} p; /^---$/{if(p)exit}'; }
+qapi_deploy() { echo "$1" | awk '/^kind: Deployment$/{d=1} d && /component: query-api/{p=1} p && !x; /^---$/{if(p)x=1}'; }
 # Extract the ingest Deployment document. `component: ingest` also appears in the
 # query-api / worker podAffinity selectors, so scope on the Deployment's own
 # metadata name (2-space indent) rather than on the component label.
-ingest_deploy() { echo "$1" | awk '/^kind: Deployment$/{d=1} d && /^  name: .*-ingest$/{p=1} p; /^---$/{if(p)exit}'; }
+ingest_deploy() { echo "$1" | awk '/^kind: Deployment$/{d=1} d && /^  name: .*-ingest$/{p=1} p && !x; /^---$/{if(p)x=1}'; }
 # Extract the allow-s3 / allow-otlp NetworkPolicy documents (scope, don't rely on
 # a fixed window).
-allow_s3() { echo "$1" | awk '/name: .*-allow-s3$/{f=1} f; /^---$/{if(f)exit}'; }
-allow_otlp() { echo "$1" | awk '/name: .*-allow-otlp$/{f=1} f; /^---$/{if(f)exit}'; }
+allow_s3() { echo "$1" | awk '/name: .*-allow-s3$/{f=1} f && !x; /^---$/{if(f)x=1}'; }
+allow_otlp() { echo "$1" | awk '/name: .*-allow-otlp$/{f=1} f && !x; /^---$/{if(f)x=1}'; }
 # Extract ONE container's block from a Deployment document piped in on stdin.
 # Containers sit at 8 spaces of indent and nested keys are deeper, so the next
 # `- name: ` at that exact indent is the next container's boundary. Stop at an
 # 8-space comment too, not just `- name:` — otherwise a sidecar's leading comment
 # block lands inside "this container" and a stray mention of an env var in prose
 # satisfies an assertion that should have failed.
-container() { awk -v n="$1" '$0 == "        - name: " n {f=1;next} f && (/^        - name: /||/^        #/){exit} f'; }
+container() { awk -v n="$1" '$0 == "        - name: " n && !x {f=1;next} f && (/^        - name: /||/^        #/){f=0;x=1} f'; }
 # The LOOM_ADMIN_ADDR value(s) in whatever is piped in, one bare host:port per
 # line. `grep -A1` emits `--` group separators, hence the second filter.
 admin_addr() { grep -A1 'name: LOOM_ADMIN_ADDR' | grep -E '^ +value:' | tr -d ' "' | sed 's/^value://'; }
@@ -129,7 +136,7 @@ done
 # each path to the probe it actually sits under: from `<kind>Probe:` to that
 # block's first `path:` line (the probe's own, since httpGet.path leads the
 # block; `mountPath:`/`matchPath:` lines are all further down the document).
-probe_path() { "$1" "$2" | awk -v p="$3" '$0 ~ p"Probe:"{f=1} f && /path:/{print; exit}'; }
+probe_path() { "$1" "$2" | awk -v p="$3" '$0 ~ p"Probe:"{f=1} f && !x && /path:/{print; x=1}'; }
 for scope in ingest_deploy qapi_deploy; do
   probe_path "$scope" "$OUT" readiness | has 'path: /readyz'
   probe_path "$scope" "$OUT" liveness | has 'path: /livez'
@@ -159,7 +166,7 @@ echo "== query-api pod: the service probes its own port, the engine sidecar its 
 # Extract the worker Deployment, and the worker CONTAINER within it (containers sit
 # at 8 spaces of indent; nested keys are deeper, so the next `- name: ` at that exact
 # indent is the sidecar boundary).
-worker_deploy() { echo "$1" | awk '/^kind: Deployment$/{d=1} d && /component: worker/{p=1} p; /^---$/{if(p)exit}'; }
+worker_deploy() { echo "$1" | awk '/^kind: Deployment$/{d=1} d && /component: worker/{p=1} p && !x; /^---$/{if(p)x=1}'; }
 # Stop at the sidecar's leading comment block too, not just its `- name:` — otherwise
 # those 8-space `#` lines land inside "the worker container" and a future comment
 # mentioning LOOM_DB_ would fail the zero-pool assertion spuriously. (That rule is
