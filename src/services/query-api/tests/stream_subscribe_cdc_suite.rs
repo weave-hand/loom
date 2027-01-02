@@ -3,6 +3,7 @@
 //! link actions + 15 hermetic-Postgres boots down to 1 of each. Member files
 //! below are unmodified siblings pulled in as modules.
 
+mod bulk_cdc_changelog_feed;
 mod changelog_rpc_wire;
 mod stream_cdc_consolidate;
 mod stream_cdc_declare;

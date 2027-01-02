@@ -1816,6 +1816,23 @@ loom_fixture_test(
 )
 
 loom_fixture_test(
+    name = "stream-cdc-dual-land",
+    crate = "stream_cdc_dual_land",
+    srcs = ["tests/stream_cdc_dual_land.rs"],
+    crate_root = "tests/stream_cdc_dual_land.rs",
+    deps = [
+        "//src/testing:seed",
+        ":end-cap-seed",
+        ":postgres",
+        "//src/control-plane/core:core",
+        "//third-party:arrow-array",
+        "//third-party:sqlx",
+        "//third-party:tempfile",
+        "//third-party:tokio",
+    ],
+)
+
+loom_fixture_test(
     name = "stream-cdc-consolidate-trigger",
     crate = "stream_cdc_consolidate_trigger",
     srcs = ["tests/stream_cdc_consolidate_trigger.rs"],
