@@ -14,6 +14,9 @@ job() { echo "$1" | awk '/^kind: Job$/{f=1} f; /^---$/{if(f)exit}'; }
 # Extract the query-api Deployment document (podAffinity lives only there, but the
 # `component: query-api` label also tags the Service — scope to the Deployment).
 qapi_deploy() { echo "$1" | awk '/^kind: Deployment$/{d=1} d && /component: query-api/{p=1} p; /^---$/{if(p)exit}'; }
+# Same technique for the ingest Deployment (the `component: ingest` label also tags
+# the Service, and the query-api/worker podAffinity selectors mention it too).
+ingest_deploy() { echo "$1" | awk '/^kind: Deployment$/{d=1} d && /component: ingest/{p=1} p; /^---$/{if(p)exit}'; }
 # Extract the allow-s3 NetworkPolicy document (scope, don't rely on a fixed window).
 allow_s3() { echo "$1" | awk '/name: .*-allow-s3$/{f=1} f; /^---$/{if(f)exit}'; }
 # Every rendered doc EXCEPT the worker Deployment. The worker is the one workload
@@ -98,6 +101,28 @@ echo "== ui.enabled=false: no UI env, no override even with apiBase =="
 OUT="$(helm template loom "$CHART" --set ui.enabled=false --set ui.apiBase=/x)"
 echo "$OUT" | hasnt 'LOOM_UI_DIR'
 echo "$OUT" | hasnt 'ui-config'
+
+echo "== ingest + query-api: httpGet probes on /livez and /readyz =="
+OUT="$(helm template loom "$CHART")"
+for scope in ingest_deploy qapi_deploy; do
+  "$scope" "$OUT" | has 'httpGet'
+  "$scope" "$OUT" | has 'path: /readyz'
+  "$scope" "$OUT" | has 'path: /livez'
+  "$scope" "$OUT" | hasnt 'tcpSocket'
+done
+# The probe budget must exceed the service's own worst-case readiness wait
+# (n_deps x READY_CHECK_TIMEOUT = 2s for query-api).
+qapi_deploy "$OUT" | has 'timeoutSeconds: 3'
+
+echo "== engine sidecar: still no probe (binary-only image, UDS only) =="
+# Count rather than scope: the query-api Deployment must carry EXACTLY the two
+# probes of its own container. `worker_container`'s 8-space boundary technique
+# does not transfer here (the sidecar's rationale comment renders at 10 spaces),
+# and a mis-scoped `hasnt Probe` would fail against query-api's own probes.
+# `Probe:` (capital P) matches only `readinessProbe:`/`livenessProbe:`, never the
+# sidecar's "# No readiness probe:" comment.
+[ "$(qapi_deploy "$OUT" | grep -c 'Probe:')" = "2" ] \
+  || fail "query-api Deployment must carry exactly 2 probes (none on the engine sidecar)"
 
 # --- worker -------------------------------------------------------------------
 # Extract the worker Deployment, and the worker CONTAINER within it (containers sit

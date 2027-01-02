@@ -55,16 +55,30 @@ spec:
             {{- end }}
             {{- include "loom.dbEnv" . | nindent 12 }}
             {{- include "loom.migrateOnBootEnv" . | nindent 12 }}
+          # /readyz round-trips query-api's two readiness dependencies — the
+          # control-plane Postgres, then the engine sidecar (an Arrow Flight
+          # handshake over the shared UDS) — so the pod leaves the Service when
+          # either is unusable. /livez touches nothing and answers 200 as long
+          # as the process serves HTTP, so a dependency blip never restarts the
+          # container. Both routes are un-gated (a kubelet carries no bearer
+          # token). The checks run sequentially with no short-circuit, each
+          # bounded by service_runtime::READY_CHECK_TIMEOUT (1s), so the
+          # worst-case /readyz is 2s — timeoutSeconds must exceed that or the
+          # kubelet gives up before the handler can name the failing dependency.
           readinessProbe:
-            tcpSocket:
+            httpGet:
+              path: /readyz
               port: http
             initialDelaySeconds: 5
             periodSeconds: 10
+            timeoutSeconds: 3
           livenessProbe:
-            tcpSocket:
+            httpGet:
+              path: /livez
               port: http
             initialDelaySeconds: 15
             periodSeconds: 20
+            timeoutSeconds: 3
           volumeMounts:
             {{- if not .Values.objectStore.s3.enabled }}
             - name: data
@@ -115,10 +129,14 @@ spec:
             {{- include "loom.migrateOnBootEnv" . | nindent 12 }}
           # No readiness probe: the image is binary-only (no shell, no
           # coreutils), so an exec probe has nothing to run (#356), and a
-          # container probe cannot order sibling startup anyway. query-api's
-          # own tcpSocket readiness transitively covers the engine: query-api
-          # exits fail-loud when the engine socket is absent and restarts
-          # until it is there, so the pod reads Ready only once both are up.
+          # container probe cannot order sibling startup anyway. The /livez and
+          # /readyz endpoints (#694) are HTTP routes on the two services that
+          # serve HTTP; the engine serves only Arrow Flight + control on the
+          # unix socket and exposes no HTTP port to httpGet-probe. It needs
+          # none: query-api's own /readyz probes the engine DIRECTLY, with a
+          # Flight handshake over this shared socket, so the pod reads Ready
+          # only once the sidecar answers — the probe covers the engine by
+          # checking it, not by inference.
           volumeMounts:
             {{- if not .Values.objectStore.s3.enabled }}
             - name: data

@@ -248,6 +248,60 @@ it applies as-is. The chart does not (yet) surface
 `LOOM_SHUTDOWN_TIMEOUT_MS` as a `values.yaml` field; operators set the env var
 directly on the service containers.
 
+## Health probes (#694)
+
+The two services that serve HTTP — ingest and query-api — expose a pair of
+unauthenticated probe routes from a single shared definition in
+`service_runtime::health_routes`, and the chart's `readinessProbe` /
+`livenessProbe` are `httpGet` against them (they were `tcpSocket` on the
+container port, which proved only that something had bound the socket):
+
+- **`GET /livez`** — 200 `{"status":"ok"}`. Touches **no** dependency at all. It
+  answers as long as the process is serving HTTP, so a kubelet restart is
+  triggered only by a genuinely wedged process, never by a Postgres blip.
+- **`GET /readyz`** — 200 `{"status":"ready"}` when every registered dependency
+  round-trips, otherwise 503
+  `{"status":"unready","failed":[{"dependency":"<name>","error":"<detail>"}]}`.
+  A failing dependency therefore takes the pod out of its Service's endpoints
+  without restarting the container.
+
+The dependency set is per-service: **ingest has one** (`postgres`, a `select 1`
+on its own pool); **query-api has two** (`postgres`, then `engine` — an Arrow
+Flight handshake against the engine sidecar over the shared unix-domain socket,
+which is the same round-trip every read takes). Each check is bounded by
+`service_runtime::READY_CHECK_TIMEOUT` (**1 second**) — the single home for the
+readiness timeout, so no individual check carries one of its own — and the
+checks run **sequentially with no short-circuit**, because the 503 body must
+name *every* failing dependency, not just the first. The worst case for one
+`/readyz` request is therefore `n_deps × 1s`: 1 s for ingest, 2 s for
+query-api. Both templates set **`timeoutSeconds: 3`** to clear that product
+with headroom; set it below the product and the kubelet gives up before the
+handler can report which dependency is down. A test pins the 1 s constant
+(`src/services/runtime/tests/health.rs`) so the chart value and the code cannot
+silently drift apart.
+
+The routes are deliberately **un-gated** — mounted as a sibling of the
+authenticated plane, outside `protect`, because a kubelet carries no bearer
+token — and deliberately **absent from the OpenAPI document** (each service has
+a test asserting that absence): they are orchestrator infrastructure, not part
+of loom's public API. One consequence drives the body format: with
+`gateway.enabled=true` and the default `gateway.matchPath: /`, that prefix is
+routed straight at the service port, so `/readyz` is reachable from outside the
+cluster with no credentials. The 503 `error` detail is a **fixed, content-free
+string** for exactly that reason — the real error (which can name the database
+user, host, or socket path) goes to the log at WARN, where an operator with
+cluster access can read it. Do not "improve" the probe by echoing the
+underlying error onto the wire.
+
+**The worker and the engine sidecar keep no probes**, and that is not an
+oversight. Both images are binary-only (no shell, no coreutils), so an exec
+probe has nothing to run (#356); neither serves HTTP, so there is nothing for
+an `httpGet` probe to address — the worker exposes no port and the engine
+serves Arrow Flight plus the control plane only on the unix socket. The engine
+needs none regardless: query-api's `/readyz` probes it **directly** with the
+Flight handshake described above, so the query-api pod reads Ready only once
+its sidecar answers.
+
 ## Release pipeline (`buildbuddy.yaml` + `.github/workflows/release.yml`)
 
 Three independent flows, by event — the push- and PR-triggered ones are
