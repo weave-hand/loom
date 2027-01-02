@@ -2,6 +2,7 @@
 //! faulting `Acl`/`Auth` doubles.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use control_plane_core::{
@@ -67,12 +68,23 @@ async fn acl_override_faults_while_the_rest_of_the_facade_works() {
 }
 
 /// `ControlPlaneError` is not `Clone`: the factory must run on every call, so three
-/// separate calls each produce the message rather than one call consuming it.
+/// separate calls each produce a distinct message rather than one call's result
+/// being cached and reused. A stateless factory (e.g. `boom`) can't distinguish
+/// per-call invocation from cache-once-and-reuse, so the factory here is stateful:
+/// it stamps each error with an incrementing call ordinal.
 #[tokio::test]
 async fn the_fault_factory_runs_on_every_call() {
-    let acl = FaultAcl::new(boom);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let acl = FaultAcl::new(move || {
+        let n = counter.fetch_add(1, Ordering::SeqCst);
+        ControlPlaneError::Backend(format!("kit-boom-{n}").into())
+    });
     let subject = SubjectId("s".into());
-    assert_eq!(acl.list_roles().await.unwrap_err().to_string(), "kit-boom");
+    assert_eq!(
+        acl.list_roles().await.unwrap_err().to_string(),
+        "kit-boom-0"
+    );
     assert_eq!(
         acl.check(
             &subject,
@@ -82,14 +94,19 @@ async fn the_fault_factory_runs_on_every_call() {
         .await
         .unwrap_err()
         .to_string(),
-        "kit-boom",
+        "kit-boom-1",
     );
     assert_eq!(
         acl.has_role(&subject, &RoleId("r".into()))
             .await
             .unwrap_err()
             .to_string(),
-        "kit-boom",
+        "kit-boom-2",
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        3,
+        "the factory ran exactly once per call, not once total"
     );
 }
 
