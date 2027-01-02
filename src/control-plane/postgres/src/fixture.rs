@@ -177,7 +177,7 @@ extern "C" fn reap_shared_cluster() {
 /// A running ephemeral Postgres cluster. Killed and cleaned up on drop.
 pub struct PgFixture {
     // Dropped last; keeps the data/socket dirs alive while the server runs.
-    _data_dir: TempDir,
+    data_dir: TempDir,
     socket_dir: TempDir,
     server: Child,
     bin: PathBuf,
@@ -197,6 +197,70 @@ fn pg_command(program: PathBuf, ld_library_path: &str) -> Command {
         cmd.env("LD_LIBRARY_PATH", ld_library_path);
     }
     cmd
+}
+
+/// Spawn the `postgres` server process against an already-`initdb`'d data dir,
+/// listening on `socket_dir`. Shared by the initial boot (`start_with`) and
+/// [`PgFixture::resume`] after a [`PgFixture::stop`]. When `pdeathsig` is true,
+/// the server process is armed to SIGKILL itself when the spawning thread dies
+/// — only sound from `shared()`'s dedicated process-lifetime thread, never a
+/// per-test tokio worker (prctl(2): PDEATHSIG fires on spawning-THREAD death).
+fn spawn_server(
+    bin: &std::path::Path,
+    ld_library_path: &str,
+    data_dir: &std::path::Path,
+    socket_dir: &std::path::Path,
+    pdeathsig: bool,
+) -> Child {
+    let mut server_cmd = pg_command(bin.join("postgres"), ld_library_path);
+    server_cmd
+        .arg("-D")
+        .arg(data_dir)
+        .arg("-k")
+        .arg(socket_dir)
+        // unix socket only (no TCP), and disable durability for test speed.
+        .args(["-c", "listen_addresses="])
+        .args(["-c", "fsync=off"])
+        .args(["-c", "full_page_writes=off"])
+        // Keep dynamic shared memory OFF the host's tiny /dev/shm tmpfs. The
+        // default `posix` type allocates DSM segments as /dev/shm/PostgreSQL.*;
+        // because teardown SIGKILLs the server (see `Drop`), postgres never runs
+        // its shutdown cleanup, so those segments leak permanently. Under the
+        // boot throttle's up-to-K concurrent clusters they accumulate across runs
+        // and exhaust /dev/shm, starving later fixtures (the `iceberg-s3-roundtrip`
+        // flake). `mmap` places DSM in $PGDATA/pg_dynshmem/ — inside the per-cluster
+        // data tempdir, which self-cleans on Drop and lives on disk, not the tmpfs.
+        .args(["-c", "dynamic_shared_memory_type=mmap"])
+        // One cluster now serves a whole test binary's concurrently-running
+        // tests (PgFixture::shared): N libtest threads × ~15 pooled conns
+        // exceeds the default 100. Live clusters stay throttle-bounded, so
+        // the SysV-semaphore cost is a bounded per-cluster 2x, not a
+        // cluster-count increase.
+        .args(["-c", "max_connections=200"]);
+    if pdeathsig {
+        use std::os::unix::process::CommandExt;
+        // Defined outside the unsafe block below so each block holds
+        // exactly one unsafe op with its own SAFETY comment
+        // (multiple_unsafe_ops_per_block; an unsafe block lexically
+        // extends into nested closures, tripping unused_unsafe otherwise).
+        let arm_pdeathsig = || {
+            // SAFETY: prctl(PR_SET_PDEATHSIG) is async-signal-safe;
+            // arms the kernel to SIGKILL this child when the thread
+            // that spawned it dies (which, for shared(), is the
+            // process-lifetime pg-fixture-shared thread).
+            let rc = unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) };
+            if rc == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        };
+        // SAFETY: pre_exec runs in the forked child before exec; the
+        // closure performs no allocation and takes no locks.
+        unsafe {
+            server_cmd.pre_exec(arm_pdeathsig);
+        }
+    }
+    server_cmd.spawn().expect("spawn postgres")
 }
 
 impl PgFixture {
@@ -250,7 +314,7 @@ impl PgFixture {
                 Ordering::SeqCst,
             );
             let _ = SHARED_DIRS.set([
-                fx._data_dir.path().to_path_buf(),
+                fx.data_dir.path().to_path_buf(),
                 fx.socket_dir.path().to_path_buf(),
             ]);
             // SAFETY: registers an extern "C" fn; the handler only reads
@@ -298,58 +362,16 @@ impl PgFixture {
             .success();
         assert!(initdb_ok, "initdb failed");
 
-        let mut server_cmd = pg_command(bin.join("postgres"), &ld_library_path);
-        server_cmd
-            .arg("-D")
-            .arg(data_dir.path())
-            .arg("-k")
-            .arg(socket_dir.path())
-            // unix socket only (no TCP), and disable durability for test speed.
-            .args(["-c", "listen_addresses="])
-            .args(["-c", "fsync=off"])
-            .args(["-c", "full_page_writes=off"])
-            // Keep dynamic shared memory OFF the host's tiny /dev/shm tmpfs. The
-            // default `posix` type allocates DSM segments as /dev/shm/PostgreSQL.*;
-            // because teardown SIGKILLs the server (see `Drop`), postgres never runs
-            // its shutdown cleanup, so those segments leak permanently. Under the
-            // boot throttle's up-to-K concurrent clusters they accumulate across runs
-            // and exhaust /dev/shm, starving later fixtures (the `iceberg-s3-roundtrip`
-            // flake). `mmap` places DSM in $PGDATA/pg_dynshmem/ — inside the per-cluster
-            // data tempdir, which self-cleans on Drop and lives on disk, not the tmpfs.
-            .args(["-c", "dynamic_shared_memory_type=mmap"])
-            // One cluster now serves a whole test binary's concurrently-running
-            // tests (PgFixture::shared): N libtest threads × ~15 pooled conns
-            // exceeds the default 100. Live clusters stay throttle-bounded, so
-            // the SysV-semaphore cost is a bounded per-cluster 2x, not a
-            // cluster-count increase.
-            .args(["-c", "max_connections=200"]);
-        if pdeathsig {
-            use std::os::unix::process::CommandExt;
-            // Defined outside the unsafe block below so each block holds
-            // exactly one unsafe op with its own SAFETY comment
-            // (multiple_unsafe_ops_per_block; an unsafe block lexically
-            // extends into nested closures, tripping unused_unsafe otherwise).
-            let arm_pdeathsig = || {
-                // SAFETY: prctl(PR_SET_PDEATHSIG) is async-signal-safe;
-                // arms the kernel to SIGKILL this child when the thread
-                // that spawned it dies (which, for shared(), is the
-                // process-lifetime pg-fixture-shared thread).
-                let rc = unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) };
-                if rc == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            };
-            // SAFETY: pre_exec runs in the forked child before exec; the
-            // closure performs no allocation and takes no locks.
-            unsafe {
-                server_cmd.pre_exec(arm_pdeathsig);
-            }
-        }
-        let server = server_cmd.spawn().expect("spawn postgres");
+        let server = spawn_server(
+            &bin,
+            &ld_library_path,
+            data_dir.path(),
+            socket_dir.path(),
+            pdeathsig,
+        );
 
         let fixture = Self {
-            _data_dir: data_dir,
+            data_dir,
             socket_dir,
             server,
             bin,
@@ -457,6 +479,48 @@ impl PgFixture {
     /// it. Isolated per call, so each test gets a clean slate.
     pub async fn fresh_control_plane(&self) -> PgControlPlane {
         self.fresh_db().await.0
+    }
+
+    /// Take the cluster down mid-test: sends `SIGINT` ("fast shutdown" — rolls
+    /// back in-flight transactions, checkpoints, and removes `postmaster.pid`
+    /// and the socket file) to the server child and reaps it. `SIGKILL` would
+    /// leave the cluster needing crash recovery on the next start; `SIGTERM`
+    /// ("smart shutdown") would wait for existing clients to disconnect, which
+    /// would block forever against a live pool. Pair with [`resume`](Self::resume).
+    ///
+    /// Valid only on a [`start`](Self::start) fixture: [`shared`](Self::shared)
+    /// hands out `&'static PgFixture`, so `&mut self` methods are unreachable
+    /// on it by construction — no runtime guard needed.
+    pub fn stop(&mut self) {
+        let pid = self.server.id();
+        // SAFETY: pid is our own child's; signalling one's own child with
+        // SIGINT (a normal, handled signal) is sound.
+        let rc = unsafe { libc::kill(i32::try_from(pid).expect("pid fits i32"), libc::SIGINT) };
+        if rc == -1 {
+            panic!(
+                "kill(SIGINT) on postgres pid {pid} failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        let _ = self.server.wait();
+    }
+
+    /// Bring a [`stop`](Self::stop)ped cluster back: respawns the server
+    /// against the same data + socket dirs and blocks until `pg_isready`
+    /// succeeds.
+    ///
+    /// Valid only on a [`start`](Self::start) fixture: [`shared`](Self::shared)
+    /// hands out `&'static PgFixture`, so `&mut self` methods are unreachable
+    /// on it by construction — no runtime guard needed.
+    pub fn resume(&mut self) {
+        self.server = spawn_server(
+            &self.bin,
+            &self.ld_library_path,
+            self.data_dir.path(),
+            self.socket_dir.path(),
+            false,
+        );
+        self.wait_ready();
     }
 }
 
