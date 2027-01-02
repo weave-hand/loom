@@ -5,18 +5,36 @@ use control_plane_core::{
 
 use crate::define_min_type;
 
-/// Contract for the `Acl` ops. `a` must be freshly empty.
-pub async fn acl_contract<A: Acl + Ontology>(a: &A) {
-    let sid = |s: &str| SubjectId(s.to_string());
-    let rid = |s: &str| RoleId(s.to_string());
-    let ttype = |s: &str| PolicyTarget::Type(TypeName(s.to_string()));
-    let ttable = |s: &str, n: &str| {
-        PolicyTarget::Table(TableRef {
-            schema: s.to_string(),
-            name: n.to_string(),
-        })
-    };
+fn sid(s: &str) -> SubjectId {
+    SubjectId(s.to_string())
+}
 
+fn rid(s: &str) -> RoleId {
+    RoleId(s.to_string())
+}
+
+fn ttype(s: &str) -> PolicyTarget {
+    PolicyTarget::Type(TypeName(s.to_string()))
+}
+
+fn ttable(s: &str, n: &str) -> PolicyTarget {
+    PolicyTarget::Table(TableRef {
+        schema: s.to_string(),
+        name: n.to_string(),
+    })
+}
+
+/// Seeds the shared base state every `acl_contract` sub-contract needs: the
+/// Type prelude (grant/set_policy reject Type targets that don't exist, so
+/// every Type a sub-contract references as a grant/policy target must be
+/// defined first) and the alice/reader subject-role spine. Idempotent on
+/// every adapter (`define_subject`/`define_role` are `on conflict do
+/// nothing`; `define_type` is an upsert), so calling it from every
+/// sub-contract on a shared plane (as `acl_contract` does) is safe, and
+/// calling it alone seeds a fresh plane identically for isolated runs.
+/// Deliberately does NOT assign `writer` to alice: `policies_contract` and
+/// `unassign_contract` each seed `writer` themselves.
+async fn seed_acl_base<A: Acl + Ontology>(a: &A) {
     // grant/set_policy now reject Type targets that don't exist, so every Type
     // this contract references as a grant/policy target must be defined first.
     // Customer carries the properties the row-filter assertions use; the rest
@@ -31,10 +49,23 @@ pub async fn acl_contract<A: Acl + Ontology>(a: &A) {
         define_min_type(a, t, &[]).await;
     }
 
-    // --- subjects / roles / grants / check ---
     a.define_subject(&sid("alice")).await.unwrap();
     a.define_role(&rid("reader")).await.unwrap();
     a.assign_role(&sid("alice"), &rid("reader")).await.unwrap();
+}
+
+/// Contract for the `Acl` ops. `a` must be freshly empty.
+pub async fn acl_contract<A: Acl + Ontology>(a: &A) {
+    subjects_roles_grants_contract(a).await;
+    policies_contract(a).await;
+    list_policies_contract(a).await;
+    inheritance_contract(a).await;
+    grants_and_roles_of_contract(a).await;
+    unassign_contract(a).await;
+}
+
+pub async fn subjects_roles_grants_contract<A: Acl + Ontology>(a: &A) {
+    seed_acl_base(a).await;
 
     // --- has_role: direct membership only ---
     assert!(
@@ -182,8 +213,12 @@ pub async fn acl_contract<A: Acl + Ontology>(a: &A) {
         a.assign_role(&sid("alice"), &rid("ghost")).await,
         Err(ControlPlaneError::NotFound(_))
     ));
+}
 
-    // (Customer is defined up front, alongside the other Type targets.)
+pub async fn policies_contract<A: Acl + Ontology>(a: &A) {
+    seed_acl_base(a).await;
+    a.define_role(&rid("writer")).await.unwrap();
+    a.assign_role(&sid("alice"), &rid("writer")).await.unwrap();
 
     // --- policies: nested filter + deny columns round-trip ---
     let filter = RowFilter::And(vec![
@@ -437,6 +472,127 @@ pub async fn acl_contract<A: Acl + Ontology>(a: &A) {
         "Write policy survives clearing the Read policy"
     );
 
+    // --- deny-override (deny wins over allow) ---
+    a.define_role(&rid("blocked"))
+        .await
+        .expect("define blocked");
+    a.assign_role(&sid("alice"), &rid("blocked"))
+        .await
+        .expect("assign blocked");
+    a.grant(
+        &rid("reader"),
+        Action::Read,
+        ttype("Customer"),
+        Effect::Allow,
+    )
+    .await
+    .expect("re-allow reader");
+    a.grant(
+        &rid("blocked"),
+        Action::Read,
+        ttype("Customer"),
+        Effect::Deny,
+    )
+    .await
+    .expect("deny via blocked");
+    assert_eq!(
+        a.check(&sid("alice"), Action::Read, &ttype("Customer"))
+            .await
+            .expect("check deny-override"),
+        Decision::Deny,
+        "a Deny grant in any of the subject's roles overrides Allow",
+    );
+    // Remove the deny -> Allow is restored.
+    a.revoke(&rid("blocked"), Action::Read, &ttype("Customer"))
+        .await
+        .expect("revoke deny");
+    assert_eq!(
+        a.check(&sid("alice"), Action::Read, &ttype("Customer"))
+            .await
+            .expect("check after revoke"),
+        Decision::Allow,
+        "revoking the deny restores Allow",
+    );
+    // Upsert flips effect: granting Deny on the existing Allow key denies.
+    a.grant(
+        &rid("reader"),
+        Action::Read,
+        ttype("Customer"),
+        Effect::Deny,
+    )
+    .await
+    .expect("flip reader to deny");
+    assert_eq!(
+        a.check(&sid("alice"), Action::Read, &ttype("Customer"))
+            .await
+            .expect("check after flip"),
+        Decision::Deny,
+        "re-granting the same key with Deny upserts the effect",
+    );
+
+    // --- set_policy write-time validation ---
+    let malformed = Policy {
+        target: ttype("Customer"),
+        row_filter: Some(RowFilter::Compare {
+            property: "region".into(),
+            op: CompareOp::In,
+            value: ScalarValue::Text("EU".into()), // In needs a list -> malformed
+        }),
+        deny_columns: vec![],
+        mask_columns: vec![],
+    };
+    assert!(matches!(
+        a.set_policy(&rid("reader"), Action::Read, malformed).await,
+        Err(ControlPlaneError::Validation(_)),
+    ));
+    let unknown_prop = Policy {
+        target: ttype("Customer"),
+        row_filter: Some(RowFilter::Compare {
+            property: "not_a_property".into(),
+            op: CompareOp::Eq,
+            value: ScalarValue::Int(1),
+        }),
+        deny_columns: vec![],
+        mask_columns: vec![],
+    };
+    assert!(matches!(
+        a.set_policy(&rid("reader"), Action::Read, unknown_prop)
+            .await,
+        Err(ControlPlaneError::Validation(_)),
+    ));
+    let undefined_type = Policy {
+        target: ttype("NoSuchType"),
+        row_filter: Some(RowFilter::Compare {
+            property: "x".into(),
+            op: CompareOp::Eq,
+            value: ScalarValue::Int(1),
+        }),
+        deny_columns: vec![],
+        mask_columns: vec![],
+    };
+    assert!(matches!(
+        a.set_policy(&rid("reader"), Action::Read, undefined_type)
+            .await,
+        Err(ControlPlaneError::Validation(_)),
+    ));
+    let table_ok = Policy {
+        target: ttable("main", "raw"),
+        row_filter: Some(RowFilter::Compare {
+            property: "anything".into(),
+            op: CompareOp::Eq,
+            value: ScalarValue::Int(1),
+        }),
+        deny_columns: vec![],
+        mask_columns: vec![],
+    };
+    a.set_policy(&rid("reader"), Action::Read, table_ok)
+        .await
+        .expect("table-target structural ok");
+}
+
+pub async fn list_policies_contract<A: Acl + Ontology>(a: &A) {
+    seed_acl_base(a).await;
+
     // --- list_policies: role-scoped read-back, ordered by (action, target-key) ---
     a.define_role(&rid("auditor")).await.unwrap();
     let p_widget_write = Policy {
@@ -551,87 +707,10 @@ pub async fn acl_contract<A: Acl + Ontology>(a: &A) {
         .await,
         Err(ControlPlaneError::NotFound(_))
     ));
+}
 
-    // --- inverses are idempotent no-ops on absent rows ---
-    a.unassign_role(&sid("alice"), &rid("never-assigned"))
-        .await
-        .unwrap();
-    a.revoke(&rid("reader"), Action::Read, &ttype("Nothing"))
-        .await
-        .unwrap();
-    a.clear_policy(&rid("reader"), Action::Read, &ttype("Nothing"))
-        .await
-        .unwrap();
-
-    // unassign actually unassigns: alice loses writer -> Write on raw denied
-    a.unassign_role(&sid("alice"), &rid("writer"))
-        .await
-        .unwrap();
-    assert_eq!(
-        a.check(&sid("alice"), Action::Write, &ttable("main", "raw"))
-            .await
-            .unwrap(),
-        Decision::Deny,
-        "unassigned role's grants no longer apply"
-    );
-
-    // --- deny-override (deny wins over allow) ---
-    a.define_role(&rid("blocked"))
-        .await
-        .expect("define blocked");
-    a.assign_role(&sid("alice"), &rid("blocked"))
-        .await
-        .expect("assign blocked");
-    a.grant(
-        &rid("reader"),
-        Action::Read,
-        ttype("Customer"),
-        Effect::Allow,
-    )
-    .await
-    .expect("re-allow reader");
-    a.grant(
-        &rid("blocked"),
-        Action::Read,
-        ttype("Customer"),
-        Effect::Deny,
-    )
-    .await
-    .expect("deny via blocked");
-    assert_eq!(
-        a.check(&sid("alice"), Action::Read, &ttype("Customer"))
-            .await
-            .expect("check deny-override"),
-        Decision::Deny,
-        "a Deny grant in any of the subject's roles overrides Allow",
-    );
-    // Remove the deny -> Allow is restored.
-    a.revoke(&rid("blocked"), Action::Read, &ttype("Customer"))
-        .await
-        .expect("revoke deny");
-    assert_eq!(
-        a.check(&sid("alice"), Action::Read, &ttype("Customer"))
-            .await
-            .expect("check after revoke"),
-        Decision::Allow,
-        "revoking the deny restores Allow",
-    );
-    // Upsert flips effect: granting Deny on the existing Allow key denies.
-    a.grant(
-        &rid("reader"),
-        Action::Read,
-        ttype("Customer"),
-        Effect::Deny,
-    )
-    .await
-    .expect("flip reader to deny");
-    assert_eq!(
-        a.check(&sid("alice"), Action::Read, &ttype("Customer"))
-            .await
-            .expect("check after flip"),
-        Decision::Deny,
-        "re-granting the same key with Deny upserts the effect",
-    );
+pub async fn inheritance_contract<A: Acl + Ontology>(a: &A) {
+    seed_acl_base(a).await;
 
     // --- role inheritance: edge invariants ---
     a.define_role(&rid("h_parent"))
@@ -753,65 +832,10 @@ pub async fn acl_contract<A: Acl + Ontology>(a: &A) {
         Decision::Deny,
         "removing the edge drops transitively-inherited grants",
     );
+}
 
-    // --- set_policy write-time validation ---
-    let malformed = Policy {
-        target: ttype("Customer"),
-        row_filter: Some(RowFilter::Compare {
-            property: "region".into(),
-            op: CompareOp::In,
-            value: ScalarValue::Text("EU".into()), // In needs a list -> malformed
-        }),
-        deny_columns: vec![],
-        mask_columns: vec![],
-    };
-    assert!(matches!(
-        a.set_policy(&rid("reader"), Action::Read, malformed).await,
-        Err(ControlPlaneError::Validation(_)),
-    ));
-    let unknown_prop = Policy {
-        target: ttype("Customer"),
-        row_filter: Some(RowFilter::Compare {
-            property: "not_a_property".into(),
-            op: CompareOp::Eq,
-            value: ScalarValue::Int(1),
-        }),
-        deny_columns: vec![],
-        mask_columns: vec![],
-    };
-    assert!(matches!(
-        a.set_policy(&rid("reader"), Action::Read, unknown_prop)
-            .await,
-        Err(ControlPlaneError::Validation(_)),
-    ));
-    let undefined_type = Policy {
-        target: ttype("NoSuchType"),
-        row_filter: Some(RowFilter::Compare {
-            property: "x".into(),
-            op: CompareOp::Eq,
-            value: ScalarValue::Int(1),
-        }),
-        deny_columns: vec![],
-        mask_columns: vec![],
-    };
-    assert!(matches!(
-        a.set_policy(&rid("reader"), Action::Read, undefined_type)
-            .await,
-        Err(ControlPlaneError::Validation(_)),
-    ));
-    let table_ok = Policy {
-        target: ttable("main", "raw"),
-        row_filter: Some(RowFilter::Compare {
-            property: "anything".into(),
-            op: CompareOp::Eq,
-            value: ScalarValue::Int(1),
-        }),
-        deny_columns: vec![],
-        mask_columns: vec![],
-    };
-    a.set_policy(&rid("reader"), Action::Read, table_ok)
-        .await
-        .expect("table-target structural ok");
+pub async fn grants_and_roles_of_contract<A: Acl + Ontology>(a: &A) {
+    seed_acl_base(a).await;
 
     // --- list_grants: content, order, NotFound, reflects revoke ---
     let mgmt = RoleId("mgmt".into());
@@ -902,5 +926,42 @@ pub async fn acl_contract<A: Acl + Ontology>(a: &A) {
             .items
             .is_empty(),
         "re-created role has no stale grants"
+    );
+}
+
+pub async fn unassign_contract<A: Acl + Ontology>(a: &A) {
+    seed_acl_base(a).await;
+    a.define_role(&rid("writer")).await.unwrap();
+    a.assign_role(&sid("alice"), &rid("writer")).await.unwrap();
+    a.grant(
+        &rid("writer"),
+        Action::Write,
+        ttable("main", "raw"),
+        Effect::Allow,
+    )
+    .await
+    .unwrap();
+
+    // --- inverses are idempotent no-ops on absent rows ---
+    a.unassign_role(&sid("alice"), &rid("never-assigned"))
+        .await
+        .unwrap();
+    a.revoke(&rid("reader"), Action::Read, &ttype("Nothing"))
+        .await
+        .unwrap();
+    a.clear_policy(&rid("reader"), Action::Read, &ttype("Nothing"))
+        .await
+        .unwrap();
+
+    // unassign actually unassigns: alice loses writer -> Write on raw denied
+    a.unassign_role(&sid("alice"), &rid("writer"))
+        .await
+        .unwrap();
+    assert_eq!(
+        a.check(&sid("alice"), Action::Write, &ttable("main", "raw"))
+            .await
+            .unwrap(),
+        Decision::Deny,
+        "unassigned role's grants no longer apply"
     );
 }
