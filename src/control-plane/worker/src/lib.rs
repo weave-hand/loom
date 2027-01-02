@@ -183,31 +183,30 @@ impl<Q: Queue + Send + Sync> Worker<Q> {
                 self.queue.complete(id).await?;
             }
             Ok(Err(JobFailure { error, policy })) => {
-                // Two outcomes share this arm; `policy` is not `Copy`, and these
-                // patterns bind nothing, so the read below does not move it out
-                // of the `fail` call's way.
-                let outcome = match policy {
-                    RetryPolicy::Retry { .. } => JobOutcome::Retry,
-                    RetryPolicy::Abandon => JobOutcome::Abandon,
-                };
+                // `policy` is not `Copy`, and these patterns bind nothing, so
+                // matching on it here does not move it out of the `fail`
+                // call's way below.
+                //
                 // Abandon is operator-visible work-stoppage, not a transient
                 // blip: whatever trigger enqueued this job stays armed (e.g.
                 // iceberg_mirror.inline_trigger.enqueued), so nothing will
                 // re-enqueue it, and the queue will never retry it either.
                 // That's a different severity than a retry, so it gets its
-                // own level rather than sharing the `warn!` below.
-                match policy {
+                // own level rather than sharing the `warn!` above.
+                let outcome = match policy {
+                    RetryPolicy::Retry { .. } => {
+                        tracing::warn!(error = %error, ?policy, "job failed");
+                        JobOutcome::Retry
+                    }
                     RetryPolicy::Abandon => {
                         tracing::error!(
                             error = %error,
                             kind = %kind,
                             "job abandoned: the trigger that enqueued it stays armed, and the job will not be retried"
                         );
+                        JobOutcome::Abandon
                     }
-                    RetryPolicy::Retry { .. } => {
-                        tracing::warn!(error = %error, ?policy, "job failed");
-                    }
-                }
+                };
                 metrics.finished(kind, outcome, secs);
                 self.queue.fail(id, &error, policy).await?;
             }
