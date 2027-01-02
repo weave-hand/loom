@@ -303,23 +303,30 @@ prefix) already excludes them from every logical-schema derivation site
 (`PgTableProvider`, `IcebergMirrorTableProvider`, `GET /datasets` schema
 reporting): ordinary reads never see them.
 
-Bucket assignment differs by flavor, computed once per batch in
-`inline_append`:
+Bucket assignment differs by flavor, computed once per batch by the shared
+`assign_row_framing` / `assign_row_framing_with_meta` primitive, whose per-row
+bucket math is the single `bucket_for_row` both tiers reach — the inline tier
+(`inline_append`) and the bulk direct-write Parquet tier
+(`iceberg_landing::land`/`land_cdc`) assign identical buckets from the same
+code path, so the two tiers cannot drift apart again:
 
 - **Log tables:** `bucket = row_index % bucket_count` — a within-batch
   round-robin with no cross-batch balancing cursor (a documented v1
   simplification, `#fut-stream-partitioning`).
-- **CDC tables:** `bucket = stable_hash(identity_cell) % bucket_count`,
-  reusing the same deterministic hash family as the inline CAS's
-  `advisory_key_for_id`. Every event for one identity — its `+I`, each
+- **CDC tables:** `bucket = stable_hash(identity_cell) % bucket_count`
+  (the hash is only stable within a toolchain pin — see #717), reusing the
+  same deterministic hash family as the inline CAS's `advisory_key_for_id`.
+  Every event for one identity — its `+I`, each
   `(−U,+U)` pair, its eventual `−D` — lands in the **same bucket**, so a
   key's whole change history stays ordered together and LastRow compaction
-  can fold per identity correctly. A `stream_cdc_bucket` fixture test proves
-  two separate appends for one identity land in the same bucket with gapless
-  offsets.
+  can fold per identity correctly. The invariant holds on **both** landing
+  tiers: `stream_cdc_bucket` proves it on the inline tier, and
+  `stream_cdc_bucket_parquet` proves it on the bulk Parquet tier — including
+  parity between the two (one identity's events hash to the same bucket
+  whichever tier lands them).
 
 For each touched bucket, `pg_allocate_offset(&mut *tx, tid, bucket, count)`
-(`stream.rs:174`) reserves a contiguous offset run **inside the write's own
+(`stream.rs:436`) reserves a contiguous offset run **inside the write's own
 transaction** — offsets are assigned iff the write commits; a rollback frees
 the run. Ordering is guaranteed **per bucket only**, not globally.
 
@@ -440,7 +447,7 @@ does, via `reset_inline_trigger` (the one other caller is
 shadow-bearing non-CDC identity table — so on such a table a consolidate run
 landing after an abandoned flush can disarm the trigger and re-open
 byte-triggering into the same refusal) — and `inline_append`'s byte-trigger
-enqueue only fires when that flag is already clear (`iceberg_inline.rs:791`),
+enqueue only fires when that flag is already clear (`iceberg_inline.rs:913-915`),
 so the table stops auto-flushing until an operator intervenes. That is by
 design: the refusal means the physical Iceberg table and the mirror's column
 view have diverged, and silently re-enqueuing the same flush would either
@@ -783,7 +790,7 @@ session; the MV's authored SQL never sees `loom_*` columns.
 **The commit is one transaction: land, advance, mark succeeded.** After
 running the standing query's SQL over the stripped delta, the worker calls a
 single `EngineControl::CommitMicroBatch` RPC. On the engine side,
-`inline_append_mv` (`postgres/src/iceberg_inline.rs:820`, a thin wrapper
+`inline_append_mv` (`postgres/src/iceberg_inline.rs:984`, a thin wrapper
 widening `inline_append_decl` with an `Option<&MvCommit>` extra) does, on ONE
 Postgres transaction:
 
@@ -1098,9 +1105,14 @@ from the continuous-query slice.
   (and the durability-based flush watermark it enables) is deferred.
 - `#fut-stream-bulk-append-notify` — the subscribe wakeup `pg_notify` fires
   only on the **inline** append path (both CDC and log); a direct-to-Parquet
-  bulk landing (a batch over `inline_byte_limit`) commits no notify, so a
-  blocked `await_changelog` catches those writes only on its poll-fallback
-  timer, not sub-second.
+  bulk landing (a batch over `inline_byte_limit`) commits no notify. For a
+  **log** table a blocked `await_changelog` still catches those writes, just
+  on its poll-fallback timer rather than sub-second. For a **CDC** table the
+  rows are **permanently invisible** to the feed, not merely delayed: the feed
+  (`engine-serving/src/feed.rs:508-511`) reads exactly two tiers — the
+  changelog Iceberg files and the base table's inline tail — and a bulk-landed
+  CDC row is base-table Parquet, which is neither tier, so no poll ever finds
+  it. See #731, which tracks this CDC case specifically.
 - `#iss-iceberg-create-outside-tx-framing` / `#iss-batch-land-routes-blind-to-concurrent-declare`
   — **both halves closed** (#623 by PR #679, #624 by this PR). The mirror-row race was
   already guarded; #623 closed the Iceberg-create race by committing the mode claim
@@ -1123,15 +1135,28 @@ from the continuous-query slice.
   NULL-`loom_offset`-stat hold in `iceberg_gc::victim_data_files`/
   `delete_end_capped_inline_rows` remains only as a fail-safe for genuinely
   corrupt or absent stats.
-- **#700** — `allocate_row_framing` (`iceberg_landing.rs:1234`, the direct-write stream
-  path) buckets CDC rows round-robin (`row % bucket_count`), while `inline_append`
-  hashes the declared identity (`stable_hash(identity_cell) % bucket_count`, see
-  *Framing columns and bucket assignment* above). A CDC land above `inline_byte_limit`
-  can therefore scatter one identity's events across buckets; because `loom_offset` is a
-  per-bucket sequence and the consolidate fold (`engine-serving/src/consolidate.rs`) is
-  `partition by <identity> order by loom_offset`, that can fold to the wrong current row.
-  `allocate_row_framing`'s own doc comment claims parity with `inline_append` — true for
-  log tables, wrong for CDC.
+- **#700 — closed.** The direct-write bulk Parquet stream path used to bucket CDC rows
+  round-robin (`row % bucket_count`) via its own separate framing primitive, while
+  `inline_append` hashed the declared identity (`stable_hash(identity_cell) %
+  bucket_count`, see *Framing columns and bucket assignment* above). A CDC land above
+  `inline_byte_limit` could therefore scatter one identity's events across buckets; because
+  `loom_offset` is a per-bucket sequence and the consolidate fold
+  (`engine-serving/src/consolidate.rs`) is `partition by <identity> order by loom_offset`,
+  that could fold to the wrong current row. The fix deleted that separate primitive and
+  routed both landing tiers through one shared primitive, `assign_row_framing` /
+  `assign_row_framing_with_meta`, whose per-row bucket math is the single `bucket_for_row`
+  both tiers reach, so the two tiers cannot drift apart again. The fix deliberately does
+  **not** do two things:
+  - **Already-landed round-robin CDC Parquet is not repaired.** Nothing in the tree can
+    detect or re-bucket rows that were mis-bucketed before this fix landed — compaction
+    skips stream tables, so it will not fix them either. **Re-landing the affected rows is
+    the remedy**: land them again (now through the shared, correctly-hashing primitive) so
+    their events collect into the right bucket.
+  - **Bulk CDC rows still never reach the changelog feed** — tracked separately as #731 (see
+    the amended `#fut-stream-bulk-append-notify` entry above), because `land_parquet_stream`
+    never calls `pg_notify_changelog`. The shared `assign_row_framing` primitive is shaped so
+    a future changelog dual-write for the bulk tier can be added once, in one place, without
+    forking the bucket-assignment logic again.
 - **#701** — `SqlCatalog::drop_table` takes no lock against an in-flight land, and the
   landing commit re-resolves its target by name (`commit_mirror.rs:212` calls
   `ensure_table`, not `ensure_table_witnessed`), so a land that began before a drop can
