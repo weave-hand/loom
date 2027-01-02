@@ -30,14 +30,17 @@ use crate::landing::{LandRequest, LandingMaterializer};
 use crate::materialize::resolve_columns;
 use crate::model::{InferTypeError, infer_object_type, model_shape_from_type};
 use crate::openapi::{JobAck, LandAck, ModelLandAck, ViolationsBody, WireViolation};
-use service_runtime::Subject;
+use service_runtime::{Fault, Subject};
 
 /// The HTTP error surface for ingest handlers. Handlers return
 /// `Result<Response, ApiError>`; `IntoResponse` renders each variant, and for
-/// `Internal` it logs the fault detail server-side — so fault logging is
-/// structural (one place), not a per-arm chore. The client-facing bytes match
-/// the former hand-rolled responses exactly (opaque `"internal error"` for 500,
-/// empty 403, the message for 400, the `ViolationsBody` JSON for 422).
+/// `Internal` it delegates to `service_runtime::Fault`, which logs the fault
+/// detail server-side — so fault logging is structural (one place), not a
+/// per-arm chore, and the same idiom is shared across every
+/// governance-fronted service (ingest, query-api) instead of each carrying
+/// its own copy. The client-facing bytes match the former hand-rolled
+/// responses exactly (opaque `"internal error"` for 500, empty 403, the
+/// message for 400, the `ViolationsBody` JSON for 422).
 pub enum ApiError {
     /// A deterministic client error with a safe, client-visible message (bad IPC,
     /// bad header, unsupported column type, identity names an absent column).
@@ -50,21 +53,16 @@ pub enum ApiError {
     NotFound(Cow<'static, str>),
     /// Model-gate / conformance failures — the 422 body listing the violations.
     Violations(Vec<crate::gate::Violation>),
-    /// A backend/internal fault. `detail` is logged server-side (operator-only);
-    /// the response body stays the opaque `"internal error"`.
-    Internal {
-        context: &'static str,
-        detail: String,
-    },
+    /// A backend/internal fault. The wrapped `Fault` carries the context and
+    /// detail (logged server-side, operator-only, at render time); the
+    /// response body stays the opaque `"internal error"`.
+    Internal(Fault),
 }
 
 impl ApiError {
     /// Build an `Internal` fault, capturing `e`'s `Display` for the server-side log.
     pub fn internal(context: &'static str, e: impl std::fmt::Display) -> Self {
-        ApiError::Internal {
-            context,
-            detail: e.to_string(),
-        }
+        ApiError::Internal(Fault::new(context, e))
     }
 }
 
@@ -80,13 +78,7 @@ impl IntoResponse for ApiError {
                 };
                 (StatusCode::UNPROCESSABLE_ENTITY, Json(body)).into_response()
             }
-            ApiError::Internal { context, detail } => {
-                // The single place ingest logs a backend fault: opaque to the
-                // client, diagnosable for the operator. Closes the class of
-                // unlogged opaque-500 arms (iss-ingest-model-500-unlogged).
-                tracing::error!(error = %detail, "{context}");
-                (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response()
-            }
+            ApiError::Internal(fault) => fault.into_response(),
         }
     }
 }
