@@ -102,6 +102,7 @@ rust_test(
         ":query-api",
         "//src/control-plane/core:core",
         "//src/control-plane/memory:memory",
+        "//src/control-plane/testkit:testkit",
         "//src/services/runtime:runtime",
         "//third-party:async-trait",
         "//third-party:axum",
@@ -1530,7 +1531,6 @@ rust_test(
         ":query-api",
         "//src/control-plane/core:core",
         "//src/control-plane/memory:memory",
-        "//third-party:async-trait",
         "//third-party:tokio",
     ],
 )

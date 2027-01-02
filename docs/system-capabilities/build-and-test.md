@@ -161,7 +161,18 @@ in a sub-contract, and a new sub-contract needs a new test fn in *both*
 adapters — not a new BUCK target, because the postgres fixture holds its
 boot-throttle slot for the whole process lifetime (8 slots shared host-wide),
 so new test fns inside an existing target buy per-behavior failure
-attribution and libtest parallelism at zero slot cost.
+attribution and libtest parallelism at zero slot cost. `testkit` now also
+ships shared test *doubles* — `DelegatingControlPlane` (an `Arc<dyn
+ControlPlane>` inner plus one optional override per concern, `begin()`
+always delegating to inner) and the factory-driven `FaultAcl`/`FaultAuth` —
+which retired four hand-rolled decorators (`FaultAcl`/`FaultAclCp`/`FaultAuth`
+in runtime's `fail_closed_logging`, `GatedOntology`/`GatedControlPlane` in
+query-api's `subscribe_http`) and replaced the `MissingType` ontology stub
+with a second, empty `MemoryControlPlane`; the cost is the loss of the
+`unreachable!` tripwires, so an unexpected ontology call now returns real
+memory behaviour instead of panicking. `CountingAcl` in
+`read_page_single_resolve` stays local (single consumer, borrows its inner,
+test-specific counters) (#708).
 
 **Deterministic clock injection.** `service_runtime` exposes a `Clock` seam
 (`SystemClock` in production, an `Arc`-shared `TestClock` with `set`/`advance`
