@@ -16,12 +16,12 @@ use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use arrow_select::concat::concat_batches;
 use control_plane_core::{
     Catalog, ColumnSpec, ControlPlaneError, DataFile, FileFormat, LineageEvent, NewJob, Result,
-    SnapshotId, TableRef,
+    SnapshotId, StreamKind, TableRef,
 };
 use iceberg::spec::{ListType, NestedField, PrimitiveType, Schema as IceSchema, Type};
 use iceberg::table::Table;
 use iceberg::{Catalog as IceCatalog, NamespaceIdent, TableCreation, TableIdent};
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, Transaction as SqlxTransaction};
 
 use crate::backend;
 use crate::iceberg_catalog::IcebergCatalog;
@@ -1114,13 +1114,9 @@ async fn land_parquet_stream(
         .ok_or_else(|| ControlPlaneError::Validation("stream land: no batches".into()))?;
     let concat = concat_batches(&schema, &batches).map_err(backend)?;
 
-    let StreamTarget {
-        ident,
-        mut ice_table,
-        pinned_uuid,
-        full_columns,
-        ice_arrow,
-    } = prepare_stream_target(catalog, table, columns).await?;
+    // Held by value (not destructured): the CAS-conflict arm hands `&mut target` to
+    // [`reload_handles`], which refreshes BOTH the base and the changelog handle.
+    let mut target = prepare_stream_target(catalog, pool, table, columns).await?;
 
     // Atomic attempt loop, reusing the batch path's retry budget/backoff.
     let mut attempt: u32 = 0;
@@ -1164,36 +1160,29 @@ async fn land_parquet_stream(
         let (buckets, offsets) =
             crate::iceberg_inline::assign_row_framing(&mut tx, tid, bc, columns, &concat).await?;
 
-        // Stamp framing + rewrap under the table's field-id schema (which carries the
-        // framing fields), exactly like the batch path's `coerce_batch_to_ice`.
+        // Stamp framing; the field-id rewrap (and, for CDC, the changelog leg) happens
+        // inside [`stage_stream_appends`], which stages every append on THIS `tx`.
         let stamped = stamp_framing(&concat, &buckets, &offsets)?;
-        let coerced = coerce_batch_to_ice(&stamped, &ice_arrow, &full_columns)?;
 
-        let extras = CommitExtras {
-            lineage: Some(&lineage),
-            data_trigger_tables: std::slice::from_ref(table),
-            reuse_snapshot: Some(at),
-            jobs,
-            // Both halves of the witness: the pre-loop uuid (never the reloaded
-            // `ice_table` — see `StreamTarget::pinned_uuid`) and the mirror row this
-            // attempt ALREADY allocated its offset run under, so the commit tail refuses
-            // rather than projecting those files under a different incarnation.
-            expect_table: Some(crate::iceberg_sql_catalog::TableWitness {
-                metadata_uuid: pinned_uuid,
-                mirror_table_id: Some(tid),
-            }),
-            ..CommitExtras::default()
-        };
-        match crate::iceberg_writer::append_batches_on_tx(
+        // TWO STEPS, deliberately: binding `staged` ends the `&target` borrow before the
+        // match, so the conflict arm below can take `&mut target`. Folding this into
+        // `match stage_stream_appends(..).await? { .. }` is E0502.
+        let staged = stage_stream_appends(
             catalog,
-            &ice_table,
-            vec![coerced],
-            extras,
+            &target,
+            &stamped,
+            StreamAppendCtx {
+                table,
+                tid,
+                at,
+                lineage: &lineage,
+                jobs,
+            },
             &mut tx,
         )
-        .await
-        {
-            Ok(_) => {
+        .await?;
+        match staged {
+            Ok(()) => {
                 // Offsets + snapshot + framing-mirror durable together.
                 tx.commit().await.map_err(backend)?;
                 return Ok(at);
@@ -1206,12 +1195,12 @@ async fn land_parquet_stream(
                 // row; the just-written Parquet is orphaned (fresh UUID next attempt).
                 drop(tx.rollback().await);
                 tokio::time::sleep(crate::iceberg_writer::commit_backoff(
-                    ice_table.identifier(),
+                    target.ice_table.identifier(),
                     attempt,
                     None,
                 ))
                 .await;
-                ice_table = catalog.load_table(&ident).await.map_err(backend)?;
+                reload_handles(catalog, &mut target).await?;
                 attempt += 1;
             }
             Err(e) => {
@@ -1220,6 +1209,131 @@ async fn land_parquet_stream(
             }
         }
     }
+}
+
+/// The scalars a single staging attempt needs alongside the resolved
+/// [`StreamTarget`]: the base table it writes (for the data trigger), the mirror
+/// `table_id` this attempt already allocated its offset run under, the reused
+/// snapshot, the lineage event both legs emit, and the downstream jobs the base leg
+/// enqueues. Bundled rather than grown onto [`stage_stream_appends`]'s arg list.
+struct StreamAppendCtx<'a> {
+    table: &'a TableRef,
+    tid: i64,
+    at: SnapshotId,
+    lineage: &'a LineageEvent,
+    jobs: &'a [NewJob],
+}
+
+/// Stage one attempt's appends on the caller's transaction: the base table always,
+/// and — for a CDC table (`target.clog == Some`) — the IDENTICAL stamped rows to
+/// `<base>__changelog`, so a bulk (direct-to-Parquet) CDC land reaches the changelog
+/// feed the same way an inline land does at flush (#731). A bulk land is `+I`-only
+/// (`stamp_framing` hardcodes the kind), so unlike `iceberg_flush::flush_locked_cdc`
+/// — which derives its base batch via `filter_out_minus_u` — the two legs here write
+/// the same rows.
+///
+/// The nested return type is load-bearing, not a style choice: the outer
+/// `control_plane_core::Result` carries a TERMINAL preparation failure (the coerces),
+/// the inner `iceberg::Result` carries the CAS outcome the caller retries on. A flat
+/// `iceberg::Result<()>` cannot compile — `coerce_batch_to_ice` returns a
+/// `ControlPlaneError` and there is no `From<ControlPlaneError> for iceberg::Error`.
+async fn stage_stream_appends(
+    catalog: &SqlCatalog,
+    target: &StreamTarget,
+    stamped: &RecordBatch,
+    ctx: StreamAppendCtx<'_>,
+    tx: &mut SqlxTransaction<'_, Postgres>,
+) -> Result<iceberg::Result<()>> {
+    // Rewrap under the table's field-id schema (which carries the framing fields),
+    // exactly like the batch path's `coerce_batch_to_ice`.
+    let coerced = coerce_batch_to_ice(stamped, &target.ice_arrow, &target.full_columns)?;
+    let base_res = crate::iceberg_writer::append_batches_on_tx(
+        catalog,
+        &target.ice_table,
+        vec![coerced],
+        CommitExtras {
+            lineage: Some(ctx.lineage),
+            data_trigger_tables: std::slice::from_ref(ctx.table),
+            reuse_snapshot: Some(ctx.at),
+            jobs: ctx.jobs,
+            // Both halves of the witness: the pre-loop uuid (never the reloaded
+            // `ice_table` — see `StreamTarget::pinned_uuid`) and the mirror row this
+            // attempt ALREADY allocated its offset run under, so the commit tail refuses
+            // rather than projecting those files under a different incarnation.
+            expect_table: Some(crate::iceberg_sql_catalog::TableWitness {
+                metadata_uuid: target.pinned_uuid,
+                mirror_table_id: Some(ctx.tid),
+            }),
+            ..CommitExtras::default()
+        },
+        tx,
+    )
+    .await;
+
+    // Changelog: the same rows, append-only — attempted ONLY if the base append staged
+    // cleanly on this tx (the `flush_locked_cdc` gate). Conditional on `clog`, because a
+    // declared LOG table reaches this same code and owns no changelog sibling.
+    let staged = match base_res {
+        Ok(_) => match target.clog.as_ref() {
+            Some(clog) => {
+                let clog_coerced =
+                    coerce_batch_to_ice(stamped, &clog.ice_arrow, &target.full_columns)?;
+                crate::iceberg_writer::append_batches_on_tx(
+                    catalog,
+                    &clog.ice_table,
+                    vec![clog_coerced],
+                    CommitExtras {
+                        // Mirrors `flush_locked_cdc`'s changelog leg: lineage, and
+                        // deliberately NOT `reuse_snapshot` (that routes to
+                        // `set_iceberg_snapshot_id`, an UPDATE that would clobber the
+                        // base's `iceberg_snapshot_id` correlation), NOT `jobs` and NOT
+                        // `data_trigger_tables` (the base leg fires both; the changelog
+                        // is not new user-visible data). Stronger than the flush path's
+                        // changelog leg, which passes no witness at all and lets
+                        // `append_batches_on_tx` self-pin from the RELOADED handle.
+                        lineage: Some(ctx.lineage),
+                        expect_table: Some(crate::iceberg_sql_catalog::TableWitness {
+                            metadata_uuid: clog.pinned_uuid,
+                            mirror_table_id: clog.mirror_table_id,
+                        }),
+                        ..CommitExtras::default()
+                    },
+                    tx,
+                )
+                .await
+            }
+            None => Ok(Vec::new()),
+        },
+        Err(e) => Err(e),
+    };
+
+    match staged {
+        Ok(_) => {
+            // Wake subscribers from INSIDE the tx: `pg_notify` is buffered until commit,
+            // so a rolled-back land stays silent. No condition — every path that reaches
+            // `land_parquet_stream` is a declared stream table (`claim_stream_mode`
+            // committed that), log and CDC alike, matching the inline site's behavior.
+            crate::stream::pg_notify_changelog(&mut **tx, ctx.tid).await?;
+            Ok(Ok(()))
+        }
+        Err(e) => Ok(Err(e)),
+    }
+}
+
+/// Reload every Iceberg handle the attempt loop commits against, after a lost CAS.
+///
+/// `pinned_uuid` / `ice_arrow` are deliberately NOT re-derived here. This diverges
+/// from `iceberg_flush::flush_locked_cdc`, which re-checks both inside its loop on the
+/// principle that "a reload must not inherit a check made before it"; this path
+/// follows [`StreamTarget::pinned_uuid`]'s contract instead, where the witness
+/// REFUSES a changed identity rather than trusting a re-check against it. Re-pinning
+/// from a reloaded handle is precisely the rebase the witness exists to catch.
+async fn reload_handles(catalog: &SqlCatalog, target: &mut StreamTarget) -> Result<()> {
+    target.ice_table = catalog.load_table(&target.ident).await.map_err(backend)?;
+    if let Some(clog) = target.clog.as_mut() {
+        clog.ice_table = catalog.load_table(&clog.ident).await.map_err(backend)?;
+    }
+    Ok(())
 }
 
 /// The Iceberg side of a stream write's target, resolved ONCE before
@@ -1245,6 +1359,31 @@ struct StreamTarget {
     full_columns: Vec<ColumnSpec>,
     /// The table's field-id Arrow schema, already checked against `full_columns`.
     ice_arrow: SchemaRef,
+    /// The `<base>__changelog` sibling this write dual-writes — `Some` iff the
+    /// committed registry says `kind = 'cdc'`. `None` for a declared LOG table, which
+    /// owns no changelog, so every changelog-leg step is conditional on it.
+    clog: Option<ChangelogTarget>,
+}
+
+/// The `<base>__changelog` sibling a CDC bulk land dual-writes, resolved once
+/// OUTSIDE [`land_parquet_stream`]'s attempt loop (by [`resolve_changelog_target`])
+/// so its uuid witness cannot rebase onto a reload — the same contract as
+/// [`StreamTarget::pinned_uuid`].
+struct ChangelogTarget {
+    /// The changelog's Iceberg identifier, kept so the CAS-conflict reload can
+    /// refresh this handle alongside the base's.
+    ident: TableIdent,
+    /// The loaded changelog handle the next attempt commits against.
+    ice_table: Table,
+    /// The changelog identity this write starts against — from the FIRST load only.
+    pinned_uuid: uuid::Uuid,
+    /// The changelog's field-id Arrow schema, already checked against the base's
+    /// `full_columns` (the two tables share one physical schema).
+    ice_arrow: SchemaRef,
+    /// `StreamMeta.changelog_table_id` — the changelog's mirror row, giving the
+    /// changelog leg the commit-tail drop guard the base leg has. `None` (a CDC row
+    /// never given its pointer) simply disables that half of the witness.
+    mirror_table_id: Option<i64>,
 }
 
 /// Resolve the stream write's Iceberg target and pin the identity it starts against.
@@ -1259,6 +1398,7 @@ struct StreamTarget {
 /// lifted out before it. The calls, their order, and their error types are unchanged.
 async fn prepare_stream_target(
     catalog: &SqlCatalog,
+    pool: &PgPool,
     table: &TableRef,
     columns: &[ColumnSpec],
 ) -> Result<StreamTarget> {
@@ -1281,13 +1421,110 @@ async fn prepare_stream_target(
     // Checked BEFORE the attempt loop, so no offset run is ever reserved for a write whose
     // stamped framing `coerce_batch_to_ice` would silently drop.
     let ice_arrow = checked_arrow_schema(table, &ice_table, &full_columns)?;
+    // Resolved HERE rather than as a second call in `land_parquet_stream`: every new
+    // `?` call site in that function costs +1 cyclomatic, and it is already at the
+    // complexity register's ceiling. This function is at cc 5 with it.
+    let clog = resolve_changelog_target(catalog, pool, table, columns, &full_columns).await?;
     Ok(StreamTarget {
         ident,
         ice_table,
         pinned_uuid,
         full_columns,
         ice_arrow,
+        clog,
     })
+}
+
+/// Resolve the `<base>__changelog` target a CDC bulk land dual-writes, or `None` for
+/// a declared LOG table. Runs once, BEFORE [`land_parquet_stream`]'s attempt loop and
+/// before any offset run is reserved.
+///
+/// CDC-ness is read from the COMMITTED registry, not from this call's `StreamDecl`:
+/// `claim_stream_mode` commits the declaration before `land_parquet` routes here, and
+/// the `StreamDecl::None` re-land of an already-declared CDC table (which
+/// `reconcile_stream_mode`'s `(None, existing)` arm answers from the registry) carries
+/// no CDC marker of its own. Because entry here PROVES a committed declaration, a
+/// missing live mirror row or missing registry row is an invariant violation and is
+/// raised loudly — answering `Ok(None)` there would silently reproduce #731 whenever a
+/// concurrent `drop_table` raced the claim.
+async fn resolve_changelog_target(
+    catalog: &SqlCatalog,
+    pool: &PgPool,
+    table: &TableRef,
+    columns: &[ColumnSpec],
+    full_columns: &[ColumnSpec],
+) -> Result<Option<ChangelogTarget>> {
+    // Scoped so the pooled connection is released before any object-store work below.
+    let meta = {
+        let mut conn = pool.acquire().await.map_err(backend)?;
+        let Some(tid) = live_table_id(&mut conn, &table.schema, &table.name).await? else {
+            return Err(ControlPlaneError::Backend(
+                "bulk cdc land: no live mirror row for an already-claimed stream table".into(),
+            ));
+        };
+        let Some(meta) = crate::stream::pg_stream_meta(&mut *conn, tid).await? else {
+            return Err(ControlPlaneError::Backend(
+                "bulk cdc land: no stream registry row for an already-claimed stream table".into(),
+            ));
+        };
+        meta
+    };
+    if meta.kind == StreamKind::Log {
+        return Ok(None);
+    }
+
+    let clog_ref = changelog_table_ref(table);
+    // Idempotent backstop: `land_cdc` creates the changelog's Iceberg metadata only
+    // when THIS call's `decl` is `Cdc`, so the `StreamDecl::None` re-land arrives with
+    // none. Mirrors `flush_locked_cdc`'s own backstop and carries the same documented
+    // orphan wart (create-if-absent, after the declare, so it cannot trip
+    // `pg_refuse_changelog_adoption`).
+    ensure_iceberg_table(catalog, &clog_ref, columns, true).await?;
+
+    // Mirror-side pre-flight, PRE-LOOP — `checked_arrow_schema` below inspects the
+    // changelog's ICEBERG schema, but #703's wedge is a framed Iceberg schema over an
+    // UNFRAMED mirror, which would otherwise fail opaquely as `schema evolution
+    // unsupported: new column "loom_change_kind" is not nullable`. Kept out of the
+    // attempt loop because it acquires its own connection (a second checkout while the
+    // write tx holds one) and because it must run before any offset run is reserved.
+    match IcebergCatalog::new(pool.clone())
+        .current_snapshot(&clog_ref)
+        .await
+    {
+        Ok(snap) => {
+            crate::iceberg_flush::refuse_unframed_changelog(
+                pool,
+                &clog_ref,
+                full_columns,
+                snap.id,
+                "bulk cdc land",
+            )
+            .await?;
+        }
+        // A genesis changelog has no snapshot yet — nothing to refuse, the same
+        // empty-mirror state `refuse_unframed_changelog` already tolerates.
+        Err(ControlPlaneError::NotFound(_)) => {}
+        Err(e) => return Err(e),
+    }
+
+    let ident = TableIdent::new(
+        NamespaceIdent::new(clog_ref.schema.clone()),
+        clog_ref.name.clone(),
+    );
+    let ice_table = catalog.load_table(&ident).await.map_err(backend)?;
+    // This FIRST load is what the changelog witness is pinned to; see
+    // `ChangelogTarget::pinned_uuid`.
+    let pinned_uuid = ice_table.metadata().uuid();
+    // Refuses a legacy unframed changelog with `physical schema disagrees:` before any
+    // offset run is reserved — which is why this, too, is pre-loop.
+    let ice_arrow = checked_arrow_schema(&clog_ref, &ice_table, full_columns)?;
+    Ok(Some(ChangelogTarget {
+        ident,
+        ice_table,
+        pinned_uuid,
+        ice_arrow,
+        mirror_table_id: meta.changelog_table_id,
+    }))
 }
 
 /// Append the three log-framing columns to `batch` in fixed order —

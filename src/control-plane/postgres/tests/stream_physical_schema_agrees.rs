@@ -390,23 +390,37 @@ async fn a_small_inline_land_at_a_cdc_changelog_is_refused() {
          refusal, not accepted; got {res:?}"
     );
 
-    // The refusal must leave the changelog's live mirror with ZERO columns — no unframed
+    // The refusal must not have touched the changelog's live mirror schema — no unframed
     // projection committed on the way to the refusal.
-    let live_cols: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(
-        "select count(*) from iceberg_mirror.column c join iceberg_mirror.table t \
+    //
+    // This used to assert ZERO live columns, which stopped being the baseline when the bulk
+    // CDC land DUAL-WRITES the changelog (#731): `declare_cdc_changelog`'s `never_inline()`
+    // land now commits the changelog's framed projection as part of the setup, so the
+    // changelog arrives here already carrying `full_columns`. The falsifiable property is
+    // unchanged and is still exactly what #703 is about — the refused write must not have
+    // clobbered that with the bare user list — so assert the NAMES, which catches an
+    // unframed clobber (`["id"]`) that a bare count would not distinguish from a reorder.
+    let live_cols: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(
+        "select c.column_name from iceberg_mirror.column c join iceberg_mirror.table t \
          on t.table_id = c.table_id \
          where t.table_namespace = $1 and t.table_name = $2 \
-           and t.end_snapshot is null and c.end_snapshot is null",
+           and t.end_snapshot is null and c.end_snapshot is null \
+         order by c.column_order",
     ))
     .bind(&clog.schema)
     .bind(&clog.name)
-    .fetch_one(&pool)
+    .fetch_all(&pool)
     .await
-    .expect("live column count for the changelog");
+    .expect("live columns for the changelog");
+    let want_cols: Vec<String> = columns()
+        .iter()
+        .map(|c| c.name.clone())
+        .chain(framing_column_specs().iter().map(|c| c.name.clone()))
+        .collect();
     assert_eq!(
-        live_cols, 0,
-        "the refused inline land must not have registered any live mirror columns for the \
-         changelog, got {live_cols}"
+        live_cols, want_cols,
+        "the refused inline land must leave the changelog's framed mirror schema intact, \
+         not replace it with an unframed projection"
     );
 
     // And the wedge must actually be gone: a normal flush of the BASE table must still
