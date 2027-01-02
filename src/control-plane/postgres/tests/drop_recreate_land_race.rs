@@ -204,9 +204,12 @@ async fn a_land_whose_table_was_dropped_with_no_recreate_projects_nothing() {
         .err()
         .expect("a land onto a dropped table must be refused");
     // `load_table` on an absent pointer raises `no_such_table_err`
-    // (`iceberg_sql_catalog/error.rs`), which is an `Unexpected` naming the ident —
-    // crucially NOT the retryable `CatalogCommitConflicts`, and nothing between here
-    // and there remaps it.
+    // (`iceberg_sql_catalog/error.rs`), which is an `Unexpected` — crucially NOT the
+    // retryable `CatalogCommitConflicts` — and nothing between here and there remaps
+    // it. Deliberately NOT asserted on: that the message names the table. The fixture's
+    // name is the single character `"t"`, which the static prefix "No such table"
+    // already contains, so any such assertion passes even if the ident were never
+    // interpolated.
     assert_eq!(
         err.kind(),
         ErrorKind::Unexpected,
@@ -215,10 +218,6 @@ async fn a_land_whose_table_was_dropped_with_no_recreate_projects_nothing() {
     assert!(
         err.to_string().contains("No such table"),
         "the refusal must be `load_table`'s absent-pointer error; got: {err}"
-    );
-    assert!(
-        err.to_string().contains(&table.name),
-        "the refusal must name the table; got: {err}"
     );
     assert_eq!(
         live_files_by_name(&pool, &table).await,
