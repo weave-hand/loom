@@ -24,7 +24,9 @@ use control_plane_postgres::iceberg_inline::{inline_append, write_inline_delta};
 use control_plane_postgres::iceberg_landing::{
     CdcDecl, InlineLimits, changelog_table_ref, framing_column_specs, land, land_cdc,
 };
-use control_plane_postgres::iceberg_mirror::{ensure_table, next_snapshot};
+use control_plane_postgres::iceberg_mirror::{
+    ProjectedColumn, ensure_table, next_snapshot, project_columns,
+};
 use loom_test_seed::create_iceberg_table;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use stream_race_support::{body, columns, harness, iceberg_field_names, lineage, never_inline};
@@ -664,4 +666,90 @@ async fn a_repeated_cdc_declare_does_not_trip_the_adoption_guard() {
     )
     .await
     .expect("land cdc");
+}
+
+/// Diagnosis for an ALREADY-poisoned deployment (#703 Task 5): the CDC flush must NAME an
+/// already-unframed changelog mirror, not fail opaquely with the iceberg-evolution error.
+/// Tasks 1-4 close the doors that let a changelog's mirror go unframed in the first place —
+/// this test re-creates the pre-fix POISONED state directly (the inline door those tasks
+/// closed can no longer be reached), by planting a bare `[id]` mirror projection on the
+/// changelog's own `iceberg_mirror.column` rows, bypassing every write-path guard.
+///
+/// Ordering is load-bearing: the poisoned column row is projected at `at0` — the SAME
+/// snapshot `ensure_table` allocates for both the base and the changelog mirror rows, and
+/// committed BEFORE `inline_append` ever runs. `live_columns` filters `begin_snapshot <=
+/// current.id`, and `current` is the snapshot the flush enters with; a column planted at a
+/// snapshot allocated after the base's last write would be invisible to the guard and this
+/// test would pass for the wrong reason (green without the guard doing anything).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cdc_flush_with_an_unframed_changelog_mirror_is_refused_by_name() {
+    let fx = PgFixture::shared();
+    let (cp, _db, _wh, catalog, pool) = harness(fx).await;
+    let table = table_ref();
+    let clog = changelog_table_ref(&table);
+
+    // Raw route: ensure_table both the base and the changelog's mirror rows in one tx, at
+    // the same snapshot, then commit before anything else happens.
+    let mut tx = pool.begin().await.expect("begin");
+    let at0 = next_snapshot(&mut tx, None).await.expect("next_snapshot");
+    let tid = ensure_table(&mut tx, &table.schema, &table.name, at0)
+        .await
+        .expect("ensure_table base");
+    let clog_tid = ensure_table(&mut tx, &clog.schema, &clog.name, at0)
+        .await
+        .expect("ensure_table changelog");
+
+    // Poison the changelog's mirror: ONE unframed column, planted at `at0` — before the
+    // base's inline rows exist, so it is live at whatever snapshot the flush reads as
+    // `current`.
+    project_columns(
+        &mut tx,
+        clog_tid,
+        at0,
+        &[ProjectedColumn {
+            order: 0,
+            name: "id".into(),
+            iceberg_type: "long".into(),
+            nullable: false,
+        }],
+    )
+    .await
+    .expect("project_columns: poison the changelog mirror");
+    tx.commit().await.expect("commit");
+
+    cp.declare_cdc(tid, 2, "id", MergeEngine::LastRow)
+        .await
+        .expect("declare_cdc");
+    cp.set_changelog_table_id(tid, clog_tid)
+        .await
+        .expect("set_changelog_table_id");
+
+    // Seed base inline rows AFTER the poison is committed, then flush.
+    let (_schema, batches) = body(3);
+    inline_append(
+        &pool,
+        &table,
+        &columns(),
+        &batches[0],
+        lineage(),
+        None,
+        None,
+    )
+    .await
+    .expect("inline append");
+
+    let res = flush_table(&catalog, &pool, &table, RunId(uuid::Uuid::new_v4())).await;
+
+    let want_name = format!("{}.{}", clog.schema, clog.name);
+    assert!(
+        matches!(&res, Err(ControlPlaneError::Validation(msg)) if msg.contains(&want_name)),
+        "a CDC flush against an already-unframed changelog mirror must be refused by name \
+         ({want_name}); got {res:?}"
+    );
+    assert!(
+        !matches!(&res, Err(ControlPlaneError::Validation(msg))
+                  if msg.contains("schema evolution unsupported:")),
+        "the refusal must be the named #703 diagnosis, not the opaque iceberg schema-\
+         evolution error the pre-fix flush produced; got {res:?}"
+    );
 }
