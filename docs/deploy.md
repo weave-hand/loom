@@ -390,7 +390,7 @@ Kubernetes' default `failureThreshold` of 3 — and the kubelet restarted the
 container **mid-migration**.
 
 The budget is `periodSeconds: 5 × startupProbe.failureThreshold` (default
-`60`) = a **5-minute** boot by default, polled with `timeoutSeconds: 3` —
+`60`) — **5 minutes** out of the box — polled with `timeoutSeconds: 3`,
 matching ingest's and query-api's liveness probes, and deliberately more
 generous than the worker's and the engine sidecars' (which set none and take
 the kubelet's 1 s default). Raise it for a large schema or a slow database
@@ -417,7 +417,7 @@ longer `helm --wait --timeout`.
 It is rendered **unconditionally**, regardless of `migrations.mode` —
 harmless when the schema is already applied (the probe passes as soon as the
 listener binds, typically within one 5 s period), and it keeps the templates
-uniform rather than conditional. Be accurate per container, though: **the
+uniform rather than conditional. It is not uniformly *needed*, though: **the
 worker container never migrates.** The `worker` container in
 `templates/worker.yaml` gets no `loom.migrateOnBootEnv` and no `LOOM_DB_*`;
 only its `engine` sidecar does, because the engine owns Postgres. The worker
