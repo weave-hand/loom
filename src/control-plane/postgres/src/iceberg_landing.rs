@@ -1114,28 +1114,13 @@ async fn land_parquet_stream(
         .ok_or_else(|| ControlPlaneError::Validation("stream land: no batches".into()))?;
     let concat = concat_batches(&schema, &batches).map_err(backend)?;
 
-    // The Iceberg table, created WITH framing so its physical schema (and thus the
-    // mirror, via `columns_of` on the commit) carries loom_change_kind/bucket/offset.
-    // Idempotent + outside the tx (a rolled-back retry leaves the created table for
-    // the next attempt, exactly as the batch path leaves it). `include_framing = true`
-    // is safe here because `claim_stream_mode` has already COMMITTED this table's
-    // stream mode — a concurrent creator reads the same decision, so the create
-    // converges instead of diverging (#623). A batch table asked to convert never
-    // reaches this line: the claim refuses it first. The `reconcile_stream_mode` call
-    // below is now the idempotent redeclare arm.
-    ensure_iceberg_table(catalog, table, columns, true).await?;
-    let ns = NamespaceIdent::new(table.schema.clone());
-    let ident = TableIdent::new(ns, table.name.clone());
-    let mut ice_table = catalog.load_table(&ident).await.map_err(backend)?;
-    // The identity this write starts against, pinned OUTSIDE the attempt loop. It must
-    // come from this FIRST load and never from the reloaded `ice_table` below: the
-    // reload on a CAS conflict is exactly what would rebase the witness onto a table
-    // recreated under us, which is the race the witness exists to catch.
-    let pinned_uuid = ice_table.metadata().uuid();
-    let full_columns = augment_with_framing(columns, true);
-    // Checked BEFORE the attempt loop, so no offset run is ever reserved for a write whose
-    // stamped framing `coerce_batch_to_ice` would silently drop.
-    let ice_arrow = checked_arrow_schema(table, &ice_table, &full_columns)?;
+    let StreamTarget {
+        ident,
+        mut ice_table,
+        pinned_uuid,
+        full_columns,
+        ice_arrow,
+    } = prepare_stream_target(catalog, table, columns).await?;
 
     // Atomic attempt loop, reusing the batch path's retry budget/backoff.
     let mut attempt: u32 = 0;
@@ -1190,9 +1175,9 @@ async fn land_parquet_stream(
             reuse_snapshot: Some(at),
             jobs,
             // Both halves of the witness: the pre-loop uuid (never the reloaded
-            // `ice_table`, see above) and the mirror row this attempt ALREADY allocated
-            // its offset run under, so the commit tail refuses rather than projecting
-            // those files under a different incarnation.
+            // `ice_table` — see `StreamTarget::pinned_uuid`) and the mirror row this
+            // attempt ALREADY allocated its offset run under, so the commit tail refuses
+            // rather than projecting those files under a different incarnation.
             expect_table: Some(crate::iceberg_sql_catalog::TableWitness {
                 metadata_uuid: pinned_uuid,
                 mirror_table_id: Some(tid),
@@ -1235,6 +1220,74 @@ async fn land_parquet_stream(
             }
         }
     }
+}
+
+/// The Iceberg side of a stream write's target, resolved ONCE before
+/// [`land_parquet_stream`]'s attempt loop by [`prepare_stream_target`].
+///
+/// Everything here is either immutable for the whole write (`ident`, `pinned_uuid`,
+/// `full_columns`, `ice_arrow`) or replaced wholesale by the loop's CAS-conflict
+/// reload (`ice_table`, via `ident`). In particular `pinned_uuid` is the identity the
+/// write STARTS against and is deliberately NOT refreshed from a reloaded handle —
+/// see the field note below.
+struct StreamTarget {
+    /// The Iceberg identifier, kept so the attempt loop can reload the handle after a
+    /// CAS conflict.
+    ident: TableIdent,
+    /// The loaded handle the next attempt commits against.
+    ice_table: Table,
+    /// The identity this write starts against, pinned OUTSIDE the attempt loop. It
+    /// must come from the FIRST load and never from the `ice_table` the loop reloads:
+    /// the reload on a CAS conflict is exactly what would rebase the witness onto a
+    /// table recreated under us, which is the race the witness exists to catch.
+    pinned_uuid: uuid::Uuid,
+    /// The declared columns plus the three framing columns.
+    full_columns: Vec<ColumnSpec>,
+    /// The table's field-id Arrow schema, already checked against `full_columns`.
+    ice_arrow: SchemaRef,
+}
+
+/// Resolve the stream write's Iceberg target and pin the identity it starts against.
+///
+/// One-time, pre-attempt-loop preparation: create-if-absent, load, pin the metadata
+/// uuid, and validate the physical schema. No Postgres transaction is open yet, so an
+/// early return here has no rollback to entangle with — which is why this whole block
+/// lifts cleanly out of [`land_parquet_stream`].
+///
+/// Extracted from [`land_parquet_stream`] because the function was over the complexity
+/// register's SLOC threshold — the same reason its per-row framing assignment was
+/// lifted out before it. The calls, their order, and their error types are unchanged.
+async fn prepare_stream_target(
+    catalog: &SqlCatalog,
+    table: &TableRef,
+    columns: &[ColumnSpec],
+) -> Result<StreamTarget> {
+    // The Iceberg table, created WITH framing so its physical schema (and thus the
+    // mirror, via `columns_of` on the commit) carries loom_change_kind/bucket/offset.
+    // Idempotent + outside the tx (a rolled-back retry leaves the created table for
+    // the next attempt, exactly as the batch path leaves it). `include_framing = true`
+    // is safe here because `claim_stream_mode` has already COMMITTED this table's
+    // stream mode — a concurrent creator reads the same decision, so the create
+    // converges instead of diverging (#623). A batch table asked to convert never
+    // reaches this line: the claim refuses it first. The `reconcile_stream_mode` call
+    // in the attempt loop is now the idempotent redeclare arm.
+    ensure_iceberg_table(catalog, table, columns, true).await?;
+    let ns = NamespaceIdent::new(table.schema.clone());
+    let ident = TableIdent::new(ns, table.name.clone());
+    let ice_table = catalog.load_table(&ident).await.map_err(backend)?;
+    // This FIRST load is what the witness is pinned to; see `StreamTarget::pinned_uuid`.
+    let pinned_uuid = ice_table.metadata().uuid();
+    let full_columns = augment_with_framing(columns, true);
+    // Checked BEFORE the attempt loop, so no offset run is ever reserved for a write whose
+    // stamped framing `coerce_batch_to_ice` would silently drop.
+    let ice_arrow = checked_arrow_schema(table, &ice_table, &full_columns)?;
+    Ok(StreamTarget {
+        ident,
+        ice_table,
+        pinned_uuid,
+        full_columns,
+        ice_arrow,
+    })
 }
 
 /// Append the three log-framing columns to `batch` in fixed order —
