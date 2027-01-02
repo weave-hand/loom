@@ -190,6 +190,36 @@ shared include) precisely so this stays a decision rather than an accident.
 {{- end -}}
 
 {{/*
+Graceful-shutdown drain-bound env, shared by all five service containers
+(ingest; query-api + its engine sidecar; worker + its engine sidecar): emits
+LOOM_SHUTDOWN_TIMEOUT_MS from shutdown.timeoutMs. Deliberately does NOT emit
+LOOM_SHUTDOWN_DELAY_MS — the pre-drain delay is wired inline on the ingest and
+query-api containers only (see their templates), since only those two are
+routed HTTP services whose brief /readyz-503 lag needs covering; adding it here
+would also delay the worker and the engine sidecars, which nothing ever routes
+to on readiness and would just lengthen every rollout for no benefit.
+
+Also fails the render when delayMs + timeoutMs would not fit inside
+terminationGracePeriodSeconds — a mis-set value must be a loud render error, not
+a pod that gets SIGKILLed by the kubelet mid-drain.
+*/}}
+{{- define "loom.shutdownEnv" -}}
+{{- /* int64-cast: values.yaml defaults decode as float64 (via the YAML->JSON
+       intermediate helm uses), while --set overrides decode as int64 — mixing
+       the two into a bare %d verb misrenders the float64 side (e.g.
+       "%!d(float64=20000)"), so every operand is cast before either the
+       arithmetic or the message. */ -}}
+{{- $delay := .Values.shutdown.delayMs | int64 -}}
+{{- $timeout := .Values.shutdown.timeoutMs | int64 -}}
+{{- $grace := .Values.shutdown.terminationGracePeriodSeconds | int64 -}}
+{{- if gt (add $delay $timeout) (mul $grace 1000) -}}
+{{- fail (printf "shutdown.delayMs (%d) + shutdown.timeoutMs (%d) must not exceed shutdown.terminationGracePeriodSeconds * 1000 (%d)" $delay $timeout (mul $grace 1000)) -}}
+{{- end }}
+- name: LOOM_SHUTDOWN_TIMEOUT_MS
+  value: {{ $timeout | quote }}
+{{- end -}}
+
+{{/*
 Render a service container image ref: digest-pinned when .digest is set
 (release builds), else repository:tag.
 */}}

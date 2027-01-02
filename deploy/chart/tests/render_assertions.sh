@@ -391,4 +391,51 @@ job "$OTLPOUT" | has 'name: LOOM_MIGRATE'
 job "$OTLPOUT" | hasnt 'LOOM_ADMIN_ADDR'
 job "$OTLPOUT" | hasnt 'LOOM_OTLP'
 
+env_value() { grep -A1 "name: $1\$" | grep -E '^ +value:' | tr -d ' "' | sed 's/^value://'; }
+
+echo "== graceful shutdown: delay on the two HTTP services only, bound on all five =="
+OUT="$(helm template loom "$CHART")"
+[ "$(ingest_deploy "$OUT" | container ingest | env_value LOOM_SHUTDOWN_DELAY_MS)" = "5000" ] \
+  || fail "ingest shutdown delay"
+[ "$(qapi_deploy "$OUT" | container query-api | env_value LOOM_SHUTDOWN_DELAY_MS)" = "5000" ] \
+  || fail "query-api shutdown delay"
+# Only ingest + query-api: nothing routes to the worker or the engine sidecar on
+# readiness, so a pre-drain delay there would just lengthen every rollout.
+[ "$(echo "$OUT" | grep -c 'name: LOOM_SHUTDOWN_DELAY_MS')" = "2" ] \
+  || fail "expected exactly 2 LOOM_SHUTDOWN_DELAY_MS"
+[ "$(echo "$OUT" | grep -c 'name: LOOM_SHUTDOWN_TIMEOUT_MS')" = "5" ] \
+  || fail "expected 5 LOOM_SHUTDOWN_TIMEOUT_MS"
+# The one-shot migrator never serves, so it drains nothing.
+job "$OUT" | has 'name: LOOM_MIGRATE'
+job "$OUT" | hasnt 'LOOM_SHUTDOWN_'
+
+echo "== graceful shutdown: the grace period covers delay + bound =="
+# The env MUST be read through container(), not off the whole Deployment: the
+# query-api pod has TWO containers carrying LOOM_SHUTDOWN_TIMEOUT_MS (query-api
+# and its engine sidecar), so a Deployment-scoped `grep -A1 | tr -dc '0-9'`
+# deletes the newline between them and yields "2000020000". `| head -1` is NOT
+# the fix — it violates the read-to-EOF rule at the top of this file.
+# terminationGracePeriodSeconds is pod-level, so one per Deployment document.
+assert_grace() { # $1 = deployment extractor fn, $2 = main container name
+  local grace delay bound
+  grace="$("$1" "$OUT" | grep 'terminationGracePeriodSeconds:' | tr -dc '0-9')"
+  [ -n "$grace" ] || fail "$2: no terminationGracePeriodSeconds"
+  delay="$("$1" "$OUT" | container "$2" | env_value LOOM_SHUTDOWN_DELAY_MS)"
+  bound="$("$1" "$OUT" | container "$2" | env_value LOOM_SHUTDOWN_TIMEOUT_MS)"
+  [ -n "$delay" ] && [ -n "$bound" ] || fail "$2: missing shutdown env"
+  [ "$(( grace * 1000 ))" -ge "$(( delay + bound ))" ] \
+    || fail "$2: terminationGracePeriodSeconds ${grace}s is shorter than delay+bound $(( delay + bound ))ms"
+}
+assert_grace ingest_deploy ingest
+assert_grace qapi_deploy query-api
+# The worker takes no delay, but its pod must still declare the grace period
+# explicitly rather than inheriting Kubernetes' implicit default — otherwise
+# raising shutdown.terminationGracePeriodSeconds would silently skip it.
+worker_deploy "$OUT" | has 'terminationGracePeriodSeconds:'
+
+echo "== graceful shutdown: an over-long delay+bound is caught at render time =="
+if helm template loom "$CHART" --set shutdown.delayMs=20000 >/dev/null 2>&1; then
+  fail "delayMs + timeoutMs exceeding the grace period should fail rendering"
+fi
+
 echo "ALL ASSERTIONS PASSED"

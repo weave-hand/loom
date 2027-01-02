@@ -117,6 +117,23 @@ engine:
 # Service lock-timeout (ms) -> LOOM_LOCK_TIMEOUT_MS.
 lockTimeoutMs: 5000
 
+# --- Graceful shutdown ---------------------------------------------------------
+# On pod deletion Kubernetes marks the pod Terminating and pulls it from ready
+# endpoints IN PARALLEL with sending SIGTERM — but kube-proxy and the gateway
+# keep routing to it for a short lag behind that removal. delayMs keeps the
+# listener accepting (answering an honest /readyz 503, not refusing the
+# connection) across that lag, via LOOM_SHUTDOWN_DELAY_MS; the drain that
+# follows is then bounded by timeoutMs, via LOOM_SHUTDOWN_TIMEOUT_MS. So the pod
+# needs at least delayMs + timeoutMs (5000 + 20000 = 25000ms = 25s) of grace,
+# which terminationGracePeriodSeconds (30s) covers with headroom; loom.shutdownEnv
+# fails the render if it doesn't. The delay applies ONLY to ingest and query-api
+# (see loom.shutdownEnv) — nothing routes to the worker or the engine sidecar on
+# readiness, so a pre-drain delay there would just lengthen every rollout.
+shutdown:
+  delayMs: 5000
+  timeoutMs: 20000
+  terminationGracePeriodSeconds: 30
+
 # --- Observability ------------------------------------------------------------
 # Metrics are PUSHED over OTLP/gRPC to a collector; loom serves no scrape
 # endpoint. Disabled by default: with otlpEndpoint empty the chart emits no

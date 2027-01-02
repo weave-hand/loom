@@ -18,6 +18,11 @@ spec:
         app.kubernetes.io/component: worker
     spec:
       serviceAccountName: {{ include "loom.serviceAccountName" . }}
+      # No pre-drain delay on the worker (see loom.shutdownEnv), but the pod
+      # still needs this declared explicitly — otherwise it would inherit
+      # Kubernetes' implicit 30s default and silently drift out of sync the day
+      # shutdown.terminationGracePeriodSeconds is raised.
+      terminationGracePeriodSeconds: {{ .Values.shutdown.terminationGracePeriodSeconds }}
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
       containers:
@@ -58,6 +63,7 @@ spec:
             - name: TMPDIR
               value: /tmp
             {{- include "loom.observabilityEnv" . | nindent 12 }}
+            {{- include "loom.shutdownEnv" . | nindent 12 }}
           {{- include "loom.startupProbe" (dict "path" "/healthz" "port" "admin" "failureThreshold" .Values.startupProbe.failureThreshold) | nindent 10 }}
           # Probed over the admin listener (see the `ports` comment above).
           # /readyz turns 200 once the job loop is running; /healthz is 200 for
@@ -122,6 +128,7 @@ spec:
             {{- include "loom.dbEnv" . | nindent 12 }}
             {{- include "loom.migrateOnBootEnv" . | nindent 12 }}
             {{- include "loom.observabilityEnv" . | nindent 12 }}
+            {{- include "loom.shutdownEnv" . | nindent 12 }}
           {{- include "loom.startupProbe" (dict "path" "/healthz" "port" "engine-admin" "failureThreshold" .Values.startupProbe.failureThreshold) | nindent 10 }}
           # Probed over the admin listener, same as the query-api pod's sidecar.
           readinessProbe:
