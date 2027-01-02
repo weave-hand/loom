@@ -38,12 +38,16 @@ Spec/plan: `docs/superpowers/{specs,plans}/2026-06-30-yew-wasm-ui-experiment*`.
 
 The workspace location lives in the **URL fragment**:
 `#/{surface}[/{selection}][?tab=…&sort=…&dir=…&project=…]` — e.g.
-`#/catalog/main.orders?tab=preview`. query-api's `with_static`
-(`src/services/query-api/src/web_static.rs`) *does* attach an SPA fallback, so path
-routes would survive a reload when query-api serves the bundle — but they would not
-under `buck2 run //src/ui:serve` (a bare `python3 -m http.server`) nor on a static
-host in the detached/CORS topology that same module supports. The fragment reaches
-no server, so the URL grammar is independent of how the bundle is served — and it
+`#/catalog/main.orders?tab=preview`. loom serves the bundle with no path
+rewrite anywhere loom controls it — not query-api's `ServeDir`
+(`src/services/query-api/src/web_static.rs`), not `buck2 run //src/ui:serve`'s
+bare `python3 -m http.server` — and cannot assume one on an arbitrary static
+host in the detached/CORS topology that same module supports (rewriting to
+`index.html` is in fact the standard config there — an S3 error document, a
+Netlify `/* /index.html 200`, an nginx `try_files … /index.html`). Even where a
+host is configured to rewrite, the bundle's relative asset URLs (`./config.js`,
+`./app.js`) mean a *nested* path could not boot anyway. The fragment reaches no
+server, so the URL grammar is independent of how the bundle is served — and it
 kept the whole change inside `src/ui/`.
 
 - The pure model is `loom_ui_core::route` (`src/route.rs`) — the grammar, total

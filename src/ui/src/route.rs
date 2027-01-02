@@ -2,12 +2,16 @@
 //! Catalog — the list controls, all encoded in the URL so a view is linkable and
 //! survives a reload.
 //!
-//! **Why the fragment and not a path.** query-api's static serving does have an
-//! SPA fallback, so path routes would survive a reload when it serves the bundle.
-//! They would not under `buck2 run //src/ui:serve` (a bare `python3 -m
-//! http.server`) nor on an arbitrary static host in the detached/CORS topology.
-//! The fragment never reaches any server, so the URL grammar is independent of how
-//! the bundle is served.
+//! **Why the fragment and not a path.** loom serves the bundle with no path
+//! rewrite anywhere loom controls it — not query-api's `ServeDir`, not `buck2
+//! run //src/ui:serve`'s bare `python3 -m http.server` — and cannot assume one
+//! on an arbitrary static host in the detached/CORS topology (rewriting an
+//! unknown path to `index.html` is in fact the standard config there: an S3
+//! error document, Netlify's `/* /index.html 200`, nginx's `try_files … /index.html`).
+//! Even where a host is configured to rewrite, the bundle's relative asset URLs
+//! (`./config.js`, `./app.js`) mean a *nested* path could not boot. The fragment
+//! never reaches any server, so the URL grammar is independent of how the
+//! bundle is served.
 //!
 //! Grammar: `#/{surface}[/{selection}][?tab=…&sort=…&dir=…&project=…&obj=…]`. Extra path
 //! segments beyond the selection are ignored (only reachable by hand-typing — the

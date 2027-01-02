@@ -85,17 +85,15 @@ pub async fn serve(
     // the one service with two dependencies: the control-plane pool and the
     // engine it serves every read through.
     //
-    // DANGER — on THIS service a probe-route regression is SILENT, not loud.
-    // With `ui.enabled` (the chart default) `with_web_layers` below installs the
-    // SPA `fallback_service`, which answers 200 + index.html for ANY unmatched
-    // path. Drop this merge in a UI-serving deployment and `/livez`/`/readyz` do
-    // not 404 — they return a cheerful 200 of HTML, so both probes pass
-    // VACUOUSLY and the pod reports Ready with Postgres down. Ingest has no
-    // fallback, so the same mistake there is an honest 404 that CrashLoops
-    // immediately. That asymmetry is why the real-composition assertion in
-    // `src/services/standalone/tests/composite_e2e.rs` matters more here than it
-    // does for ingest: it is the only thing standing between this line and a
-    // silently-always-Ready deployment.
+    // HISTORY — before #710, dropping this merge in a UI-serving deployment was
+    // SILENT here: `with_web_layers` installed an SPA `fallback_service` answering
+    // 200 + index.html for ANY unmatched path, so the probes passed VACUOUSLY and
+    // the pod read Ready with Postgres down. Pre-#710 images still do, so chart/
+    // image skew against one stays silent; current images 404 honestly, like
+    // ingest. Two tests guard the two halves: dropping this `.merge` is pinned by
+    // `composite_e2e.rs`'s `assert_probes_are_ungated`, and the fallback masking
+    // it by `loom_ui_e2e::assert_unknown_path_404` (`//src/ui/e2e:login`, the real
+    // composition with the bundle mounted).
     .merge(service_runtime::health_routes(vec![
         pg_ready,
         crate::health::engine_ready_check(health_flight),

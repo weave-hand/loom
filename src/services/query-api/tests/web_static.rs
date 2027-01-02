@@ -20,25 +20,130 @@ async fn serves_index_at_root_when_dir_set() {
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(res.into_body(), 1024).await.unwrap();
+    assert!(
+        std::str::from_utf8(&body)
+            .unwrap()
+            .contains("<title>loom</title>"),
+        "root must serve index.html, got {body:?}"
+    );
     let _cleanup = std::fs::remove_dir_all(&tmp);
 }
 
 #[tokio::test]
-async fn unknown_route_falls_back_to_index() {
-    let tmp = std::env::temp_dir().join(format!("loomui-fb-{}", std::process::id()));
+async fn unknown_route_is_404_with_ui_enabled() {
+    let tmp = std::env::temp_dir().join(format!("loomui-404-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    write_index(&tmp);
+    // Router with NO /readyz route, UI enabled.
+    let app = with_static(Router::new(), Some(tmp.clone()));
+    for path in ["/readyz", "/objects/nope/extra"] {
+        let res = app
+            .clone()
+            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            res.status(),
+            StatusCode::NOT_FOUND,
+            "{path} must 404, not serve index.html"
+        );
+        let body = axum::body::to_bytes(res.into_body(), 1024).await.unwrap();
+        assert!(
+            body.is_empty(),
+            "{path} 404 must carry no body, got {body:?}"
+        );
+    }
+    let _cleanup = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn unmatched_non_get_is_405_not_200() {
+    let tmp = std::env::temp_dir().join(format!("loomui-405-{}", std::process::id()));
     std::fs::create_dir_all(&tmp).unwrap();
     write_index(&tmp);
     let app = with_static(Router::new(), Some(tmp.clone()));
     let res = app
         .oneshot(
             Request::builder()
-                .uri("/some/spa/route")
+                .method("POST")
+                .uri("/readyz")
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(res.status(), StatusCode::OK); // SPA fallback to index.html
+    assert_eq!(res.status(), StatusCode::METHOD_NOT_ALLOWED);
+    let _cleanup = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn real_file_is_served_with_its_own_bytes() {
+    let tmp = std::env::temp_dir().join(format!("loomui-file-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    write_index(&tmp);
+    std::fs::write(tmp.join("config.js"), "window.LOOM_CONFIG={};").unwrap();
+    let app = with_static(Router::new(), Some(tmp.clone()));
+    let res = app
+        .oneshot(
+            Request::builder()
+                .uri("/config.js")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(res.into_body(), 1024).await.unwrap();
+    assert_eq!(&body[..], b"window.LOOM_CONFIG={};");
+    let _cleanup = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn nested_real_file_is_served_with_its_own_bytes() {
+    let tmp = std::env::temp_dir().join(format!("loomui-nested-{}", std::process::id()));
+    std::fs::create_dir_all(tmp.join("sub")).unwrap();
+    write_index(&tmp);
+    std::fs::write(tmp.join("sub").join("x.js"), "export const x = 1;").unwrap();
+    let app = with_static(Router::new(), Some(tmp.clone()));
+    let res = app
+        .oneshot(
+            Request::builder()
+                .uri("/sub/x.js")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(res.into_body(), 1024).await.unwrap();
+    assert_eq!(&body[..], b"export const x = 1;");
+    let _cleanup = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn root_with_query_string_still_serves_index() {
+    let tmp = std::env::temp_dir().join(format!("loomui-query-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    write_index(&tmp);
+    let app = with_static(Router::new(), Some(tmp.clone()));
+    let res = app
+        .oneshot(
+            Request::builder()
+                .uri("/?component=x")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(res.into_body(), 1024).await.unwrap();
+    assert!(
+        std::str::from_utf8(&body)
+            .unwrap()
+            .contains("<title>loom</title>"),
+        "root must still serve index.html, got {body:?}"
+    );
     let _cleanup = std::fs::remove_dir_all(&tmp);
 }
 

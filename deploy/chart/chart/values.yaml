@@ -15,9 +15,10 @@ fullnameOverride: ""
 # /livez and /readyz, which exist only in images at or after #694. Pinning either
 # image.tag below to a pre-#694 release fails ASYMMETRICALLY: ingest CrashLoops
 # (hard 404 -> Kubernetes' default liveness failureThreshold of 3), while
-# query-api passes VACUOUSLY and reports Ready with Postgres down (with
-# ui.enabled the SPA fallback answers 200 for any unknown path). See
-# docs/deploy.md -> "Health probes".
+# query-api on an image older than #710 passes VACUOUSLY and reports Ready with
+# Postgres down (those images' SPA fallback answered 200 for any unknown path);
+# images at or after #710 404 honestly instead. See docs/deploy.md -> "Health
+# probes".
 ingest:
   image:
     repository: ghcr.io/weave-hand/loom-ingest
@@ -39,9 +40,10 @@ ingest:
 
 queryApi:
   image:
-    # Same chart/image skew caveat as ingest.image above — and this is the side
-    # that fails SILENTLY (vacuous 200s from the UI SPA fallback), so a pre-#694
-    # tag here will not announce itself.
+    # Same chart/image skew caveat as ingest.image above — and on an image older
+    # than #710 this was the side that failed SILENTLY (vacuous 200s from the UI
+    # SPA fallback), so a pre-#710 tag here would not announce itself; images at
+    # or after #710 404 honestly instead.
     repository: ghcr.io/weave-hand/loom-query-api
     tag: latest
     digest: ""
@@ -132,11 +134,18 @@ observability:
 
 # --- Web UI ---------------------------------------------------------------------
 # The query-api image ships the wasm UI bundle at `dir`; when enabled the
-# container serves it as the SPA fallback (LOOM_UI_DIR), same-origin with the
-# API. apiBase overrides the bundle's config.js (a ConfigMap mounted over it):
-# set it when the UI is served under a path prefix (e.g. "/app/loom" behind a
-# rewriting route) or from a detached API origin; the SPA prepends it to every
-# API call. Empty keeps the shipped same-origin default.
+# container serves it as the router's static fallback (LOOM_UI_DIR),
+# same-origin with the API. apiBase overrides the bundle's config.js (a
+# ConfigMap mounted over it): set it when the UI is served under a path prefix
+# (e.g. "/app/loom" behind a rewriting route) or from a detached API origin;
+# the SPA prepends it to every API call. Empty keeps the shipped same-origin
+# default. This chart's own HTTPRoute (templates/httproute.yaml) emits no
+# URLRewrite filter, so a path-prefix route must be configured to strip that
+# prefix before the request reaches query-api — the matched path otherwise
+# arrives verbatim. Since #710 an un-stripped prefix is a bare empty-body 404
+# (it was a blank page before: the prefix and the bundle's own relative
+# `./config.js`/`./app.js` both served `index.html`, which the browser then
+# rejected on MIME/parse with no hint) — the 404 is strictly more diagnosable.
 ui:
   enabled: true
   dir: /usr/share/loom/ui

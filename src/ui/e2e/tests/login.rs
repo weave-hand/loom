@@ -8,7 +8,7 @@
 //! (resource-light, per the shared-cluster/fresh-db model).
 
 use fantoccini::Locator;
-use loom_ui_e2e::{ADMIN_PASS, ADMIN_USER, start_backend, start_browser};
+use loom_ui_e2e::{ADMIN_PASS, ADMIN_USER, assert_unknown_path_404, start_backend, start_browser};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn login_flow() {
@@ -99,6 +99,10 @@ async fn login_flow() {
         tok.is_string(),
         "a session token should be stored on success, got {tok:?}"
     );
+
+    // 4. A path the router does not serve is an honest 404 even with the UI
+    //    bundle mounted (#710).
+    assert_unknown_path_404(&backend.base_url).await;
 
     c.clone().close().await.unwrap();
 }

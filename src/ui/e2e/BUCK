@@ -31,6 +31,7 @@ rust_library(
     deps = [
         "//third-party:axum",
         "//third-party:fantoccini",
+        "//third-party:reqwest",
         "//third-party:serde_json",
         "//third-party:tempfile",
         "//third-party:tokio",
