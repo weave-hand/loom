@@ -162,7 +162,7 @@ validated before any row is written:
   `pg_refuse_stream_target`), and `land_cdc` routes any write at or under
   `inline_byte_limit` there rather than here (`iceberg_landing.rs:189-203`), so a
   sufficiently *small* direct POST at `<base>__changelog` still reaches unguarded inline
-  storage. That door is tracked separately (see #NNN).
+  storage. That door is tracked separately (see #703).
   A plain batch land addressed directly at `<base>__changelog` —
   which `land_cdc` creates WITH framing — previously took the batch branch and **wrote
   into framed storage**; it is now refused with `stream-table target refused:`. The guard
