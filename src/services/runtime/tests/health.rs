@@ -54,7 +54,7 @@ async fn get(checks: Vec<Arc<dyn ReadyCheck>>, path: &str) -> (StatusCode, serde
 }
 
 #[tokio::test]
-async fn livez_is_200_with_no_dependencies_and_no_token() {
+async fn livez_is_200_even_when_a_dependency_is_failing() {
     let (status, body) = get(vec![bad("postgres", "down")], "/livez").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, serde_json::json!({"status": "ok"}));
@@ -114,4 +114,12 @@ async fn readyz_times_out_a_hanging_dependency() {
             .contains("timed out"),
         "the detail must say it timed out: {body}"
     );
+}
+
+/// The chart's probe `timeoutSeconds` is derived from this value
+/// (n_deps x READY_CHECK_TIMEOUT, 2 checks on query-api => 2s < 3s).
+/// Changing it requires revisiting deploy/chart/chart/templates/*.yaml.
+#[test]
+fn ready_check_timeout_is_one_second() {
+    assert_eq!(service_runtime::READY_CHECK_TIMEOUT, Duration::from_secs(1));
 }

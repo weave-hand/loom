@@ -261,7 +261,6 @@ loom_fixture_test(
     crate_root = "tests/flight_handshake.rs",
     deps = [
         "//src/testing:flight",
-        ":engine",
         "//src/control-plane/postgres:postgres",
         "//src/services/engine-wire:engine-wire",
         "//third-party:tempfile",

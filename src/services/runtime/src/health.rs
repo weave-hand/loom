@@ -44,7 +44,7 @@ use axum::routing::get;
 
 /// Per-dependency bound on a single [`ReadyCheck::check`] call.
 ///
-/// This is the *only* home for the readiness timeout: [`readyz`] wraps every
+/// This is the *only* home for the readiness timeout: `readyz` wraps every
 /// check in it, so no `ReadyCheck` implementation carries a timeout of its own
 /// and every dependency inherits the same bound by construction.
 pub const READY_CHECK_TIMEOUT: Duration = Duration::from_secs(1);
@@ -164,7 +164,12 @@ async fn readyz(State(checks): State<Checks>) -> Response {
             .into_response();
     }
 
-    tracing::warn!(failed = %failed.len(), "readyz: dependencies not ready");
+    // The per-check `tracing::warn!` in `PgReadyCheck::check` (and any other
+    // `ReadyCheck` impl) already carries the redacted-away detail an operator
+    // needs; logging at `warn` here too would double every failing poll to
+    // two WARN lines. Keep this one at `info` so a probe flap is one WARN per
+    // failing dependency, not two per poll.
+    tracing::info!(failed = failed.len(), "readyz: dependencies not ready");
     (
         StatusCode::SERVICE_UNAVAILABLE,
         axum::Json(serde_json::json!({ "status": "unready", "failed": failed })),
