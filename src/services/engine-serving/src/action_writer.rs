@@ -100,7 +100,13 @@ impl IcebergActionWriter {
             jobs,
         )
         .await
-        .map_err(|e| EngineServingError::Engine(e.to_string()))
+        // A declared CDC table's durable changelog is REFUSED by the inline primitive
+        // (`pg_refuse_changelog_target`): that is a caller error, not an engine fault, so it
+        // must surface as 4xx — same arm as `write_steps`/`overwrite_table` below.
+        .map_err(|e| match e {
+            ControlPlaneError::Validation(m) => EngineServingError::Validation(m),
+            other => EngineServingError::Engine(other.to_string()),
+        })
     }
 
     /// Stage N per-target writes + ONE lineage event in ONE transaction (one

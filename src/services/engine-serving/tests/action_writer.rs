@@ -17,7 +17,7 @@ use control_plane_postgres::iceberg_mirror::{ensure_table, next_snapshot};
 use control_plane_postgres::iceberg_sql_catalog::{
     SQL_CATALOG_PROP_URI, SQL_CATALOG_PROP_WAREHOUSE, SqlCatalog, SqlCatalogBuilder,
 };
-use engine_serving::IcebergActionWriter;
+use engine_serving::{EngineServingError, IcebergActionWriter};
 use iceberg::CatalogBuilder;
 use iceberg::io::LocalFsStorageFactory;
 use uuid::Uuid;
@@ -329,5 +329,56 @@ async fn write_delta_threads_consolidate_threshold_to_production_path() {
         1,
         "the production write_delta path enqueues stream_consolidate on crossing \
          the threshold now that the writer threads Some(threshold) through"
+    );
+}
+
+/// A governed typed insert addressed at a CDC table's changelog is a CALLER error, not an
+/// engine fault: `write_object` must map `ControlPlaneError::Validation` to
+/// `EngineServingError::Validation` (4xx), exactly as `overwrite_table`/`write_steps` do.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn write_object_at_a_cdc_changelog_is_a_validation_error() {
+    let fx = PgFixture::shared();
+    let (cp, db) = fx.fresh_db().await;
+    let pool = fx.pool_for(&db).await;
+    let dsn = fx.pg_dsn(&db);
+    let warehouse = tempfile::tempdir().expect("warehouse");
+    let catalog = Arc::new(build_catalog(&dsn, warehouse.path()).await);
+
+    // Give the CDC base and its changelog live mirror rows, exactly as
+    // `refuse_stream_target.rs` does, then declare the base CDC and wire its
+    // `changelog_table_id` at the changelog's mirror id via the public
+    // `StreamTables` trait methods — no need to go through `land_cdc` directly.
+    let cdc = TableRef {
+        schema: "s".into(),
+        name: "cdc".into(),
+    };
+    let clog = TableRef {
+        schema: "s".into(),
+        name: "cdc__changelog".into(),
+    };
+    let mut tx = pool.begin().await.expect("begin");
+    let at0 = next_snapshot(&mut tx, None).await.expect("next_snapshot");
+    let cdc_tid = ensure_table(&mut tx, &cdc.schema, &cdc.name, at0)
+        .await
+        .expect("ensure_table cdc");
+    let clog_tid = ensure_table(&mut tx, &clog.schema, &clog.name, at0)
+        .await
+        .expect("ensure_table clog");
+    tx.commit().await.expect("commit");
+    cp.declare_cdc(cdc_tid, 1, "id", control_plane_core::MergeEngine::LastRow)
+        .await
+        .expect("declare_cdc");
+    cp.set_changelog_table_id(cdc_tid, clog_tid)
+        .await
+        .expect("set changelog id");
+
+    let writer = IcebergActionWriter::new(catalog, pool.clone(), 16 * 1024 * 1024, i64::MAX);
+
+    let res = writer
+        .write_object(&clog, &cols(), &one_row_ipc(1, "a"), event("insert"), &[])
+        .await;
+    assert!(
+        matches!(res, Err(EngineServingError::Validation(ref m)) if m.contains("stream-table target refused:")),
+        "expected a Validation refusal naming the changelog, got {res:?}"
     );
 }
