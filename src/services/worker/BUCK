@@ -535,3 +535,35 @@ loom_fixture_test(
         "//third-party:uuid",
     ],
 )
+
+# Task 4 (road-terminal-rpc-failures, #704): the wire-level proof that a
+# deterministic flush refusal (divergent physical/mirror schema) survives
+# engine -> tonic::Status -> client -> run_wire_job as an Abandon, plus the
+# armed-trigger cost of that abandon and the non-deterministic-fault control
+# (a corrupted metadata file on an otherwise-healthy table) that still
+# retries.
+loom_fixture_test(
+    name = "flush-refusal-abandons",
+    crate = "flush_refusal_abandons",
+    srcs = ["tests/flush_refusal_abandons.rs"],
+    crate_root = "tests/flush_refusal_abandons.rs",
+    edition = "2024",
+    deps = [
+        "//src/testing:seed",
+        "//src/testing:flight",
+        ":worker",
+        "//src/control-plane/core:core",
+        "//src/control-plane/postgres:postgres",
+        "//src/loom-config:loom-config",
+        "//src/services/engine-wire:engine-wire",
+        "//third-party:arrow-array",
+        "//third-party:arrow-schema",
+        "//third-party:iceberg",
+        "//third-party:serde_json",
+        "//third-party:sqlx",
+        "//third-party:tempfile",
+        "//third-party:time",
+        "//third-party:tokio",
+        "//third-party:uuid",
+    ],
+)
