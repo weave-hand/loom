@@ -344,8 +344,22 @@ async fn plan_governed_sql(
     memory_bytes: Option<usize>,
 ) -> Result<SendableRecordBatchStream, EngineServingError> {
     let ctx = build_session(memory_bytes)?;
-    register_governed_tables(&ctx, catalog, governed, serving_store).await?;
-    register_governed_views(&ctx, catalog, governed, serving_store).await?;
+    governed_dataframe(&ctx, catalog, sql, governed, serving_store)
+        .await?
+        .execute_stream()
+        .await
+        .map_err(|e| governed_stream_error(&e))
+}
+
+pub(crate) async fn governed_dataframe(
+    ctx: &SessionContext,
+    catalog: &IcebergCatalog,
+    sql: &str,
+    governed: &GovernedCatalog,
+    serving_store: Option<&ServingStore>,
+) -> Result<datafusion::dataframe::DataFrame, EngineServingError> {
+    register_governed_tables(ctx, catalog, governed, serving_store).await?;
+    register_governed_views(ctx, catalog, governed, serving_store).await?;
     // Read-only guard (load-bearing): this path plans ARBITRARY client SQL, so it must
     // reject DDL, DML, and statements — `COPY … TO`, `INSERT`/`UPDATE`/`DELETE`,
     // `CREATE`, `SET`, … — none of which route through the governed `TableProvider`s and
@@ -357,15 +371,9 @@ async fn plan_governed_sql(
         .with_allow_ddl(false)
         .with_allow_dml(false)
         .with_allow_statements(false);
-    let df = ctx
-        .sql_with_options(sql, opts)
+    ctx.sql_with_options(sql, opts)
         .await
-        .map_err(EngineServingError::Plan)?;
-    // CLASSIFICATION IS LOAD-BEARING: `to_serving` is class-erasing and would bury a
-    // pool breach raised here as `Engine`/500. Route through the shared classifier.
-    df.execute_stream()
-        .await
-        .map_err(|e| governed_stream_error(&e))
+        .map_err(EngineServingError::Plan)
 }
 
 /// Register every live base table **listed in the governed catalog** on `ctx`, each
@@ -459,12 +467,18 @@ pub fn build_session(memory_bytes: Option<usize>) -> Result<SessionContext, Engi
     let Some(bytes) = memory_bytes else {
         return Ok(SessionContext::new());
     };
-    let rt = RuntimeEnvBuilder::new()
-        .with_memory_pool(Arc::new(GreedyMemoryPool::new(bytes)))
-        .with_disk_manager_builder(
-            DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled),
-        )
+    let rt = bounded_runtime(Arc::new(GreedyMemoryPool::new(bytes)))
         .build_arc()
         .map_err(to_serving)?;
     Ok(SessionContext::new_with_config_rt(SessionConfig::new(), rt))
+}
+
+pub(crate) fn bounded_runtime(
+    pool: Arc<dyn datafusion::execution::memory_pool::MemoryPool>,
+) -> RuntimeEnvBuilder {
+    RuntimeEnvBuilder::new()
+        .with_memory_pool(pool)
+        .with_disk_manager_builder(
+            DiskManagerBuilder::default().with_mode(DiskManagerMode::Disabled),
+        )
 }

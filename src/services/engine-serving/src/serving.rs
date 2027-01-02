@@ -1053,10 +1053,23 @@ pub async fn execute_query_stream(
     at: Option<SnapshotId>,
 ) -> Result<SendableRecordBatchStream, EngineServingError> {
     let ctx = SessionContext::new();
+    query_dataframe(&ctx, catalog, sql, serving_store, at)
+        .await?
+        .execute_stream()
+        .await
+        .map_err(to_serving)
+}
+
+pub(crate) async fn query_dataframe(
+    ctx: &SessionContext,
+    catalog: &IcebergCatalog,
+    sql: &str,
+    serving_store: Option<&ServingStore>,
+    at: Option<SnapshotId>,
+) -> Result<DataFrame, EngineServingError> {
     for table in catalog.live_tables().await.map_err(to_serving)? {
-        register_iceberg_table(&ctx, catalog, &table, serving_store, at).await?;
+        register_iceberg_table(ctx, catalog, &table, serving_store, at).await?;
     }
-    register_catalog_views(&ctx, catalog).await?;
-    let df = ctx.sql(sql).await.map_err(EngineServingError::Plan)?;
-    df.execute_stream().await.map_err(to_serving)
+    register_catalog_views(ctx, catalog).await?;
+    ctx.sql(sql).await.map_err(EngineServingError::Plan)
 }

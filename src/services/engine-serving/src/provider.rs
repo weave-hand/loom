@@ -20,6 +20,7 @@ use datafusion::sql::unparser::Unparser;
 use datafusion::sql::unparser::dialect::PostgreSqlDialect;
 use sqlx::{AssertSqlSafe, PgPool};
 
+use crate::metering::PgScanMetrics;
 use crate::serving::EngineServingError as ServingError;
 
 /// Serves a Postgres relation as a DataFusion table. `scan` generates
@@ -40,6 +41,7 @@ pub struct PgTableProvider {
     /// A fixed predicate always ANDed into the scan's WHERE (the MVCC snapshot
     /// filter for inline rows). `None` for an unfiltered scan.
     base_filter: Option<String>,
+    metrics: Option<Arc<PgScanMetrics>>,
 }
 
 impl PgTableProvider {
@@ -56,7 +58,14 @@ impl PgTableProvider {
             schema,
             logical_types,
             base_filter,
+            metrics: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_metrics(mut self, metrics: Arc<PgScanMetrics>) -> Self {
+        self.metrics = Some(metrics);
+        self
     }
 }
 
@@ -129,12 +138,19 @@ impl PgTableProvider {
         sql: String,
         proj_schema: SchemaRef,
         proj_logicals: &[BaseType],
+        metrics: Option<&PgScanMetrics>,
     ) -> Result<RecordBatch, ServingError> {
+        if let Some(m) = metrics {
+            m.query();
+        }
         let rows = sqlx::query(AssertSqlSafe(sql))
             .fetch_all(&self.pool)
             .await
             .map_err(|e| ServingError::Engine(e.to_string()))?;
 
+        if let Some(m) = metrics {
+            m.read(rows.len());
+        }
         if proj_schema.fields().is_empty() {
             // Empty projection (e.g. COUNT(*)): a 0-column batch with the row count.
             let opts = RecordBatchOptions::new().with_row_count(Some(rows.len()));
@@ -203,8 +219,12 @@ impl TableProvider for PgTableProvider {
             None => (self.schema.clone(), self.logical_types.clone()),
         };
 
+        let metrics = self
+            .metrics
+            .clone()
+            .or_else(|| state.config().get_extension::<PgScanMetrics>());
         let batch = self
-            .fetch_batch(sql, proj_schema.clone(), &proj_logicals)
+            .fetch_batch(sql, proj_schema.clone(), &proj_logicals, metrics.as_deref())
             .await
             .map_err(|e| datafusion::error::DataFusionError::External(Box::new(e)))?;
 

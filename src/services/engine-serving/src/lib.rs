@@ -8,10 +8,12 @@ pub mod action_writer;
 pub mod consolidate;
 pub mod feed;
 pub mod governed;
+pub mod metering;
 pub mod mv_delta;
 pub mod mv_enrich;
 pub mod not_null;
 pub mod provider;
+mod query_cost;
 pub mod serving;
 pub mod sql_limits;
 pub mod vector_search;
@@ -32,3 +34,8 @@ pub use serving::{
 };
 pub use sql_limits::{DeadlineStream, GovernedSqlLimits, governed_stream_error};
 pub use vector_search::{VectorQuery, merge_topk, vector_search};
+
+pub use metering::{MeteredObjectStore, PeakMemoryPool, PgScanMetrics};
+pub use query_cost::{
+    QueryCostVector, QueryExecutionStats, execute_governed_sql_metered, execute_query_metered,
+};
