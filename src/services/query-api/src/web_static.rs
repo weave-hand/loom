@@ -18,8 +18,10 @@ use tower_http::services::ServeDir;
 /// (e.g. `/livez`/`/readyz`) pass vacuously. The UI needs no path fallback: it routes
 /// entirely in the URL fragment, which never reaches the server. (The one difference
 /// from the API-only deploy is the non-GET case: `ServeDir` answers 405 for an
-/// unmatched method where a fallback-less router answers 404.) When `ui_dir` is
-/// `None`, the router is returned unchanged so the pure-API deploy is unaffected.
+/// unmatched method where a fallback-less router answers 404 — unchanged by this
+/// fix, since `ServeDir::fallback` never ran for a method-not-allowed request
+/// either.) When `ui_dir` is `None`, the router is returned unchanged so the
+/// pure-API deploy is unaffected.
 /// Real routes on `router` take precedence — the static service is only the
 /// *fallback*.
 pub fn with_static(router: Router, ui_dir: Option<PathBuf>) -> Router {

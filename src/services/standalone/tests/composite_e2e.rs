@@ -186,15 +186,19 @@ async fn assert_queued_job_drains(cp: &impl Queue, pool: &sqlx::PgPool) {
 /// this asserts (a kubelet carries no credentials), so adding one would hide a
 /// regression that moved the probes inside `protect`'s gate.
 ///
-/// The body is asserted too, not just the status: `query_api::serve` reads
-/// `LOOM_UI_DIR` from the real process environment, and before #710
+/// The body is asserted too, not just the status: before #710,
 /// `web_static::with_static` installed a `fallback_service` that answered 200
-/// with `index.html` for any unknown path — a status-only assertion would have
-/// passed vacuously against that fallback. That fallback is gone and an
-/// unmatched path now 404s honestly, so checking the exact `{"status": ...}`
-/// body (per `service_runtime::health`) now guards against it being
-/// reintroduced, regardless of whether `LOOM_UI_DIR` happens to be set in the
-/// test environment.
+/// with `index.html` for any unknown path, so in an environment that set
+/// `LOOM_UI_DIR` a status-only assertion here could have passed vacuously
+/// against that fallback — **this target does not set `LOOM_UI_DIR`**, so the
+/// fallback was never installed in this composition in the first place. That
+/// fallback is gone now regardless, and the body check stays as defence in
+/// depth against a future environment that does set it, and against this
+/// `.merge(service_runtime::health_routes(...))` line being dropped alongside
+/// it — the exact scenario the comment above walks through. The 404 itself is
+/// pinned by `//src/services/query-api:web-static` in isolation and by
+/// `loom_ui_e2e::assert_unknown_path_404` (`//src/ui/e2e:login`) in the real
+/// composition with the bundle actually mounted.
 async fn assert_probes_are_ungated(
     client: &reqwest::Client,
     ingest: std::net::SocketAddr,

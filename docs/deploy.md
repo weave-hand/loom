@@ -345,6 +345,12 @@ semantics — a Ready pod should mean a usable pod — but it is a user-visible
 behaviour change: a brief database blip now takes the console offline rather than
 degrading it.
 
+**Also watch query-api's 4xx rate across this upgrade.** Every request to a
+path query-api doesn't serve used to record `status=200` (the SPA fallback
+serving `index.html`); since #710 it records 404 (405 for a non-GET/HEAD
+method) instead. A dashboard or alert keyed on query-api's 4xx rate will step
+up at deploy time — that is expected, not an incident.
+
 **The worker and the engine sidecar keep no probes**, and that is not an
 oversight. Both images are binary-only (no shell, no coreutils), so an exec
 probe has nothing to run (#356); neither serves HTTP, so there is nothing for

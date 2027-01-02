@@ -448,11 +448,30 @@ pub async fn sign_in(client: &Client, base_url: &str) {
 }
 
 /// Assert that a path the router does not serve answers an honest, body-less 404
-/// even with the UI bundle mounted (`LOOM_UI_DIR`). query-api used to install an SPA
-/// fallback answering 200 + `index.html` for ANY unknown path (#710), which made route
-/// regressions — notably the un-gated `/livez` and `/readyz` probes — pass vacuously.
+/// with the UI bundle actually mounted (`LOOM_UI_DIR`) — the precondition is
+/// asserted, not assumed: this first confirms `/` serves the real bundle (200 +
+/// the bundle's own `<title>`), then checks the unknown path. Without that first
+/// check, this would pass against a backend with `LOOM_UI_DIR` unset too — axum's
+/// own fallback-less 404 is indistinguishable from `ServeDir`'s — for the wrong
+/// reason. query-api used to install an SPA fallback answering 200 + `index.html`
+/// for ANY unknown path (#710), which made route regressions — notably the
+/// un-gated `/livez` and `/readyz` probes — pass vacuously.
 pub async fn assert_unknown_path_404(base_url: &str) {
-    let res = reqwest::Client::new()
+    let client = reqwest::Client::new();
+
+    let root = client.get(base_url).send().await.unwrap();
+    assert_eq!(
+        root.status(),
+        reqwest::StatusCode::OK,
+        "root must serve the UI bundle for this assertion to prove anything"
+    );
+    let root_body = root.text().await.unwrap();
+    assert!(
+        root_body.contains("<title>loom</title>"),
+        "root must serve the real UI bundle (LOOM_UI_DIR mounted), got {root_body:?}"
+    );
+
+    let res = client
         .get(format!("{base_url}/objects/nope/extra"))
         .send()
         .await
@@ -460,7 +479,7 @@ pub async fn assert_unknown_path_404(base_url: &str) {
     assert_eq!(
         res.status(),
         reqwest::StatusCode::NOT_FOUND,
-        "unknown path must 404 with LOOM_UI_DIR set"
+        "unknown path must 404 with the UI bundle mounted"
     );
     assert!(
         res.text().await.unwrap().is_empty(),

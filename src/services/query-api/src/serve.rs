@@ -91,9 +91,13 @@ pub async fn serve(
     // so `/livez`/`/readyz` passed VACUOUSLY and the pod reported Ready with
     // Postgres down. Images older than that fix still do this, so chart/image
     // skew against a pre-#710 query-api image is still silent; current images
-    // 404 honestly, same as ingest's hard 404 -> CrashLoop. The real-composition
-    // assertion in `src/services/standalone/tests/composite_e2e.rs` is what
-    // guards against this regressing again.
+    // 404 honestly, same as ingest's hard 404 -> CrashLoop. Two tests guard
+    // against this regressing, each covering a different half: dropping this
+    // `.merge` again is pinned by `composite_e2e.rs`'s `assert_probes_are_ungated`
+    // (the probes stay reachable and un-gated in the real composite); the SPA
+    // fallback masking it is pinned by `loom_ui_e2e::assert_unknown_path_404`
+    // (`//src/ui/e2e:login`), which drives the real composition with the bundle
+    // actually mounted.
     .merge(service_runtime::health_routes(vec![
         pg_ready,
         crate::health::engine_ready_check(health_flight),

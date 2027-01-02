@@ -139,7 +139,13 @@ observability:
 # ConfigMap mounted over it): set it when the UI is served under a path prefix
 # (e.g. "/app/loom" behind a rewriting route) or from a detached API origin;
 # the SPA prepends it to every API call. Empty keeps the shipped same-origin
-# default.
+# default. This chart's own HTTPRoute (templates/httproute.yaml) emits no
+# URLRewrite filter, so a path-prefix route must be configured to strip that
+# prefix before the request reaches query-api — the matched path otherwise
+# arrives verbatim. Since #710 an un-stripped prefix is a bare empty-body 404
+# (it was a blank page before: the prefix and the bundle's own relative
+# `./config.js`/`./app.js` both served `index.html`, which the browser then
+# rejected on MIME/parse with no hint) — the 404 is strictly more diagnosable.
 ui:
   enabled: true
   dir: /usr/share/loom/ui

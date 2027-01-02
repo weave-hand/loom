@@ -100,6 +100,28 @@ async fn real_file_is_served_with_its_own_bytes() {
 }
 
 #[tokio::test]
+async fn nested_real_file_is_served_with_its_own_bytes() {
+    let tmp = std::env::temp_dir().join(format!("loomui-nested-{}", std::process::id()));
+    std::fs::create_dir_all(tmp.join("sub")).unwrap();
+    write_index(&tmp);
+    std::fs::write(tmp.join("sub").join("x.js"), "export const x = 1;").unwrap();
+    let app = with_static(Router::new(), Some(tmp.clone()));
+    let res = app
+        .oneshot(
+            Request::builder()
+                .uri("/sub/x.js")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(res.into_body(), 1024).await.unwrap();
+    assert_eq!(&body[..], b"export const x = 1;");
+    let _cleanup = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
 async fn root_with_query_string_still_serves_index() {
     let tmp = std::env::temp_dir().join(format!("loomui-query-{}", std::process::id()));
     std::fs::create_dir_all(&tmp).unwrap();

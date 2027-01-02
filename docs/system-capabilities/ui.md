@@ -290,16 +290,19 @@ location lives in the **URL fragment**:
 `#/catalog?sort=updated&dir=desc&project=analytics`. `Workspace` derives its
 location from the route rather than owning it.
 
-**Why the fragment and not a path.** No server in any of loom's topologies
-rewrites an unknown path to `index.html` — not query-api's `ServeDir`
+**Why the fragment and not a path.** loom serves the bundle with no path
+rewrite anywhere loom controls it — not query-api's `ServeDir`
 (`src/services/query-api/src/web_static.rs`), not `buck2 run //src/ui:serve`'s
-bare `python3 -m http.server`, and not an arbitrary static host in the
-detached/CORS topology that the same runtime-`config.js` design supports. Even
-if one did, `index.html` loads `./config.js` and `./app.js` by relative URL, so
-a fallback served at a nested path like `/catalog/main.orders` would fetch
-`/catalog/config.js` and fail to boot. The fragment never reaches a server, so the
-URL grammar is independent of how the bundle is served — and the whole change stayed
-inside `src/ui/`, with no serving-path or deploy coupling.
+bare `python3 -m http.server` — and cannot assume one on an arbitrary static
+host in the detached/CORS topology that the same runtime-`config.js` design
+supports (rewriting to `index.html` is in fact the standard config there — an
+S3 error document, a Netlify `/* /index.html 200`, an nginx `try_files …
+/index.html`). Even where a host is configured to rewrite, `index.html` loads
+`./config.js` and `./app.js` by relative URL, so a fallback served at a
+*nested* path like `/catalog/main.orders` would fetch `/catalog/config.js` and
+fail to boot. The fragment never reaches a server, so the URL grammar is
+independent of how the bundle is served — and the whole change stayed inside
+`src/ui/`, with no serving-path or deploy coupling.
 
 **What is in the URL:** the surface slug (`catalog`, `ontology`, `transforms`,
 `query`, `objects`, `workbooks`, `dashboards`); the selection as a **stable id** —
