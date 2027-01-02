@@ -16,10 +16,12 @@ use loom_ui_components::{Badge, Button, GlobalStyles, Shell, StubView};
 use loom_ui_core::{
     AuthError, BadgeTone, ButtonVariant, CatalogQuery, CatalogSortDir, CompletionSchema,
     DatasetDetail, DatasetRow, DatasetRunRow, DatasetSort, FetchGeneration, FieldError,
-    PreviewData, Route, RunRow, Surface, TableRef, TransformDefView, TransformForm, TransformIo,
-    TransformKind, TransformSummary, TypeDetail, bump_epoch, dataset_index, dataset_route_id,
-    delete_action_effect, distinct_projects, form_to_body, form_to_def, project_chip_options,
-    run_action_effect, schema_from_dataset_details, schema_from_types, split_dataset_id,
+    ObjectsPage, PreviewData, Route, RunRow, Surface, TableRef, TransformDefView, TransformForm,
+    TransformIo, TransformKind, TransformSummary, TypeDetail, bump_epoch, columns_from_objects,
+    dataset_index, dataset_route_id, delete_action_effect, distinct_projects, form_to_body,
+    form_to_def, object_fields, object_index, object_ref, object_row_cells, objects_footer,
+    objects_list_state, project_chip_options, run_action_effect, schema_from_dataset_details,
+    schema_from_types, split_dataset_id,
 };
 use net::FetchError;
 use router::{Navigator, use_route};
@@ -28,8 +30,9 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use stylist::yew::styled_component;
 use surfaces::{
-    CatalogControls, CatalogDrawer, CatalogList, LoadStatus, OntologyDrawer, OntologyList,
-    OntologyTypeRow, QueryView, TransformDrawer, TransformEditor, TransformsList,
+    CatalogControls, CatalogDrawer, CatalogList, LoadStatus, ObjectTableRow, ObjectsDrawer,
+    ObjectsList, OntologyDrawer, OntologyList, OntologyTypeRow, QueryView, TransformDrawer,
+    TransformEditor, TransformsList,
 };
 use yew::prelude::*;
 
@@ -91,6 +94,71 @@ fn spawn_catalog_load(
             Err(e) => {
                 if catalog_gen.borrow().is_current(my_gen) {
                     catalog_status.set(LoadStatus::Error(e.to_string()));
+                }
+            }
+        }
+    });
+}
+
+/// The Objects list page size. One request per "Load more"; the endpoint clamps to
+/// [1, 200] server-side.
+const OBJECTS_PAGE_SIZE: u32 = 50;
+
+/// Fetch one page of `type_name`'s objects and commit it under the generation guard:
+/// the response is applied only if `obj_gen` has not advanced since this fetch was
+/// spawned, so switching types mid-flight cannot stale the table.
+///
+/// `acc` is the accumulator the page folds into — passed in, NOT read from `page`,
+/// because the first-page effect resets that state in the same commit and a
+/// `UseStateHandle` deref would still yield the pre-reset rows (the stale-snapshot
+/// trap documented on `tf_runs_epoch`). Page one passes `ObjectsPage::default()`;
+/// `Load more` passes the live accumulator.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mechanical extraction of the load-effect's closure captures; each param is a distinct piece of Yew state the async body needs (#687)"
+)]
+fn spawn_objects_load(
+    page: UseStateHandle<ObjectsPage>,
+    status: UseStateHandle<LoadStatus>,
+    obj_gen: Rc<RefCell<FetchGeneration>>,
+    token: String,
+    on_logout: Callback<()>,
+    type_name: String,
+    acc: ObjectsPage,
+    cursor: Option<String>,
+) {
+    let my_gen = obj_gen.borrow_mut().bump();
+    wasm_bindgen_futures::spawn_local(async move {
+        match net::fetch_objects(
+            &net::api_base(),
+            &token,
+            &type_name,
+            OBJECTS_PAGE_SIZE,
+            cursor.as_deref(),
+        )
+        .await
+        {
+            Ok(p) => {
+                if obj_gen.borrow().is_current(my_gen) {
+                    page.set(acc.appended(&p));
+                    status.set(LoadStatus::Idle);
+                }
+            }
+            Err(FetchError::Unauthorized) => on_logout.emit(()),
+            // A 403 here means this subject has no `read` grant on the type — object
+            // reads are ACL-governed, not role-governed. The shared `Forbidden`
+            // message ("requires the admin role") is right for the admin-gated
+            // Transforms surface and wrong here, so this surface words its own.
+            Err(FetchError::Forbidden) => {
+                if obj_gen.borrow().is_current(my_gen) {
+                    status.set(LoadStatus::Error(
+                        "you do not have read access to this object type".into(),
+                    ));
+                }
+            }
+            Err(e) => {
+                if obj_gen.borrow().is_current(my_gen) {
+                    status.set(LoadStatus::Error(e.to_string()));
                 }
             }
         }
@@ -280,12 +348,31 @@ fn workspace(props: &WorkspaceProps) -> Html {
             .to_owned(),
     );
 
+    // Objects location, read out of the URL. Two levels: the selection is the TYPE,
+    // and `?obj=` is the open instance within it.
+    let objects_sel: Option<String> = route.selection_on(Surface::Objects).map(str::to_owned);
+    let objects_obj: Option<String> = route.obj_on(Surface::Objects).map(str::to_owned);
+    let objects_tab: AttrValue = AttrValue::from(
+        route
+            .tab_on(Surface::Objects)
+            .or_else(|| Surface::Objects.default_tab())
+            .unwrap_or_default()
+            .to_owned(),
+    );
+
     // Ontology surface state: the list of type names and each type's loaded
     // `TypeDetail` (schema) keyed by name. The selection and drawer tab live on the
     // route (`onto_sel`/`onto_tab`, above).
     let types = use_state(Vec::<String>::new);
     let onto_status = use_state(|| LoadStatus::Idle);
     let type_details = use_state(HashMap::<String, TypeDetail>::new);
+
+    // Objects surface state: the accumulated instance pages (rows + forward cursor)
+    // for the picked type, its load status, and a generation guard so switching types
+    // mid-flight cannot stale the table.
+    let obj_page = use_state(ObjectsPage::default);
+    let obj_status = use_state(|| LoadStatus::Idle);
+    let obj_gen = use_mut_ref(FetchGeneration::default);
 
     // Catalog surface state: the dataset list plus the selected dataset's detail
     // and lazily-loaded preview.
@@ -306,7 +393,7 @@ fn workspace(props: &WorkspaceProps) -> Html {
     // plus whether the Lineage tab is showing the full-canvas stub.
     #[allow(
         clippy::type_complexity,
-        reason = "small local (up, down) closure pair"
+        reason = "(upstream, downstream) lineage edge lists"
     )]
     let lineage = use_state(|| Option::<(Vec<(String, String)>, Vec<(String, String)>)>::None);
     let show_full_lineage = use_state(|| false);
@@ -577,6 +664,40 @@ fn workspace(props: &WorkspaceProps) -> Html {
         });
     }
 
+    // Picking a type resets the accumulated pages and loads page one. Keyed on the
+    // type alone: `Load more` appends through its own callback and must not
+    // re-trigger this. The reset and the fetch's `acc` are both explicit, because a
+    // `UseStateHandle` read in this same commit would still see the old rows.
+    {
+        let obj_page = obj_page.clone();
+        let obj_status = obj_status.clone();
+        let obj_gen = obj_gen.clone();
+        let token = props.token.to_string();
+        let on_logout = props.on_logout.clone();
+        use_effect_with(objects_sel.clone(), move |sel| {
+            obj_page.set(ObjectsPage::default());
+            // Any page still in flight for the previous type is now stale — including
+            // when the new dep is `None` (the user left the surface), where there is no
+            // fresh spawn to bump the generation for us.
+            obj_gen.borrow_mut().bump();
+            let Some(ty) = sel.clone() else {
+                obj_status.set(LoadStatus::Idle);
+                return;
+            };
+            obj_status.set(LoadStatus::Loading);
+            spawn_objects_load(
+                obj_page,
+                obj_status,
+                obj_gen,
+                token,
+                on_logout,
+                ty,
+                ObjectsPage::default(),
+                None,
+            );
+        });
+    }
+
     // Transforms list: load once on mount. A 403 (non-admin) flips `tf_forbidden` so
     // the list renders the admin-only empty state instead of an error.
     {
@@ -769,83 +890,26 @@ fn workspace(props: &WorkspaceProps) -> Html {
     let logout_btn = logout_button(props.on_logout.clone());
 
     let (list, drawer) = match route.surface {
-        Surface::Catalog => {
-            // The list highlight is derived: the route holds the stable "schema.name"
-            // id, the table wants the row's position in the currently loaded page.
-            let selected_idx = catalog_sel
-                .as_deref()
-                .and_then(|id| dataset_index(&datasets, id));
-            let on_row = {
-                let (route, navigate, datasets) =
-                    (route.clone(), navigate.clone(), datasets.clone());
-                // Opening a row IS a navigation → push, so Back closes the drawer.
-                Callback::from(move |i: usize| {
-                    if let Some(row) = datasets.get(i) {
-                        navigate.push(route.with_selection(dataset_route_id(row)));
-                    }
-                })
-            };
-            let on_tab = {
-                let (route, navigate) = (route.clone(), navigate.clone());
-                Callback::from(move |t: AttrValue| navigate.replace(route.with_tab(t.as_str())))
-            };
-            let on_toggle_full = {
-                let show_full_lineage = show_full_lineage.clone();
-                Callback::from(move |()| show_full_lineage.set(!*show_full_lineage))
-            };
-            let (on_sort, on_dir, on_project) = catalog_control_callbacks(&route, &navigate);
-            let list = html! {
-                <>
-                    <CatalogControls
-                        projects={project_chip_options(
-                            &catalog_all_projects, catalog_query.project.as_deref())}
-                        active_project={catalog_query.project.clone()}
-                        sort={catalog_query.sort}
-                        dir={catalog_query.dir}
-                        on_project={on_project}
-                        on_sort={on_sort}
-                        on_dir={on_dir}
-                    />
-                    <CatalogList
-                        datasets={(*datasets).clone()}
-                        status={(*catalog_status).clone()}
-                        selected={selected_idx}
-                        on_row={on_row}
-                    />
-                </>
-            };
-            // Drawer contract: only a real drawer when a row is selected; otherwise
-            // Html::default() so the Shell hides the drawer region. Resolved straight
-            // out of the route id, so a deep link renders before the list arrives.
-            let drawer = catalog_sel
-                .as_deref()
-                .and_then(split_dataset_id)
-                .map(|(schema, name)| {
-                    let lineage_view = (*lineage)
-                        .as_ref()
-                        .map(|(up, down)| loom_ui_core::lineage_dag((schema, name), up, down));
-                    html! {
-                        <CatalogDrawer
-                            name={AttrValue::from(name.to_owned())}
-                            detail={(*detail).clone()}
-                            preview={(*preview).clone()}
-                            preview_loading={*preview_loading}
-                            detail_error={(*detail_error).clone()}
-                            preview_error={(*preview_error).clone()}
-                            active_tab={catalog_tab.clone()}
-                            on_tab={on_tab}
-                            lineage={lineage_view}
-                            show_full={*show_full_lineage}
-                            on_toggle_full={on_toggle_full}
-                            history_runs={history_runs.clone()}
-                            history_loading={history_loading}
-                            history_error={history_error.clone()}
-                        />
-                    }
-                })
-                .unwrap_or_default();
-            (list, drawer)
-        }
+        Surface::Catalog => catalog_panes(&CatalogPanes {
+            datasets: datasets.clone(),
+            status: catalog_status.clone(),
+            all_projects: catalog_all_projects.clone(),
+            detail: detail.clone(),
+            preview: preview.clone(),
+            preview_loading: *preview_loading,
+            detail_error: (*detail_error).clone(),
+            preview_error: (*preview_error).clone(),
+            lineage: lineage.clone(),
+            show_full_lineage: show_full_lineage.clone(),
+            history_runs: history_runs.clone(),
+            history_loading,
+            history_error: history_error.clone(),
+            query: catalog_query.clone(),
+            selection: catalog_sel.clone(),
+            tab: catalog_tab.clone(),
+            route: route.clone(),
+            navigate: navigate.clone(),
+        }),
         Surface::Ontology => ontology_panes(
             &types,
             &type_details,
@@ -855,179 +919,43 @@ fn workspace(props: &WorkspaceProps) -> Html {
             &route,
             &navigate,
         ),
-        Surface::Transforms => {
-            // The list highlight is derived: the route holds the transform name, the
-            // table wants the row's position in the currently loaded list.
-            let selected_idx = tf_sel
-                .as_deref()
-                .and_then(|name| transforms.iter().position(|r| r.name == name));
-            let on_row = {
-                let (route, navigate, transforms) =
-                    (route.clone(), navigate.clone(), transforms.clone());
-                // Opening a row IS a navigation → push, so Back closes the drawer.
-                Callback::from(move |i: usize| {
-                    if let Some(row) = transforms.get(i) {
-                        navigate.push(route.with_selection(row.name.clone()));
-                    }
-                })
-            };
-            let on_new = {
-                let editing = tf_editing.clone();
-                let edit_name = tf_edit_name.clone();
-                let (route, navigate) = (route.clone(), navigate.clone());
-                let errors = tf_errors.clone();
-                let server_error = tf_server_error.clone();
-                Callback::from(move |()| {
-                    // replace, not push: opening the editor is an action, and Back
-                    // should not re-open the transform you were just looking at.
-                    navigate.replace(route.cleared());
-                    edit_name.set(None); // New, not Edit
-                    errors.set(Vec::new());
-                    server_error.set(None);
-                    editing.set(Some(TransformForm::default()));
-                })
-            };
-            let list = html! {
-                <TransformsList rows={(*transforms).clone()} status={(*tf_status).clone()}
-                    selected={selected_idx} on_row={on_row} on_new={on_new} forbidden={*tf_forbidden} />
-            };
-            // Reusable "refetch the list into state" async closure builder.
-            let reload_list = {
-                let transforms = transforms.clone();
-                let tf_status = tf_status.clone();
-                let on_logout = props.on_logout.clone();
-                let token = props.token.to_string();
-                let base = net::api_base();
-                move || {
-                    let (transforms, tf_status, on_logout) =
-                        (transforms.clone(), tf_status.clone(), on_logout.clone());
-                    let (token, base) = (token.clone(), base.clone());
-                    wasm_bindgen_futures::spawn_local(async move {
-                        match net::list_transforms(&base, &token).await {
-                            Ok(rows) => {
-                                transforms.set(rows);
-                                tf_status.set(LoadStatus::Idle);
-                            }
-                            Err(net::FetchError::Unauthorized) => on_logout.emit(()),
-                            Err(e) => tf_status.set(LoadStatus::Error(e.to_string())),
-                        }
-                    });
-                }
-            };
-            let drawer = if let Some(form) = (*tf_editing).clone() {
-                transform_editor_drawer(
-                    form,
-                    tf_edit_name.is_some(),
-                    tf_editing.clone(),
-                    tf_errors.clone(),
-                    tf_server_error.clone(),
-                    tf_schema.clone(),
-                    tf_dataset_options.clone(),
-                    tf_type_options.clone(),
-                    props.token.to_string(),
-                    props.on_logout.clone(),
-                    reload_list.clone(),
-                )
-            } else if let Some(def) = (*tf_def).clone() {
-                let on_tab = {
-                    let (route, navigate) = (route.clone(), navigate.clone());
-                    Callback::from(move |id: AttrValue| {
-                        navigate.replace(route.with_tab(id.as_str()));
-                    })
-                };
-                // Edit: seed the form from the def, record the edit target name.
-                let on_edit = {
-                    let editing = tf_editing.clone();
-                    let edit_name = tf_edit_name.clone();
-                    let errors = tf_errors.clone();
-                    let server_error = tf_server_error.clone();
-                    let def = def.clone();
-                    Callback::from(move |()| {
-                        errors.set(Vec::new());
-                        server_error.set(None);
-                        edit_name.set(Some(def.name.clone()));
-                        editing.set(Some(form_from_def(&def)));
-                    })
-                };
-                // Run saved now → on success clear tf_runs + bump the runs epoch (so the runs
-                // effect refires even if the Runs tab is already active) + open Runs tab; on a
-                // non-401 failure surface the message beside the buttons and stay on Definition.
-                let on_run = {
-                    let name = def.name.clone();
-                    let tf_runs = tf_runs.clone();
-                    let tf_runs_epoch = tf_runs_epoch.clone();
-                    let tf_runs_epoch_ref = tf_runs_epoch_ref.clone();
-                    let navigate = navigate.clone();
-                    let server_error = tf_server_error.clone();
-                    let on_logout = props.on_logout.clone();
-                    let token = props.token.to_string();
-                    let base = net::api_base();
-                    Callback::from(move |()| {
-                        server_error.set(None);
-                        let (name, tf_runs, tf_runs_epoch, navigate) = (
-                            name.clone(),
-                            tf_runs.clone(),
-                            tf_runs_epoch.clone(),
-                            navigate.clone(),
-                        );
-                        let tf_runs_epoch_ref = tf_runs_epoch_ref.clone();
-                        let (server_error, on_logout) = (server_error.clone(), on_logout.clone());
-                        let (token, base) = (token.clone(), base.clone());
-                        wasm_bindgen_futures::spawn_local(run_saved_transform(
-                            base,
-                            token,
-                            name,
-                            tf_runs,
-                            tf_runs_epoch,
-                            tf_runs_epoch_ref,
-                            navigate,
-                            server_error,
-                            on_logout,
-                        ));
-                    })
-                };
-                // Delete → on success clear selection + refetch list; on a non-401 failure
-                // surface the message beside the buttons (row + drawer stay put).
-                let on_delete = {
-                    let name = def.name.clone();
-                    let tf_def = tf_def.clone();
-                    let navigate = navigate.clone();
-                    let server_error = tf_server_error.clone();
-                    let on_logout = props.on_logout.clone();
-                    let token = props.token.to_string();
-                    let base = net::api_base();
-                    let reload_list = reload_list.clone();
-                    Callback::from(move |()| {
-                        server_error.set(None);
-                        let (name, tf_def, navigate) =
-                            (name.clone(), tf_def.clone(), navigate.clone());
-                        let (server_error, on_logout) = (server_error.clone(), on_logout.clone());
-                        let (token, base) = (token.clone(), base.clone());
-                        let reload_list = reload_list.clone();
-                        wasm_bindgen_futures::spawn_local(delete_saved_transform(
-                            base,
-                            token,
-                            name,
-                            tf_def,
-                            navigate,
-                            server_error,
-                            on_logout,
-                            reload_list,
-                        ));
-                    })
-                };
-                html! {
-                    <TransformDrawer def={def} active_tab={tf_tab.clone()}
-                        on_tab={on_tab}
-                        runs={(*tf_runs).clone()} runs_status={(*tf_runs_status).clone()}
-                        action_error={(*tf_server_error).clone()}
-                        on_edit={on_edit} on_run={on_run} on_delete={on_delete} />
-                }
-            } else {
-                Html::default()
-            };
-            (list, drawer)
-        }
+        Surface::Objects => objects_panes(&ObjectsPanes {
+            types: types.clone(),
+            type_details: type_details.clone(),
+            page: obj_page.clone(),
+            status: obj_status.clone(),
+            obj_gen: obj_gen.clone(),
+            token: props.token.to_string(),
+            on_logout: props.on_logout.clone(),
+            selected_type: objects_sel.clone(),
+            obj: objects_obj.clone(),
+            tab: objects_tab.clone(),
+            route: route.clone(),
+            navigate: navigate.clone(),
+        }),
+        Surface::Transforms => transforms_panes(&TransformsPanes {
+            transforms: transforms.clone(),
+            status: tf_status.clone(),
+            forbidden: tf_forbidden.clone(),
+            def: tf_def.clone(),
+            runs: tf_runs.clone(),
+            runs_status: tf_runs_status.clone(),
+            editing: tf_editing.clone(),
+            edit_name: tf_edit_name.clone(),
+            schema: tf_schema.clone(),
+            errors: tf_errors.clone(),
+            server_error: tf_server_error.clone(),
+            dataset_options: tf_dataset_options.clone(),
+            type_options: tf_type_options.clone(),
+            runs_epoch: tf_runs_epoch.clone(),
+            runs_epoch_ref: tf_runs_epoch_ref.clone(),
+            token: props.token.to_string(),
+            on_logout: props.on_logout.clone(),
+            selection: tf_sel.clone(),
+            tab: tf_tab.clone(),
+            route: route.clone(),
+            navigate: navigate.clone(),
+        }),
         Surface::Query => (
             html! { <QueryView token={props.token.clone()} on_logout={props.on_logout.clone()} /> },
             Html::default(),
@@ -1041,6 +969,370 @@ fn workspace(props: &WorkspaceProps) -> Html {
             <Shell active={route.surface} on_switch={on_switch} search={logout_btn} avatar="DK"
                    list={list} drawer={drawer} />
         </>
+    }
+}
+
+/// Everything the Catalog surface's `(list, drawer)` pair needs.
+struct CatalogPanes {
+    datasets: UseStateHandle<Vec<DatasetRow>>,
+    status: UseStateHandle<LoadStatus>,
+    all_projects: UseStateHandle<Vec<String>>,
+    detail: UseStateHandle<Option<DatasetDetail>>,
+    preview: UseStateHandle<Option<PreviewData>>,
+    preview_loading: bool,
+    detail_error: Option<String>,
+    preview_error: Option<String>,
+    #[allow(
+        clippy::type_complexity,
+        reason = "(upstream, downstream) lineage edge lists"
+    )]
+    lineage: UseStateHandle<Option<(Vec<(String, String)>, Vec<(String, String)>)>>,
+    show_full_lineage: UseStateHandle<bool>,
+    history_runs: Option<Vec<DatasetRunRow>>,
+    history_loading: bool,
+    history_error: Option<String>,
+    query: CatalogQuery,
+    selection: Option<String>,
+    tab: AttrValue,
+    route: Route,
+    navigate: Navigator,
+}
+
+/// The Catalog surface's `(list, drawer)` pair. Lifted out of `workspace`'s surface
+/// `match` whole: the arm reads only the catalog state plus the route, so it moves
+/// as-is and takes that nesting (and its four closures) off the hotspot function.
+/// This is #687's repayment for adding a seventh surface to that match — the same
+/// trade #681 made for Transforms and Ontology.
+fn catalog_panes(p: &CatalogPanes) -> (Html, Html) {
+    // The list highlight is derived: the route holds the stable "schema.name"
+    // id, the table wants the row's position in the currently loaded page.
+    let selected_idx = p
+        .selection
+        .as_deref()
+        .and_then(|id| dataset_index(&p.datasets, id));
+    let on_row = {
+        let (route, navigate, datasets) = (p.route.clone(), p.navigate.clone(), p.datasets.clone());
+        // Opening a row IS a navigation → push, so Back closes the drawer.
+        Callback::from(move |i: usize| {
+            if let Some(row) = datasets.get(i) {
+                navigate.push(route.with_selection(dataset_route_id(row)));
+            }
+        })
+    };
+    let on_tab = {
+        let (route, navigate) = (p.route.clone(), p.navigate.clone());
+        Callback::from(move |t: AttrValue| navigate.replace(route.with_tab(t.as_str())))
+    };
+    let on_toggle_full = {
+        let show_full_lineage = p.show_full_lineage.clone();
+        Callback::from(move |()| show_full_lineage.set(!*show_full_lineage))
+    };
+    let (on_sort, on_dir, on_project) = catalog_control_callbacks(&p.route, &p.navigate);
+    let list = html! {
+        <>
+            <CatalogControls
+                projects={project_chip_options(
+                    &p.all_projects, p.query.project.as_deref())}
+                active_project={p.query.project.clone()}
+                sort={p.query.sort}
+                dir={p.query.dir}
+                on_project={on_project}
+                on_sort={on_sort}
+                on_dir={on_dir}
+            />
+            <CatalogList
+                datasets={(*p.datasets).clone()}
+                status={(*p.status).clone()}
+                selected={selected_idx}
+                on_row={on_row}
+            />
+        </>
+    };
+    // Drawer contract: only a real drawer when a row is selected; otherwise
+    // Html::default() so the Shell hides the drawer region. Resolved straight
+    // out of the route id, so a deep link renders before the list arrives.
+    let drawer = p
+        .selection
+        .as_deref()
+        .and_then(split_dataset_id)
+        .map(|(schema, name)| {
+            let lineage_view = (*p.lineage)
+                .as_ref()
+                .map(|(up, down)| loom_ui_core::lineage_dag((schema, name), up, down));
+            html! {
+                <CatalogDrawer
+                    name={AttrValue::from(name.to_owned())}
+                    detail={(*p.detail).clone()}
+                    preview={(*p.preview).clone()}
+                    preview_loading={p.preview_loading}
+                    detail_error={p.detail_error.clone()}
+                    preview_error={p.preview_error.clone()}
+                    active_tab={p.tab.clone()}
+                    on_tab={on_tab}
+                    lineage={lineage_view}
+                    show_full={*p.show_full_lineage}
+                    on_toggle_full={on_toggle_full}
+                    history_runs={p.history_runs.clone()}
+                    history_loading={p.history_loading}
+                    history_error={p.history_error.clone()}
+                />
+            }
+        })
+        .unwrap_or_default();
+    (list, drawer)
+}
+
+/// Everything the Transforms surface's `(list, drawer)` pair needs.
+struct TransformsPanes {
+    transforms: UseStateHandle<Vec<TransformSummary>>,
+    status: UseStateHandle<LoadStatus>,
+    forbidden: UseStateHandle<bool>,
+    def: UseStateHandle<Option<TransformDefView>>,
+    runs: UseStateHandle<Vec<RunRow>>,
+    runs_status: UseStateHandle<LoadStatus>,
+    editing: UseStateHandle<Option<TransformForm>>,
+    edit_name: UseStateHandle<Option<String>>,
+    schema: UseStateHandle<CompletionSchema>,
+    errors: UseStateHandle<Vec<FieldError>>,
+    server_error: UseStateHandle<Option<AttrValue>>,
+    dataset_options: UseStateHandle<Vec<String>>,
+    type_options: UseStateHandle<Vec<String>>,
+    runs_epoch: UseStateHandle<u64>,
+    runs_epoch_ref: Rc<RefCell<u64>>,
+    token: String,
+    on_logout: Callback<()>,
+    selection: Option<String>,
+    tab: AttrValue,
+    route: Route,
+    navigate: Navigator,
+}
+
+/// The Transforms surface's `(list, drawer)` pair. Lifted out of `workspace`'s
+/// surface `match` whole — the same #687 repayment trade `catalog_panes` above
+/// makes, needed a second time because the Catalog extraction alone still left
+/// `workspace`'s SLOC above the pre-#687 baseline.
+fn transforms_panes(p: &TransformsPanes) -> (Html, Html) {
+    // The list highlight is derived: the route holds the transform name, the
+    // table wants the row's position in the currently loaded list.
+    let selected_idx = p
+        .selection
+        .as_deref()
+        .and_then(|name| p.transforms.iter().position(|r| r.name == name));
+    let on_row = {
+        let (route, navigate, transforms) =
+            (p.route.clone(), p.navigate.clone(), p.transforms.clone());
+        // Opening a row IS a navigation → push, so Back closes the drawer.
+        Callback::from(move |i: usize| {
+            if let Some(row) = transforms.get(i) {
+                navigate.push(route.with_selection(row.name.clone()));
+            }
+        })
+    };
+    let on_new = {
+        let editing = p.editing.clone();
+        let edit_name = p.edit_name.clone();
+        let (route, navigate) = (p.route.clone(), p.navigate.clone());
+        let errors = p.errors.clone();
+        let server_error = p.server_error.clone();
+        Callback::from(move |()| {
+            // replace, not push: opening the editor is an action, and Back
+            // should not re-open the transform you were just looking at.
+            navigate.replace(route.cleared());
+            edit_name.set(None); // New, not Edit
+            errors.set(Vec::new());
+            server_error.set(None);
+            editing.set(Some(TransformForm::default()));
+        })
+    };
+    let list = html! {
+        <TransformsList rows={(*p.transforms).clone()} status={(*p.status).clone()}
+            selected={selected_idx} on_row={on_row} on_new={on_new} forbidden={*p.forbidden} />
+    };
+    // Reusable "refetch the list into state" async closure builder.
+    let reload_list = {
+        let transforms = p.transforms.clone();
+        let tf_status = p.status.clone();
+        let on_logout = p.on_logout.clone();
+        let token = p.token.clone();
+        let base = net::api_base();
+        move || {
+            let (transforms, tf_status, on_logout) =
+                (transforms.clone(), tf_status.clone(), on_logout.clone());
+            let (token, base) = (token.clone(), base.clone());
+            wasm_bindgen_futures::spawn_local(async move {
+                match net::list_transforms(&base, &token).await {
+                    Ok(rows) => {
+                        transforms.set(rows);
+                        tf_status.set(LoadStatus::Idle);
+                    }
+                    Err(net::FetchError::Unauthorized) => on_logout.emit(()),
+                    Err(e) => tf_status.set(LoadStatus::Error(e.to_string())),
+                }
+            });
+        }
+    };
+    let drawer = if let Some(form) = (*p.editing).clone() {
+        transform_editor_drawer(
+            form,
+            p.edit_name.is_some(),
+            p.editing.clone(),
+            p.errors.clone(),
+            p.server_error.clone(),
+            p.schema.clone(),
+            p.dataset_options.clone(),
+            p.type_options.clone(),
+            p.token.clone(),
+            p.on_logout.clone(),
+            reload_list.clone(),
+        )
+    } else if let Some(def) = (*p.def).clone() {
+        transform_def_drawer(&TransformDefPanes {
+            def,
+            tab: p.tab.clone(),
+            runs: p.runs.clone(),
+            runs_status: p.runs_status.clone(),
+            runs_epoch: p.runs_epoch.clone(),
+            runs_epoch_ref: p.runs_epoch_ref.clone(),
+            def_handle: p.def.clone(),
+            editing: p.editing.clone(),
+            edit_name: p.edit_name.clone(),
+            errors: p.errors.clone(),
+            server_error: p.server_error.clone(),
+            on_logout: p.on_logout.clone(),
+            token: p.token.clone(),
+            route: p.route.clone(),
+            navigate: p.navigate.clone(),
+            reload_list: reload_list.clone(),
+        })
+    } else {
+        Html::default()
+    };
+    (list, drawer)
+}
+
+/// Everything the Transforms surface's "selected definition" drawer
+/// (view/Edit/Run/Delete) needs. Generic over `reload_list`'s anonymous
+/// closure type — the same `impl Fn() + Clone + 'static` shape
+/// `transform_editor_drawer` uses for the same capture, just carried as a
+/// struct field instead of a trailing parameter.
+struct TransformDefPanes<F: Fn() + Clone + 'static> {
+    def: TransformDefView,
+    tab: AttrValue,
+    runs: UseStateHandle<Vec<RunRow>>,
+    runs_status: UseStateHandle<LoadStatus>,
+    runs_epoch: UseStateHandle<u64>,
+    runs_epoch_ref: Rc<RefCell<u64>>,
+    def_handle: UseStateHandle<Option<TransformDefView>>,
+    editing: UseStateHandle<Option<TransformForm>>,
+    edit_name: UseStateHandle<Option<String>>,
+    errors: UseStateHandle<Vec<FieldError>>,
+    server_error: UseStateHandle<Option<AttrValue>>,
+    on_logout: Callback<()>,
+    token: String,
+    route: Route,
+    navigate: Navigator,
+    reload_list: F,
+}
+
+/// The Transforms surface's "selected definition" drawer: view the saved
+/// definition plus its Edit/Run/Delete actions. Lifted out of
+/// `transforms_panes`'s drawer `if let` chain whole — the same #687 repayment
+/// trade as `catalog_panes`, needed a second time because extracting the
+/// whole Transforms arm out of `workspace` alone left `transforms_panes`
+/// itself over the complexity register's thresholds.
+fn transform_def_drawer<F: Fn() + Clone + 'static>(p: &TransformDefPanes<F>) -> Html {
+    let on_tab = {
+        let (route, navigate) = (p.route.clone(), p.navigate.clone());
+        Callback::from(move |id: AttrValue| {
+            navigate.replace(route.with_tab(id.as_str()));
+        })
+    };
+    // Edit: seed the form from the def, record the edit target name.
+    let on_edit = {
+        let editing = p.editing.clone();
+        let edit_name = p.edit_name.clone();
+        let errors = p.errors.clone();
+        let server_error = p.server_error.clone();
+        let def = p.def.clone();
+        Callback::from(move |()| {
+            errors.set(Vec::new());
+            server_error.set(None);
+            edit_name.set(Some(def.name.clone()));
+            editing.set(Some(form_from_def(&def)));
+        })
+    };
+    // Run saved now → on success clear tf_runs + bump the runs epoch (so the runs
+    // effect refires even if the Runs tab is already active) + open Runs tab; on a
+    // non-401 failure surface the message beside the buttons and stay on Definition.
+    let on_run = {
+        let name = p.def.name.clone();
+        let tf_runs = p.runs.clone();
+        let tf_runs_epoch = p.runs_epoch.clone();
+        let tf_runs_epoch_ref = p.runs_epoch_ref.clone();
+        let navigate = p.navigate.clone();
+        let server_error = p.server_error.clone();
+        let on_logout = p.on_logout.clone();
+        let token = p.token.clone();
+        let base = net::api_base();
+        Callback::from(move |()| {
+            server_error.set(None);
+            let (name, tf_runs, tf_runs_epoch, navigate) = (
+                name.clone(),
+                tf_runs.clone(),
+                tf_runs_epoch.clone(),
+                navigate.clone(),
+            );
+            let tf_runs_epoch_ref = tf_runs_epoch_ref.clone();
+            let (server_error, on_logout) = (server_error.clone(), on_logout.clone());
+            let (token, base) = (token.clone(), base.clone());
+            wasm_bindgen_futures::spawn_local(run_saved_transform(
+                base,
+                token,
+                name,
+                tf_runs,
+                tf_runs_epoch,
+                tf_runs_epoch_ref,
+                navigate,
+                server_error,
+                on_logout,
+            ));
+        })
+    };
+    // Delete → on success clear selection + refetch list; on a non-401 failure
+    // surface the message beside the buttons (row + drawer stay put).
+    let on_delete = {
+        let name = p.def.name.clone();
+        let tf_def = p.def_handle.clone();
+        let navigate = p.navigate.clone();
+        let server_error = p.server_error.clone();
+        let on_logout = p.on_logout.clone();
+        let token = p.token.clone();
+        let base = net::api_base();
+        let reload_list = p.reload_list.clone();
+        Callback::from(move |()| {
+            server_error.set(None);
+            let (name, tf_def, navigate) = (name.clone(), tf_def.clone(), navigate.clone());
+            let (server_error, on_logout) = (server_error.clone(), on_logout.clone());
+            let (token, base) = (token.clone(), base.clone());
+            let reload_list = reload_list.clone();
+            wasm_bindgen_futures::spawn_local(delete_saved_transform(
+                base,
+                token,
+                name,
+                tf_def,
+                navigate,
+                server_error,
+                on_logout,
+                reload_list,
+            ));
+        })
+    };
+    html! {
+        <TransformDrawer def={p.def.clone()} active_tab={p.tab.clone()}
+            on_tab={on_tab}
+            runs={(*p.runs).clone()} runs_status={(*p.runs_status).clone()}
+            action_error={(*p.server_error).clone()}
+            on_edit={on_edit} on_run={on_run} on_delete={on_delete} />
     }
 }
 
@@ -1116,6 +1408,186 @@ fn ontology_panes(
                     name={AttrValue::from(name)}
                     detail={detail}
                     active_tab={onto_tab.clone()}
+                    on_tab={on_tab}
+                />
+            }
+        })
+        .unwrap_or_default();
+    (list, drawer)
+}
+
+/// Everything the Objects surface's `(list, drawer)` pair needs. A props struct
+/// rather than a dozen parameters: the pane owns its own type/row/`Load more`
+/// callbacks, so it needs the state handles AND the token — and bundling them keeps
+/// `workspace`'s match arm a single delegating line.
+struct ObjectsPanes {
+    types: UseStateHandle<Vec<String>>,
+    type_details: UseStateHandle<HashMap<String, TypeDetail>>,
+    page: UseStateHandle<ObjectsPage>,
+    status: UseStateHandle<LoadStatus>,
+    obj_gen: Rc<RefCell<FetchGeneration>>,
+    token: String,
+    on_logout: Callback<()>,
+    /// The picked type (the route's selection, scoped to this surface).
+    selected_type: Option<String>,
+    /// The open object's identity value (the route's `?obj=`).
+    obj: Option<String>,
+    tab: AttrValue,
+    route: Route,
+    navigate: Navigator,
+}
+
+/// `objects_panes`'s derived per-render state: the selected type's identity
+/// property name, the table columns/rows built from the loaded page, which
+/// row (if any) is the open object, and the load state split into the pure
+/// selectors' `(loading, error)` shape.
+struct ObjectsRowState {
+    identity: Option<String>,
+    columns: Vec<String>,
+    rows: Vec<ObjectTableRow>,
+    selected_idx: Option<usize>,
+    loading: bool,
+    error: Option<String>,
+}
+
+/// Computes `ObjectsRowState`. Lifted out of `objects_panes` whole — pure reads
+/// of `ObjectsPanes`' loaded page/status, no navigation and no closures — the
+/// same #687 repayment trade as `catalog_panes`, needed a second time because
+/// extracting the whole Objects arm out of `workspace` alone left
+/// `objects_panes` itself over the complexity register's thresholds.
+fn objects_row_state(p: &ObjectsPanes) -> ObjectsRowState {
+    let identity: Option<String> = p
+        .selected_type
+        .as_deref()
+        .and_then(|t| p.type_details.get(t))
+        .and_then(|d| d.identity.clone());
+    let columns = columns_from_objects(&p.page.rows);
+    let rows: Vec<ObjectTableRow> = p
+        .page
+        .rows
+        .iter()
+        .map(|r| ObjectTableRow {
+            values: object_row_cells(r, &columns),
+        })
+        .collect();
+    let selected_idx = match (identity.as_deref(), p.obj.as_deref()) {
+        (Some(id), Some(obj)) => object_index(&p.page.rows, id, obj),
+        _ => None,
+    };
+    // The pane's surface-agnostic load state, split for the pure selectors.
+    let (loading, error) = match &*p.status {
+        LoadStatus::Loading => (true, None),
+        LoadStatus::Error(m) => (false, Some(m.clone())),
+        LoadStatus::Idle => (false, None),
+    };
+    ObjectsRowState {
+        identity,
+        columns,
+        rows,
+        selected_idx,
+        loading,
+        error,
+    }
+}
+
+/// The Objects "Load more" callback: folds the next page onto the live
+/// accumulator, a no-op without a forward cursor or a picked type. Lifted out
+/// of `objects_panes` — the largest of its four closures.
+fn objects_on_more(p: &ObjectsPanes) -> Callback<()> {
+    let (page, status, obj_gen) = (p.page.clone(), p.status.clone(), p.obj_gen.clone());
+    let (token, on_logout) = (p.token.clone(), p.on_logout.clone());
+    let selected_type = p.selected_type.clone();
+    Callback::from(move |()| {
+        let (Some(ty), Some(cursor)) = (selected_type.clone(), page.next.clone()) else {
+            return;
+        };
+        status.set(LoadStatus::Loading);
+        spawn_objects_load(
+            page.clone(),
+            status.clone(),
+            obj_gen.clone(),
+            token.clone(),
+            on_logout.clone(),
+            ty,
+            (*page).clone(),
+            Some(cursor),
+        );
+    })
+}
+
+/// The Objects surface's `(list, drawer)` pair. Lifted out of `workspace`'s surface
+/// `match` whole — that function already regressed the complexity gate once (#681),
+/// and a seventh inline surface would re-break it.
+///
+/// The identity property name comes from the type's eagerly-loaded `TypeDetail`. A
+/// type whose detail has not yet arrived renders rows that cannot be opened — the
+/// same "gate on what has loaded" stance as the Ontology drawer, rather than a
+/// permanent "Loading…" — and self-heals once the detail lands. A type that
+/// declares no identity at all, or whose identity column is denied/masked by
+/// policy, is a different case: the UI always requests the paginated read
+/// (`?limit=…`), which that type's read path rejects outright (400), so it never
+/// reaches a row-rendering state — it surfaces as a load error instead.
+fn objects_panes(p: &ObjectsPanes) -> (Html, Html) {
+    let ObjectsRowState {
+        identity,
+        columns,
+        rows,
+        selected_idx,
+        loading,
+        error,
+    } = objects_row_state(p);
+
+    // Picking a type IS a navigation → push, so Back returns to the previous type.
+    // `Route::with_selection` drops `?obj=` (an identity from the old type means
+    // nothing in the new one) and resets the drawer tab.
+    let on_type = {
+        let (route, navigate) = (p.route.clone(), p.navigate.clone());
+        Callback::from(move |name: String| navigate.push(route.with_selection(name)))
+    };
+    // Opening an object IS a navigation → push, so Back closes the drawer.
+    let on_row = {
+        let (route, navigate) = (p.route.clone(), p.navigate.clone());
+        let (page, identity) = (p.page.clone(), identity.clone());
+        Callback::from(move |i: usize| {
+            let Some(id) = identity.as_deref() else {
+                return;
+            };
+            if let Some(obj) = page.rows.get(i).and_then(|r| object_ref(r, id)) {
+                navigate.push(route.with_obj(Some(obj)));
+            }
+        })
+    };
+    let on_tab = {
+        let (route, navigate) = (p.route.clone(), p.navigate.clone());
+        Callback::from(move |t: AttrValue| navigate.replace(route.with_tab(t.as_str())))
+    };
+    let on_more = objects_on_more(p);
+
+    let list = html! {
+        <ObjectsList
+            types={(*p.types).clone()}
+            active_type={p.selected_type.clone()}
+            on_type={on_type}
+            columns={columns}
+            rows={rows}
+            state={objects_list_state(
+                p.selected_type.is_some(), loading, error.as_deref(), p.page.rows.len())}
+            footer={objects_footer(loading, error.as_deref(), p.page.next.is_some())}
+            on_more={on_more}
+            selected={selected_idx}
+            on_row={on_row}
+        />
+    };
+    // Drawer contract: a real drawer only when the open object is in the loaded
+    // pages; otherwise Html::default() so the Shell hides the drawer region.
+    let drawer = selected_idx
+        .and_then(|i| p.page.rows.get(i))
+        .map(|row| {
+            html! {
+                <ObjectsDrawer
+                    title={AttrValue::from(p.obj.clone().unwrap_or_default())}
+                    fields={object_fields(row)}
+                    active_tab={p.tab.clone()}
                     on_tab={on_tab}
                 />
             }

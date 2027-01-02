@@ -32,6 +32,13 @@ pub use lineage_layout::{
 mod route;
 pub use route::{CatalogQuery, Route, dataset_index, dataset_route_id, split_dataset_id};
 
+mod objects;
+pub use objects::{
+    ObjectsFooter, ObjectsListState, ObjectsPage, cell_to_string, columns_from_objects,
+    object_fields, object_index, object_ref, object_row_cells, objects_footer, objects_list_state,
+    objects_page_query, parse_objects_page,
+};
+
 /// Design-token hex values that must be consumed *outside* the CSS layer and so
 /// can't be read as `var(--loom-*)`. The `:root` custom properties in
 /// `components/global.rs` and the Monaco editor theme in `components/sql_editor.rs`
@@ -231,66 +238,18 @@ pub fn format_count(n: u64) -> String {
     format!("{s}{suffix}")
 }
 
-use serde_json::{Map, Value};
+use serde_json::Value;
 
-/// One page of a governed object read: the decoded rows plus the forward cursor
-/// (`None` = last page). Mirrors the `{ "objects": [...], "next": ... }` wire shape.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ObjectsPage {
-    pub rows: Vec<Map<String, Value>>,
-    pub next: Option<String>,
-}
-
-/// Parse the `GET /objects/{type}` envelope. Total: missing/!array `objects` → no
-/// rows; non-object members are skipped; missing/null `next` → `None`.
-#[must_use]
-pub fn parse_objects_page(body: &Value) -> ObjectsPage {
-    let rows = body
-        .get("objects")
-        .and_then(Value::as_array)
-        .map(|arr| arr.iter().filter_map(|v| v.as_object().cloned()).collect())
-        .unwrap_or_default();
-    let next = body
-        .get("next")
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
-    ObjectsPage { rows, next }
-}
-
-/// The union of object keys across `rows`, in first-seen order — stable table columns.
-#[must_use]
-pub fn columns_from_objects(rows: &[Map<String, Value>]) -> Vec<String> {
-    let mut cols = Vec::new();
-    for row in rows {
-        for k in row.keys() {
-            if !cols.iter().any(|c| c == k) {
-                cols.push(k.clone());
-            }
-        }
-    }
-    cols
-}
-
-/// Render a JSON value for a table cell / drawer field. Total, display-only.
-#[must_use]
-pub fn cell_to_string(v: &Value) -> String {
-    match v {
-        Value::Null => String::new(),
-        Value::String(s) => s.clone(),
-        Value::Bool(_) | Value::Number(_) => v.to_string(),
-        Value::Array(_) | Value::Object(_) => serde_json::to_string(v).unwrap_or_default(),
-    }
-}
-
-/// One of the app's six top-level surfaces (nav order). Backend-live surfaces are
-/// Catalog, Transforms, Query, and Ontology; the others render an honest "not
-/// available" stub.
+/// One of the app's seven top-level surfaces (nav order). Backend-live surfaces are
+/// Catalog, Transforms, Query, Ontology, and Objects; the others render an honest
+/// "not available" stub.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Surface {
     Catalog,
     Transforms,
     Query,
     Ontology,
+    Objects,
     Workbooks,
     Dashboards,
 }
@@ -298,12 +257,13 @@ pub enum Surface {
 impl Surface {
     /// Nav order, left to right.
     #[must_use]
-    pub fn all() -> [Surface; 6] {
+    pub fn all() -> [Surface; 7] {
         [
             Surface::Catalog,
             Surface::Transforms,
             Surface::Query,
             Surface::Ontology,
+            Surface::Objects,
             Surface::Workbooks,
             Surface::Dashboards,
         ]
@@ -317,6 +277,7 @@ impl Surface {
             Surface::Transforms => "Transforms",
             Surface::Query => "Query",
             Surface::Ontology => "Ontology",
+            Surface::Objects => "Objects",
             Surface::Workbooks => "Workbooks",
             Surface::Dashboards => "Dashboards",
         }
@@ -330,6 +291,7 @@ impl Surface {
             Surface::Transforms => "#2bb0a0",
             Surface::Query => "#e06c75",
             Surface::Ontology => "#8b5cf6",
+            Surface::Objects => "#56b6c2",
             Surface::Workbooks => "#2da44e",
             Surface::Dashboards => "#d29922",
         }
@@ -340,7 +302,11 @@ impl Surface {
     pub fn is_live(self) -> bool {
         matches!(
             self,
-            Surface::Catalog | Surface::Ontology | Surface::Transforms | Surface::Query
+            Surface::Catalog
+                | Surface::Ontology
+                | Surface::Transforms
+                | Surface::Query
+                | Surface::Objects
         )
     }
 
@@ -353,6 +319,7 @@ impl Surface {
             Surface::Transforms => "transforms",
             Surface::Query => "query",
             Surface::Ontology => "ontology",
+            Surface::Objects => "objects",
             Surface::Workbooks => "workbooks",
             Surface::Dashboards => "dashboards",
         }
@@ -373,6 +340,7 @@ impl Surface {
             Surface::Catalog => &["schema", "preview", "lineage", "history"],
             Surface::Ontology => &["properties", "links"],
             Surface::Transforms => &["definition", "runs"],
+            Surface::Objects => &["object"],
             Surface::Query | Surface::Workbooks | Surface::Dashboards => &[],
         }
     }

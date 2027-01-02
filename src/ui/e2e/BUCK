@@ -35,6 +35,7 @@ rust_library(
         "//third-party:tempfile",
         "//third-party:tokio",
         "//third-party:tower-http",
+        "//src/control-plane/core:core",
         "//src/control-plane/postgres:postgres",
         "//src/services/runtime:runtime",
         "//src/services/standalone:standalone",
@@ -74,6 +75,24 @@ loom_fixture_test(
     crate = "routing",
     srcs = ["tests/routing.rs"],
     crate_root = "tests/routing.rs",
+    deps = [
+        ":e2e-support",
+        "//third-party:fantoccini",
+        "//third-party:tokio",
+        "//src/control-plane/postgres:postgres",
+    ],
+    env = {
+        "CHROME_BIN": "$(location //third-party/browser:chrome-headless-shell)/chrome-headless-shell",
+        "CHROMEDRIVER_BIN": "$(location //third-party/browser:chromedriver)",
+        "LOOM_UI_DIR": "$(location :bundle-wasm)",
+    },
+)
+
+loom_fixture_test(
+    name = "objects",
+    crate = "objects",
+    srcs = ["tests/objects.rs"],
+    crate_root = "tests/objects.rs",
     deps = [
         ":e2e-support",
         "//third-party:fantoccini",

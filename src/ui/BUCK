@@ -9,7 +9,7 @@ load("//src:loom_rust.bzl", "rust_binary", "rust_library", "rust_test")
 rust_library(
     name = "ui-core",
     crate = "loom_ui_core",
-    srcs = ["src/lib.rs", "src/completion.rs", "src/diagnostics.rs", "src/transforms.rs", "src/lineage_layout.rs", "src/route.rs"],
+    srcs = ["src/lib.rs", "src/completion.rs", "src/diagnostics.rs", "src/transforms.rs", "src/lineage_layout.rs", "src/route.rs", "src/objects.rs"],
     crate_root = "src/lib.rs",
     edition = "2024",
     visibility = ["PUBLIC"],
@@ -59,6 +59,15 @@ rust_test(
     crate = "objects",
     srcs = ["tests/objects.rs"],
     crate_root = "tests/objects.rs",
+    edition = "2024",
+    deps = ["//third-party:serde_json", ":ui-core"],
+)
+
+rust_test(
+    name = "objects-surface",
+    crate = "objects_surface",
+    srcs = ["tests/objects_surface.rs"],
+    crate_root = "tests/objects_surface.rs",
     edition = "2024",
     deps = ["//third-party:serde_json", ":ui-core"],
 )
@@ -210,7 +219,7 @@ rust_test(
 rust_binary(
     name = "app",
     crate = "app",
-    srcs = ["src/main.rs", "src/surfaces/mod.rs", "src/surfaces/catalog.rs", "src/surfaces/ontology.rs", "src/surfaces/query.rs", "src/surfaces/transforms.rs", "src/net.rs", "src/router.rs", "src/session.rs"],
+    srcs = ["src/main.rs", "src/surfaces/mod.rs", "src/surfaces/catalog.rs", "src/surfaces/objects.rs", "src/surfaces/ontology.rs", "src/surfaces/query.rs", "src/surfaces/transforms.rs", "src/net.rs", "src/router.rs", "src/session.rs"],
     crate_root = "src/main.rs",
     edition = "2024",
     default_target_platform = "//platforms:wasm",
