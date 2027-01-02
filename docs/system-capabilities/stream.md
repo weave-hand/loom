@@ -360,8 +360,10 @@ overwrite doesn't silently drop `loom_*` from the physical schema mid-life),
 
 ### Recovering an abandoned flush
 
-An abandoned `flush_table` job (the physical-schema-disagrees refusal above,
-#704) does not clear `iceberg_mirror.inline_trigger.enqueued` — only a flush
+An abandoned `flush_table` job (a deterministic refusal — e.g. the physical
+Iceberg schema disagreeing with the mirror's — is never retried, #704; see
+**Control-RPC error taxonomy** below) does not clear
+`iceberg_mirror.inline_trigger.enqueued` — only a flush
 that actually runs does, via `reset_inline_trigger` — and `inline_append`'s
 byte-trigger enqueue only fires when that flag is already clear
 (`iceberg_inline.rs:791`), so the table stops auto-flushing until an operator
