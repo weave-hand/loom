@@ -1246,6 +1246,27 @@ loom_fixture_test(
 )
 
 loom_fixture_test(
+    name = "stream-cdc-bucket-parquet",
+    crate = "stream_cdc_bucket_parquet",
+    srcs = ["tests/stream_cdc_bucket_parquet.rs"],
+    crate_root = "tests/stream_cdc_bucket_parquet.rs",
+    deps = [
+        "//src/testing:seed",
+        ":postgres",
+        ":stream-race-support",
+        "//src/control-plane/core:core",
+        "//third-party:arrow-array",
+        "//third-party:arrow-schema",
+        "//third-party:serde_json",
+        "//third-party:sqlx",
+        "//third-party:tempfile",
+        "//third-party:time",
+        "//third-party:tokio",
+        "//third-party:uuid",
+    ],
+)
+
+loom_fixture_test(
     name = "stream-flush-persist",
     crate = "stream_flush_persist",
     srcs = ["tests/stream_flush_persist.rs"],

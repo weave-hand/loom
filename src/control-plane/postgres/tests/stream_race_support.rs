@@ -225,14 +225,18 @@ pub async fn iceberg_field_names(catalog: &SqlCatalog, table: &TableRef) -> Opti
     )
 }
 
-/// Read every live Parquet file's `(loom_bucket, loom_offset)` rows at `at`, via the real
-/// parquet reader — proving the framing is IN the written files. Also asserts the
-/// `loom_change_kind` framing column is present and always `"+I"`.
-pub async fn parquet_framing(
+/// Read every live Parquet file's `(id, loom_bucket, loom_offset)` rows at `at`, via
+/// the real parquet reader — proving the framing is IN the written files. `id_col`
+/// must name an `Int64` column present in the physical schema. Also asserts the
+/// `loom_change_kind` framing column is present and always `"+I"` (`stamp_framing`,
+/// `iceberg_landing.rs:1323`, writes all `"+I"` — holds on both the log and CDC
+/// stream tiers this helper is shared across).
+pub async fn parquet_framing_by_id(
     ice: &IcebergCatalog,
     table: &TableRef,
     at: SnapshotId,
-) -> Vec<(i32, i64)> {
+    id_col: &str,
+) -> Vec<(i64, i32, i64)> {
     let files = ice
         .files(table, at, PageReq::unbounded())
         .await
@@ -247,12 +251,18 @@ pub async fn parquet_framing(
                 .expect("build reader");
         for b in reader {
             let b = b.expect("batch");
+            let id_idx = b.schema().index_of(id_col).expect("id col");
             let kind_idx = b
                 .schema()
                 .index_of("loom_change_kind")
                 .expect("loom_change_kind col");
             let bucket_idx = b.schema().index_of("loom_bucket").expect("loom_bucket col");
             let offset_idx = b.schema().index_of("loom_offset").expect("loom_offset col");
+            let idcol = b
+                .column(id_idx)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("id col is Int64");
             let kcol = b
                 .column(kind_idx)
                 .as_any()
@@ -270,11 +280,27 @@ pub async fn parquet_framing(
                 .expect("loom_offset is Int64");
             for i in 0..b.num_rows() {
                 assert_eq!(kcol.value(i), "+I", "insert change kind");
-                out.push((bcol.value(i), ocol.value(i)));
+                out.push((idcol.value(i), bcol.value(i), ocol.value(i)));
             }
         }
     }
     out
+}
+
+/// Read every live Parquet file's `(loom_bucket, loom_offset)` rows at `at` — see
+/// [`parquet_framing_by_id`]. Delegates with `"id"`: every caller of this function
+/// lands through [`columns`], a single `id: long` column, so `index_of("id")`
+/// always resolves and this tier's behavior is unchanged by the generalization.
+pub async fn parquet_framing(
+    ice: &IcebergCatalog,
+    table: &TableRef,
+    at: SnapshotId,
+) -> Vec<(i32, i64)> {
+    parquet_framing_by_id(ice, table, at, "id")
+        .await
+        .into_iter()
+        .map(|(_, b, o)| (b, o))
+        .collect()
 }
 
 /// Arrange, on the caller's STILL-OPEN transaction, the state a stream declaration's mode
