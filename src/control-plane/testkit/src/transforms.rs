@@ -339,6 +339,17 @@ where
     let dt = cp.data_triggered_defs().await.unwrap();
     let names: Vec<&str> = dt.iter().map(|d| d.name.0.as_str()).collect();
     assert_eq!(names, vec!["dt-a", "dt-t1"]);
+
+    // Cleanup so later legs' def counts are unaffected. Redundant when this
+    // contract runs alone (its plane dies with it), but `transforms_contract`
+    // runs every sub-contract against ONE shared plane, and these two defs
+    // would otherwise survive into the later legs.
+    cp.delete_transform(&TransformName("dt-a".into()))
+        .await
+        .unwrap();
+    cp.delete_transform(&TransformName("dt-t1".into()))
+        .await
+        .unwrap();
 }
 
 /// Run lifecycle (submit, dequeue, frozen body, running/retry/succeeded) plus
