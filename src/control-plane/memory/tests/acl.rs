@@ -23,6 +23,18 @@ async fn memory_passes_acl_list_policies_contract() {
 }
 
 #[tokio::test]
+async fn memory_passes_acl_deny_override_contract() {
+    let cp = control_plane_memory::MemoryControlPlane::new(std::time::Duration::from_millis(300));
+    control_plane_testkit::acl::deny_override_contract(&cp).await;
+}
+
+#[tokio::test]
+async fn memory_passes_acl_set_policy_validation_contract() {
+    let cp = control_plane_memory::MemoryControlPlane::new(std::time::Duration::from_millis(300));
+    control_plane_testkit::acl::set_policy_validation_contract(&cp).await;
+}
+
+#[tokio::test]
 async fn memory_passes_acl_inheritance_contract() {
     let cp = control_plane_memory::MemoryControlPlane::new(std::time::Duration::from_millis(300));
     control_plane_testkit::acl::inheritance_contract(&cp).await;

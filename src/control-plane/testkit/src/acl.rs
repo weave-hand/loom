@@ -59,7 +59,9 @@ pub async fn acl_contract<A: Acl + Ontology>(a: &A) {
     subjects_roles_grants_contract(a).await;
     policies_contract(a).await;
     list_policies_contract(a).await;
+    deny_override_contract(a).await;
     inheritance_contract(a).await;
+    set_policy_validation_contract(a).await;
     grants_and_roles_of_contract(a).await;
     unassign_contract(a).await;
 }
@@ -471,6 +473,10 @@ pub async fn policies_contract<A: Acl + Ontology>(a: &A) {
         vec![ticket_write],
         "Write policy survives clearing the Read policy"
     );
+}
+
+pub async fn deny_override_contract<A: Acl + Ontology>(a: &A) {
+    seed_acl_base(a).await;
 
     // --- deny-override (deny wins over allow) ---
     a.define_role(&rid("blocked"))
@@ -529,6 +535,10 @@ pub async fn policies_contract<A: Acl + Ontology>(a: &A) {
         Decision::Deny,
         "re-granting the same key with Deny upserts the effect",
     );
+}
+
+pub async fn set_policy_validation_contract<A: Acl + Ontology>(a: &A) {
+    seed_acl_base(a).await;
 
     // --- set_policy write-time validation ---
     let malformed = Policy {
