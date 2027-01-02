@@ -1,5 +1,5 @@
 //! The engine's background loops stop together when `BackgroundLoops::stop()` is
-//! called: both join handles resolve, so neither loop is left ticking after a
+//! called: every join handle resolves, so no loop is left ticking after a
 //! drain. This test drives `stop()` directly — it does not exercise `run`'s serve
 //! path, so it does not by itself prove that a serve *error* still reaches
 //! `stop()` rather than skipping it via an early `?`. That ordering (calling
@@ -14,13 +14,13 @@ use engine::EngineTuning;
 use engine::scheduler::BackgroundLoops;
 
 #[tokio::test]
-async fn stop_cancels_and_joins_both_loops() {
+async fn stop_cancels_and_joins_every_loop() {
     let cp: Arc<dyn ControlPlane> = Arc::new(MemoryControlPlane::new(Duration::from_millis(300)));
     let tuning = EngineTuning::from_map(&std::collections::HashMap::new()).unwrap();
 
     let loops = BackgroundLoops::spawn(cp, &tuning);
 
-    // `stop` awaits both join handles; a loop that ignored its cancellation token
+    // `stop` awaits every join handle; a loop that ignored its cancellation token
     // would keep ticking on the default 5s scheduler interval and hang this await.
     tokio::time::timeout(Duration::from_secs(5), loops.stop())
         .await

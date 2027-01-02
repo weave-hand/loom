@@ -2,8 +2,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use control_plane_core::{
-    ControlPlaneError, Job, JobId, JobSchedule, JobScheduleStatus, NewJob, Queue, Result,
-    RetryPolicy, ScheduleFired, next_cron_occurrence, validate_job_schedule,
+    ControlPlaneError, Job, JobId, JobSchedule, JobScheduleStatus, NewJob, Queue, QueueDepth,
+    Result, RetryPolicy, ScheduleFired, next_cron_occurrence, validate_job_schedule,
 };
 use time::OffsetDateTime;
 
@@ -100,6 +100,28 @@ impl Queue for MemoryControlPlane {
         // arrived — the caller polls again either way.
         drop(tokio::time::timeout(timeout, self.notify.notified()).await);
         Ok(())
+    }
+
+    #[tracing::instrument(skip(self), level = "debug")]
+    async fn queue_depth(&self) -> Result<Vec<QueueDepth>> {
+        // Mirrors the pg grouped count: pending states only, non-empty buckets
+        // only (the caller zero-fills — see the trait doc), `(kind, state)`
+        // ordered, which the BTreeMap gives for free.
+        let mut buckets: std::collections::BTreeMap<(String, &'static str), i64> =
+            std::collections::BTreeMap::new();
+        for r in self.rows.lock().iter() {
+            if r.state == "available" || r.state == "running" {
+                *buckets.entry((r.kind.clone(), r.state)).or_default() += 1;
+            }
+        }
+        Ok(buckets
+            .into_iter()
+            .map(|((kind, state), count)| QueueDepth {
+                kind,
+                state: state.to_owned(),
+                count,
+            })
+            .collect())
     }
 
     #[tracing::instrument(skip(self, s), level = "debug")]

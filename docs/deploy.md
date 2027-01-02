@@ -65,9 +65,33 @@ The worker container carries **no database credentials**: it is a zero-pool wire
 client and the engine owns Postgres (only the sidecar gets `LOOM_DB_*`). It does
 need `LOOM_WAREHOUSE_URI` explicitly even in the default file:// mode — unlike the
 pooled services it has no `Config`/`LOOM_DATA_PATH` fallback — which the chart
-supplies via the worker-only `loom.workerWarehouseEnv` helper. It has no probes:
-the image is binary-only and it exposes no port, so it fails loud and restarts if
-the socket is absent, exactly like the engine sidecar.
+supplies via the worker-only `loom.workerWarehouseEnv` helper.
+
+The worker and the engine sidecar now **do** have probes. Both gained an admin
+listener (`LOOM_ADMIN_ADDR`, serving `GET /healthz` + `GET /readyz` and nothing
+else), so the chart gives them `httpGet` readiness/liveness probes where
+previously they had none — the image being binary-only had ruled out an `exec`
+probe and they exposed no port to `tcpSocket`. Because the engine runs as a
+sidecar in **both** the query-api pod and the worker pod, and containers in a pod
+share a network namespace, its admin port is `9091` against its pod-mates' `9090`
+and its containerPort is named `engine-admin` (port names are unique pod-wide).
+
+ingest and query-api keep their `tcpSocket` probes on the main port for now.
+
+## Observability
+
+Metrics are **off by default**. Setting `observability.otlpEndpoint` renders
+`LOOM_OTLP_ENDPOINT` (plus `LOOM_OTLP_INTERVAL_MS`) onto the four service
+containers and, because the chart's default-deny policy blocks all egress, also
+renders an **`allow-otlp` NetworkPolicy** on `observability.otlpPort` (default
+4317). Without that hole the exporter would reach nothing and — since export
+failures are logged and otherwise ignored — say almost nothing about it.
+
+The migrations Job deliberately gets neither the admin port nor the exporter: it
+runs the ingest image as a one-shot migrator that returns before serving.
+
+See [system-capabilities/observability.md](system-capabilities/observability.md)
+for the metric set, the cardinality contract, and the `LOOM_*` knobs.
 
 ## Images: build & push manually
 

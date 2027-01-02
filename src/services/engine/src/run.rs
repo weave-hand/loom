@@ -50,6 +50,12 @@ pub struct EngineTuning {
     /// Minimum age of a `Running` run before it is eligible for reconciliation
     /// (`LOOM_RECONCILE_GRACE_SECS`, default 120).
     pub reconcile_grace: Duration,
+    /// How often the queue-depth loop samples `queue_depth` and records the
+    /// gauge (`LOOM_ENGINE_QUEUE_DEPTH_TICK_MS`, default 15_000 **ms**). Unlike
+    /// its `_SECS` siblings above this knob is in milliseconds, as its name
+    /// says: it drives a metrics gauge whose useful resolution can sit below a
+    /// second.
+    pub queue_depth_tick: Duration,
     /// Small-file cutoff for the compaction auto-trigger — the same env the
     /// worker's `small_files` selection reads, so one deploy value governs both
     /// (`LOOM_COMPACT_THRESHOLD_BYTES`, default 128 MiB).
@@ -107,6 +113,13 @@ impl EngineTuning {
                 vars,
                 "LOOM_RECONCILE_GRACE_SECS",
                 120_u64,
+            )?),
+            // Milliseconds, matching the `_MS` suffix — NOT `from_secs` like its
+            // `_SECS`-named siblings above.
+            queue_depth_tick: Duration::from_millis(service_runtime::parse_var(
+                vars,
+                "LOOM_ENGINE_QUEUE_DEPTH_TICK_MS",
+                15_000_u64,
             )?),
             compact_small_file_bytes: service_runtime::parse_var(
                 vars,

@@ -31,15 +31,16 @@ spec:
           workingDir: /tmp
           securityContext:
             {{- toYaml .Values.containerSecurityContext | nindent 12 }}
-          # No probes: the image is binary-only (no shell, no coreutils), so an
-          # exec probe has nothing to run (#356), and the worker exposes no port
-          # to tcpSocket-probe. The /livez and /readyz endpoints (#694) are HTTP
-          # routes on the two services that serve HTTP — the worker serves no
-          # HTTP at all (it is a queue drainer, not a server), so there is
-          # nothing for an httpGet probe to address either. It fails loud and
-          # restarts if the engine socket is absent — the same posture as the
-          # engine sidecar next door.
+          ports:
+            # The worker serves no API; the admin listener is its only port, and
+            # the only thing in this container the kubelet can reach. The image
+            # is binary-only (no shell, no coreutils), so an exec probe still has
+            # nothing to run (#356) — hence httpGet, not exec.
+            - name: admin
+              containerPort: {{ .Values.worker.adminPort }}
           env:
+            - name: LOOM_ADMIN_ADDR
+              value: "0.0.0.0:{{ .Values.worker.adminPort }}"
             - name: LOOM_ENGINE_SOCKET
               value: {{ .Values.engine.socketPath | quote }}
             # Stable per-pod queue-lease identity; the binary otherwise mints a
@@ -56,6 +57,23 @@ spec:
               value: /tmp
             - name: TMPDIR
               value: /tmp
+            {{- include "loom.observabilityEnv" . | nindent 12 }}
+          # Probed over the admin listener (see the `ports` comment above).
+          # /readyz turns 200 once the job loop is running; /healthz is 200 for
+          # as long as the process is up, so a wedged-and-restarting worker is
+          # visible to the kubelet rather than silently idle.
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: admin
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: admin
+            initialDelaySeconds: 15
+            periodSeconds: 20
           volumeMounts:
             {{- if not .Values.objectStore.s3.enabled }}
             - name: data
@@ -78,11 +96,19 @@ spec:
           workingDir: /tmp
           securityContext:
             {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          ports:
+            # 9091, not the worker's 9090 — same pod, same network namespace
+            # (see engine.adminPort). Distinct NAME too: ContainerPort.name is
+            # documented as unique within the pod.
+            - name: engine-admin
+              containerPort: {{ .Values.engine.adminPort }}
           env:
             # The engine serves on the unix socket, not TCP, but service_runtime's
             # Config::from_env still parses LOOM_BIND_ADDR — give it a placeholder.
             - name: LOOM_BIND_ADDR
               value: "127.0.0.1:{{ .Values.engine.port }}"
+            - name: LOOM_ADMIN_ADDR
+              value: "0.0.0.0:{{ .Values.engine.adminPort }}"
             {{- include "loom.objectStoreEnv" . | nindent 12 }}
             - name: LOOM_LOCK_TIMEOUT_MS
               value: {{ .Values.lockTimeoutMs | quote }}
@@ -94,6 +120,20 @@ spec:
               value: {{ .Values.engine.socketPath | quote }}
             {{- include "loom.dbEnv" . | nindent 12 }}
             {{- include "loom.migrateOnBootEnv" . | nindent 12 }}
+            {{- include "loom.observabilityEnv" . | nindent 12 }}
+          # Probed over the admin listener, same as the query-api pod's sidecar.
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: engine-admin
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: engine-admin
+            initialDelaySeconds: 15
+            periodSeconds: 20
           volumeMounts:
             {{- if not .Values.objectStore.s3.enabled }}
             - name: data

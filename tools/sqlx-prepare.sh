@@ -19,8 +19,15 @@ cd "$(git rev-parse --show-toplevel)"
 eval "$(./tools/env.sh)"
 
 # Build/cache sqlx-cli 0.9 via that toolchain (skip if already present).
+#
+# `--locked` is load-bearing: without it `cargo install` re-resolves sqlx-cli's
+# whole dependency graph to latest-compatible, which pulls crates whose
+# `rust-version` has moved past the toolchain pinned in toolchains/BUCK (observed:
+# cargo-platform 0.3.5 requires rustc 1.97 against a pinned 1.96.0-nightly), and
+# the install fails with a bare `failed to compile sqlx-cli`. Honouring the
+# published lockfile keeps this script working on the pinned toolchain.
 if [ ! -x .loom/bin/sqlx ]; then
-  cargo install --root "$PWD/.loom" --version '^0.9' --no-default-features --features postgres,rustls sqlx-cli
+  cargo install --locked --root "$PWD/.loom" --version '^0.9' --no-default-features --features postgres,rustls sqlx-cli
 fi
 export PATH="$PWD/.loom/bin:$PATH"
 

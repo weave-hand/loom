@@ -28,6 +28,10 @@ ingest:
     pullPolicy: IfNotPresent
   replicas: 1
   port: 8080
+  # Admin listener port -> LOOM_ADMIN_ADDR. Serves GET /healthz + /readyz and
+  # nothing else (metrics are PUSHED to an OTLP collector, not scraped), and is
+  # what the kubelet probes. Must be unique within the pod — see engine.adminPort.
+  adminPort: 9090
   resources: {}
   nodeSelector: {}
   tolerations: []
@@ -44,6 +48,9 @@ queryApi:
     pullPolicy: IfNotPresent
   replicas: 1
   port: 8080
+  # Admin listener port -> LOOM_ADMIN_ADDR (see ingest.adminPort). Shares the
+  # pod with the engine sidecar, which therefore uses a different port.
+  adminPort: 9090
   resources: {}
   nodeSelector: {}
   tolerations: []
@@ -65,6 +72,11 @@ worker:
     digest: ""
     pullPolicy: IfNotPresent
   replicas: 1
+  # Admin listener port -> LOOM_ADMIN_ADDR (see ingest.adminPort). This is the
+  # worker's ONLY listening port: it serves no API, so before the admin listener
+  # existed the container had nothing the kubelet could probe. Shares the pod
+  # with the engine sidecar, which therefore uses a different port.
+  adminPort: 9090
   resources: {}
   nodeSelector: {}
   tolerations: []
@@ -87,6 +99,11 @@ engine:
   # Placeholder TCP port for service_runtime's LOOM_BIND_ADDR parse; the engine
   # actually serves on socketPath, so nothing connects to this port.
   port: 8081
+  # Admin listener port -> LOOM_ADMIN_ADDR. 9091, NOT 9090 like the three
+  # services: the engine is a sidecar in BOTH the query-api and the worker pod,
+  # and containers in a pod share one network namespace — 9090 here would clash
+  # with its pod-mate's admin listener and the second binder would crash-loop.
+  adminPort: 9091
   # Shared socket directory (emptyDir mount) and the socket file within it.
   socketDir: /run/loom
   socketPath: /run/loom/engine.sock
@@ -94,6 +111,24 @@ engine:
 
 # Service lock-timeout (ms) -> LOOM_LOCK_TIMEOUT_MS.
 lockTimeoutMs: 5000
+
+# --- Observability ------------------------------------------------------------
+# Metrics are PUSHED over OTLP/gRPC to a collector; loom serves no scrape
+# endpoint. Disabled by default: with otlpEndpoint empty the chart emits no
+# LOOM_OTLP_* env at all, and the binaries then start no exporter, no reader
+# thread and no socket. Setting it also renders an `allow-otlp` egress
+# NetworkPolicy (the chart is default-deny on egress, so without that hole the
+# collector is unreachable and — export failures being logged and otherwise
+# ignored — the silence is near-undiagnosable).
+observability:
+  # OTLP/gRPC collector endpoint -> LOOM_OTLP_ENDPOINT, e.g.
+  # http://otel-collector.observability.svc:4317. Empty = metrics off.
+  otlpEndpoint: ""
+  # Push interval (ms) -> LOOM_OTLP_INTERVAL_MS. Matches the binaries' default.
+  otlpIntervalMs: 60000
+  # TCP port opened as egress by the allow-otlp NetworkPolicy. Keep in sync with
+  # the port in otlpEndpoint; 4317 is the OTLP/gRPC default.
+  otlpPort: 4317
 
 # --- Web UI ---------------------------------------------------------------------
 # The query-api image ships the wasm UI bundle at `dir`; when enabled the

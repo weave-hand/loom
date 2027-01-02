@@ -103,6 +103,19 @@ pub async fn serve(
 
     let app = with_web_layers(app, &env, direct);
 
+    // Built here, not passed in: `global::meter` binds to the meter provider
+    // installed *at call time*, and `main` has already run `init_observability`.
+    // Taking the meter any earlier (or threading an argument down from a caller
+    // that ran before init) would permanently bind the no-op provider.
+    let http_metrics = Arc::new(service_runtime::HttpMetrics::new(
+        &opentelemetry::global::meter(service_runtime::METER_NAME),
+    ));
+    // Outermost, so the timing covers the whole stack (auth rejections and the
+    // probe routes included) and requests that match no route — plain 404s and
+    // the optional `ServeDir` fallback — are still counted, under
+    // `UNMATCHED_ROUTE`.
+    let app = service_runtime::with_http_metrics(app, http_metrics);
+
     spawn_external_listeners(
         &app_cfg,
         &engine_socket,

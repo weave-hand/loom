@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::error::Result;
+use crate::error::{ControlPlaneError, Result};
 use crate::job_schedule::JobSchedule;
 
 /// Identifier for an enqueued job.
@@ -70,6 +70,16 @@ pub struct JobFailure {
     pub policy: RetryPolicy,
 }
 
+/// One `(kind, state)` bucket of the queue and how many jobs sit in it — the
+/// row shape returned by [`Queue::queue_depth`]. `state` is the literal queue
+/// state string (`"available"` or `"running"`), `kind` the job kind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueueDepth {
+    pub kind: String,
+    pub state: String,
+    pub count: i64,
+}
+
 /// A defined [`JobSchedule`] plus its derived next-fire time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobScheduleStatus {
@@ -125,6 +135,34 @@ pub trait Queue {
     /// `dequeue`), and the `timeout` is the polling fallback that bounds latency
     /// when a notification is missed.
     async fn await_jobs(&self, kinds: &[String], timeout: Duration) -> Result<()>;
+
+    /// Current queue depth: one [`QueueDepth`] row per `(kind, state)` bucket
+    /// over the two *pending* states, `available` and `running`. Terminal
+    /// `failed` rows are not counted.
+    ///
+    /// **Only non-empty buckets are returned — this method never zero-fills.**
+    /// It reports exactly what the queue holds, so a kind with no pending jobs
+    /// is *absent* from the result rather than present with `count = 0`, and an
+    /// entirely drained queue returns an empty `Vec`. A caller that needs a
+    /// value for every bucket — notably a metrics gauge, which retains its last
+    /// recorded value and would otherwise report a drained queue's final
+    /// non-zero depth forever — **must zero-fill itself**, iterating its own
+    /// known key set (e.g. [`KNOWN_JOB_KINDS`] × {`available`, `running`}) and
+    /// recording `0` for every pair this method did not return.
+    ///
+    /// `state = 'running'` counts every row in that state, **including rows
+    /// whose worker lock has lapsed** — a crashed worker's job still reads as
+    /// `running` until some worker reclaims it, and [`Queue::dequeue`] treats
+    /// such rows as eligible. So `running` means "claimed at some point and not
+    /// yet finished", not "actively being worked".
+    ///
+    /// The default implementation refuses: an adapter without direct access to
+    /// the queue table (the engine-wire client) has no business reading it.
+    async fn queue_depth(&self) -> Result<Vec<QueueDepth>> {
+        Err(ControlPlaneError::Backend(
+            "queue_depth is not available over the engine-wire".into(),
+        ))
+    }
 
     /// Define or redefine (upsert) a named [`JobSchedule`]. Validated via
     /// [`crate::validate_job_schedule`] (`Validation` on a bad cron, an

@@ -5,6 +5,7 @@
 use std::collections::HashSet;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Instant;
 
 use arrow_array::RecordBatch;
 use arrow_flight::encode::FlightDataEncoderBuilder;
@@ -22,7 +23,10 @@ use control_plane_postgres::iceberg_sql_catalog::SqlCatalog;
 use control_plane_postgres::read_files_as_batches;
 use engine_wire::flight::EngineTicket;
 use futures::TryStreamExt; // for `.map_err` on the FlightDataEncoder stream
+use loom_observability::QueryOutcome;
 use prost::Message;
+
+use crate::query_metrics::{CountingStream, governed_query_metrics};
 use service_runtime::ServingStore;
 use sqlx::PgPool;
 use tonic::{Request, Response, Status, Streaming};
@@ -134,11 +138,19 @@ impl FlightDataService {
     /// Run a governed SQL statement (client SQL + caller-resolved governed catalog) through
     /// the governed serving path and Flight-encode the result stream. Mirrors `do_get_sql`
     /// (planning faults map to `invalid_argument`, execution faults to `internal`).
+    ///
+    /// This is loom's **governed-serving metrics** seam
+    /// ([`loom_observability::QueryMetrics`]) — the governed plane only, never the
+    /// shared `encode_response` tail; see `crate::query_metrics` for why. The
+    /// clock starts here so the duration covers catalog registration and planning,
+    /// not just the streaming phase.
     async fn do_get_governed_sql(
         &self,
         q: engine_wire::flight::GovernedStatementQuery,
     ) -> Result<Response<<Self as FlightService>::DoGetStream>, Status> {
-        let stream = engine_serving::execute_governed_sql_stream(
+        let started = Instant::now();
+        let metrics = governed_query_metrics();
+        let stream = match engine_serving::execute_governed_sql_stream(
             &self.serving_catalog,
             &q.sql,
             &q.catalog,
@@ -146,16 +158,32 @@ impl FlightDataService {
             &self.sql_limits,
         )
         .await
-        .map_err(serving_status)?;
+        {
+            Ok(stream) => stream,
+            Err(e) => {
+                // A planning fault never reaches the `CountingStream` below, so it
+                // must be recorded here or the whole class of bad/denied statements
+                // would be missing from the metric.
+                metrics.record(QueryOutcome::Failure, started.elapsed().as_secs_f64(), 0);
+                return Err(serving_status(e));
+            }
+        };
         // Per-item errors go through the SAME classifier as the eager path, so a
         // budget breach raised mid-plan (the usual case — a sort reserves on first
         // poll, not at `execute_stream`) reaches the caller as `resource_exhausted`
         // rather than an opaque `internal`.
-        Ok(Self::encode_response(stream.map_err(|e| {
+        let classified = stream.map_err(|e| {
             FlightError::Tonic(Box::new(serving_status(
                 engine_serving::governed_stream_error(&e),
             )))
-        })))
+        });
+        // Counted BEFORE the encoder: this is the last point at which the items are
+        // `RecordBatch`es and `num_rows()` is still visible.
+        Ok(Self::encode_response(CountingStream::new(
+            Box::pin(classified),
+            metrics,
+            started,
+        )))
     }
 
     /// Run a k-NN vector search and Flight-encode the single resulting

@@ -9,7 +9,13 @@ rust_library(
     edition = "2024",
     deps = [
         "//src/control-plane/core:core",
+        # The job-metrics seam. `//src/observability` is a deliberate LEAF
+        # (no axum, no Postgres, no //src/services dep), so this keeps the
+        # zero-pool worker binary pool-free and keeps the admin listener's
+        # axum/hyper/tower stack out of the control-plane tree.
+        "//src/observability:observability",
         "//third-party:futures-util",
+        "//third-party:opentelemetry",
         "//third-party:tokio",
         "//third-party:tokio-util",
         "//third-party:tracing",
@@ -32,6 +38,28 @@ rust_test(
         "//third-party:tokio-util",
         "//third-party:tracing",
         "//third-party:tracing-test",
+    ],
+)
+
+# Own test binary: installs a process-global meter provider, which no sibling
+# test may observe.
+rust_test(
+    name = "job-metrics",
+    crate = "job_metrics",
+    srcs = ["tests/job_metrics.rs"],
+    crate_root = "tests/job_metrics.rs",
+    edition = "2024",
+    deps = [
+        ":worker",
+        "//src/control-plane/core:core",
+        "//src/control-plane/memory:memory",
+        "//src/observability:metrics-test-support",
+        "//src/observability:observability",
+        "//third-party:opentelemetry",
+        "//third-party:opentelemetry_sdk",
+        "//third-party:serde_json",
+        "//third-party:tokio",
+        "//third-party:tokio-util",
     ],
 )
 

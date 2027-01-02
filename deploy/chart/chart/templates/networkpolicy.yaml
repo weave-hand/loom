@@ -83,6 +83,30 @@ spec:
           port: {{ .Values.objectStore.s3.port }}
 ---
 {{- end }}
+{{- if .Values.observability.otlpEndpoint }}
+# Egress to the OTLP metrics collector. The default-deny policy above blocks ALL
+# egress, so without this hole setting observability.otlpEndpoint yields zero
+# metrics AND — export failures being logged and otherwise ignored — almost no
+# diagnostics. No `to` selector (the collector is usually in another namespace or
+# outside the cluster) — tighten via networkPolicy.extraEgress.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "loom.fullname" . }}-allow-otlp
+  labels:
+    {{- include "loom.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "loom.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Egress
+  egress:
+    - ports:
+        - protocol: TCP
+          port: {{ .Values.observability.otlpPort }}
+---
+{{- end }}
 {{- if .Values.gateway.enabled }}
 {{- $gwNs := .Values.gateway.parentRef.namespace | default .Release.Namespace }}
 {{- $port := ternary .Values.ingest.port .Values.queryApi.port (eq .Values.gateway.service "ingest") }}

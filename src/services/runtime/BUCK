@@ -11,6 +11,7 @@ rust_library(
         "//src/control-plane/core:core",
         "//src/control-plane/postgres:postgres",
         "//src/loom-config:loom-config",
+        "//src/observability:observability",
         "//src/services/lifecycle:lifecycle",
         "//src/services/managed-postgres:managed-postgres",
         "//src/services/store-config:store-config",
@@ -107,6 +108,24 @@ rust_test(
         "//src/control-plane/memory:memory",
         "//third-party:axum",
         "//third-party:time",
+        "//third-party:tokio",
+        "//third-party:tower",
+    ],
+)
+
+# The HTTP metrics layer's cardinality contract: route templates, not raw paths.
+rust_test(
+    name = "http-metrics",
+    crate = "http_metrics",
+    srcs = ["tests/http_metrics.rs"],
+    crate_root = "tests/http_metrics.rs",
+    edition = "2024",
+    deps = [
+        ":runtime",
+        "//src/observability:metrics-test-support",
+        "//third-party:axum",
+        "//third-party:opentelemetry",
+        "//third-party:opentelemetry_sdk",
         "//third-party:tokio",
         "//third-party:tower",
     ],

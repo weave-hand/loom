@@ -1,21 +1,28 @@
-//! Process lifecycle shared by every loom binary: tracing initialisation and
-//! graceful shutdown (signal source + bounded drain).
+//! Process lifecycle shared by every loom binary: graceful shutdown (signal
+//! source + bounded drain) and the admin `/healthz`/`/readyz` listener.
 //!
-//! Deliberately tiny and dependency-light so the Postgres-free `worker-bin` can
-//! depend on it directly; `service_runtime` re-exports the whole surface for the
-//! binaries that already depend on it.
+//! Still **Postgres-free**, which is the constraint that matters: the zero-pool
+//! `worker-bin` depends on this crate directly and must not pull the control
+//! plane into its closure. What the admin listener added is `axum` — a web
+//! framework, not a database — so the zero-pool guard
+//! (`//src/services/worker/BUCK`) is unaffected. Readiness lives here rather
+//! than in `loom_observability` because "is this process past startup and
+//! serving?" is a lifecycle question that sits beside [`Shutdown`], and keeping
+//! axum out of `loom_observability` keeps it out of the control-plane tree,
+//! which depends on that crate for job metrics.
+//!
+//! `service_runtime` re-exports the shutdown surface for the binaries that
+//! already depend on it.
+//!
+//! Tracing/logging initialisation used to live here as `init_tracing`; it moved
+//! to `loom_observability::init_observability`, which installs the same
+//! subscriber and additionally owns the optional OTLP metrics pipeline. There is
+//! no shim — one entry point, not two.
 
+mod admin;
 mod shutdown;
 
+pub use admin::{ADMIN_ADDR_VAR, Readiness, admin_addr, admin_router, spawn_admin};
 pub use shutdown::{
     DEFAULT_SHUTDOWN_TIMEOUT_MS, Shutdown, run_bounded, shutdown_signal, shutdown_timeout,
 };
-
-/// Install a `tracing-subscriber` for the process. Uses `RUST_LOG` env (default
-/// `info`). Idempotent — a second call from a test harness or re-entrant path does
-/// not panic.
-pub fn init_tracing() {
-    use tracing_subscriber::{EnvFilter, fmt};
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    drop(fmt().with_env_filter(filter).try_init());
-}

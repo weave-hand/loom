@@ -78,8 +78,8 @@ pub use ontology::{
 pub use orphan_sweep::{ORPHAN_SWEEP_JOB_KIND, OrphanSweepJob};
 pub use page::{Cursor, Page, PageReq};
 pub use queue::{
-    Job, JobFailure, JobId, JobScheduleStatus, KNOWN_JOB_KINDS, NewJob, Queue, RetryPolicy,
-    ScheduleFired,
+    Job, JobFailure, JobId, JobScheduleStatus, KNOWN_JOB_KINDS, NewJob, Queue, QueueDepth,
+    RetryPolicy, ScheduleFired,
 };
 pub use secret::Redacted;
 pub use snapshot::{ColumnSpec, ColumnStat, DataFile, FileFormat, StatValue};

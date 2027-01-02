@@ -17,10 +17,16 @@ use std::time::Duration;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    loom_lifecycle::init_tracing();
-
     // One env snapshot drives both the bootstrap reads and the composed config.
     let env = loom_config::env_map();
+
+    // Logging always; OTLP metrics only when LOOM_OTLP_ENDPOINT is set. This
+    // binary is postgres-free and cannot depend on `service_runtime`, so it
+    // reaches the leaf crate directly. Held for the whole of `main` so its Drop
+    // performs the bounded final flush.
+    let _observability = loom_observability::init_observability(
+        &loom_observability::ObservabilityConfig::from_map(&env, "loom-worker")?,
+    );
 
     // Registered immediately after the env snapshot, before any of the config
     // parsing/store-building work below — a SIGTERM arriving during that
@@ -54,6 +60,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let write = Arc::new(store_config::build_write_store(&store_cfg)?);
     let mut threshold_bytes: i64 = 128 * 1024 * 1024;
     loom_config::overlay_opt(&env, "LOOM_COMPACT_THRESHOLD_BYTES", &mut threshold_bytes)?;
+
+    // Optional admin listener (`LOOM_ADMIN_ADDR`; absent ⇒ not served), bound
+    // eagerly so an operator who asked for the port gets a hard startup failure
+    // rather than a silently-down probe endpoint. This binary has no migrate
+    // gate (the engine owns PG) and no listener of its own — the worker loop
+    // dials out — so readiness is marked once everything it needs is built and
+    // the loop is about to run. Before this the worker was unprobeable, which is
+    // why the chart asserted its container had no probes.
+    let readiness = loom_lifecycle::Readiness::new();
+    if let Some(admin) = loom_lifecycle::admin_addr(&env)? {
+        loom_lifecycle::spawn_admin(admin, readiness.clone(), shutdown.signalled()).await?;
+    }
+    readiness.mark_ready();
 
     loom_lifecycle::run_bounded(
         &shutdown,

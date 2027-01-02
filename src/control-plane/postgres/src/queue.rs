@@ -2,8 +2,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use control_plane_core::{
-    ControlPlaneError, Job, JobId, JobSchedule, JobScheduleStatus, NewJob, Queue, Result,
-    RetryPolicy, ScheduleFired, next_cron_occurrence, validate_job_schedule,
+    ControlPlaneError, Job, JobId, JobSchedule, JobScheduleStatus, NewJob, Queue, QueueDepth,
+    Result, RetryPolicy, ScheduleFired, next_cron_occurrence, validate_job_schedule,
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -164,6 +164,33 @@ impl Queue for PgControlPlane {
         // A notification, or the polling-fallback timeout — whichever first.
         drop(tokio::time::timeout(timeout, listener.recv()).await);
         Ok(())
+    }
+
+    #[tracing::instrument(skip(self), level = "debug")]
+    async fn queue_depth(&self) -> Result<Vec<QueueDepth>> {
+        // One grouped scan of the pending states, index-supported by
+        // `jobs_dequeue_idx (state, kind, run_at, priority)`. Only non-empty
+        // buckets come back (see the trait doc: the caller zero-fills).
+        let rows = sqlx::query!(
+            "select kind, state, count(*) as job_count \
+             from queue.jobs \
+             where state in ('available', 'running') \
+             group by kind, state \
+             order by kind, state",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(backend)?;
+        Ok(rows
+            .into_iter()
+            .map(|r| QueueDepth {
+                kind: r.kind,
+                state: r.state,
+                // `count(*)` is typed nullable by sqlx even though a grouped
+                // count is never NULL; an absent count is an empty bucket.
+                count: r.job_count.unwrap_or_default(),
+            })
+            .collect())
     }
 
     #[tracing::instrument(skip(self, s), level = "debug")]

@@ -38,7 +38,7 @@ on DataFusion — the graph compilers had to alias the anchor CTE columns
 explicitly (`0 AS depth`) because DataFusion ignores the CTE column-name list
 (#82, #118); backend/serving faults that surface as an opaque 500 are now
 logged server-side with full detail via the shared tracing subscriber
-(`service_runtime::init_tracing`) while the client body stays opaque (#140);
+(`service_runtime::init_observability`) while the client body stays opaque (#140);
 and query-api's library is guarded postgres-free — a regression that re-added
 a direct `control-plane/postgres` dependency was caught and reverted, with a
 `buck2 cquery` boundary check enforcing the slice-1 invariant (#278). Every

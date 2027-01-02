@@ -4,10 +4,15 @@ use tokio::net::UnixListener;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    // Without a subscriber every tracing event this process emits — including the
-    // drain-timeout ERROR below — is silently discarded.
-    service_runtime::init_tracing();
     let env = service_runtime::env_map();
+
+    // Without a subscriber every tracing event this process emits — including the
+    // drain-timeout ERROR below — is silently discarded. Also installs the OTLP
+    // metrics pipeline when LOOM_OTLP_ENDPOINT is set; held for the whole of
+    // `main` so its Drop performs the bounded final flush.
+    let _observability = service_runtime::init_observability(
+        &service_runtime::ObservabilityConfig::from_map(&env, "loom-engine")?,
+    );
 
     // Registered immediately after the env snapshot, before `bootstrap` and the
     // `UnixListener::bind` below do any slow/blocking work — a SIGTERM arriving
@@ -28,7 +33,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let listener = UnixListener::bind(&socket_path)?;
     let tuning = engine::EngineTuning::from_map(&env)?;
 
-    let (ready_tx, _ready_rx) = tokio::sync::oneshot::channel();
+    // Optional admin listener (`LOOM_ADMIN_ADDR`; absent ⇒ not served). Bound
+    // here, AFTER the migrate gate above, so the one-shot migrator never binds a
+    // port — and eagerly, so an operator who asked for the port gets a hard
+    // startup failure rather than a silently-down probe endpoint. This is the
+    // engine's ONLY HTTP surface: it serves Flight over a UDS, so before this it
+    // could not be probed at all.
+    //
+    // Readiness is driven by `engine::run`'s own `ready` signal, which fires once
+    // the UDS is bound and the serve loop is starting — a truer answer than
+    // "main got this far", and it puts the previously-discarded receiver to work.
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let readiness = loom_lifecycle::Readiness::new();
+    if let Some(admin) = loom_lifecycle::admin_addr(&env)? {
+        loom_lifecycle::spawn_admin(admin, readiness.clone(), shutdown.signalled()).await?;
+    }
+    drop(tokio::spawn(async move {
+        if ready_rx.await.is_ok() {
+            readiness.mark_ready();
+        }
+    }));
+
     service_runtime::run_bounded(
         &shutdown,
         Box::pin(engine::run(

@@ -170,6 +170,26 @@ lock serialises concurrent pods).
 {{- end -}}
 
 {{/*
+OTLP metrics env for the service containers. Emitted ONLY when
+observability.otlpEndpoint is non-empty — absent LOOM_OTLP_ENDPOINT is precisely
+what keeps metrics off (no exporter, no reader thread, no socket), so the chart
+must not emit the var with an empty value.
+
+Deliberately NOT included by templates/migrations-job.yaml: that Job runs the
+ingest image as a one-shot migrator which returns before it ever serves, so an
+exporter there would be built and never flushed. Its env list is explicit (no
+shared include) precisely so this stays a decision rather than an accident.
+*/}}
+{{- define "loom.observabilityEnv" -}}
+{{- with .Values.observability.otlpEndpoint }}
+- name: LOOM_OTLP_ENDPOINT
+  value: {{ . | quote }}
+- name: LOOM_OTLP_INTERVAL_MS
+  value: {{ $.Values.observability.otlpIntervalMs | quote }}
+{{- end }}
+{{- end -}}
+
+{{/*
 Render a service container image ref: digest-pinned when .digest is set
 (release builds), else repository:tag.
 */}}

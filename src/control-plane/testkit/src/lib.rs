@@ -21,8 +21,8 @@ use control_plane_core::{
     ControlPlaneError, DatasetRef, Decision, Effect, EventType, GC_JOB_KIND, GcJob, JobSchedule,
     JobTemplate, LINEAGE_MAX_DEPTH, Lineage, LineageEvent, LockoutPolicy, NewJob,
     NewServiceAccount, NewUser, ObjectType, Ontology, Page, PageReq, ParamDef, Policy,
-    PolicyTarget, Queue, Redacted, RetryPolicy, RoleId, RowFilter, RunId, RunRole, RunSummary,
-    ScalarValue, SnapshotId, SubjectId, TableControlPlane, TableRef, TypeName, ViewDef,
+    PolicyTarget, Queue, QueueDepth, Redacted, RetryPolicy, RoleId, RowFilter, RunId, RunRole,
+    RunSummary, ScalarValue, SnapshotId, SubjectId, TableControlPlane, TableRef, TypeName, ViewDef,
 };
 use time::OffsetDateTime;
 
@@ -194,6 +194,109 @@ pub async fn queue_contract<CP: ControlPlane + Queue>(cp: &CP, lock_timeout: Dur
         "dequeued job has the id returned by Tx::enqueue"
     );
     cp.complete(committed.id).await.unwrap();
+
+    queue_depth_phase(cp, lock_timeout).await;
+}
+
+/// The `Queue::queue_depth` leg of [`queue_contract`], split out as a named
+/// phase. MUST run only as that contract's tail: its first assertion is written
+/// against the exact row residue the steps above leave behind.
+async fn queue_depth_phase<CP: ControlPlane + Queue>(cp: &CP, lock_timeout: Duration) {
+    let w = "worker-1";
+
+    // --- queue_depth ---------------------------------------------------
+    // Everything above leaves a known residue: ONE `available` job of kind "t"
+    // (the future-`run_at` one, which was never completed) and ONE `failed`
+    // job of kind "t" (abandoned above). Kind "tx" was enqueued and drained.
+    // So depth must report exactly the one pending bucket: terminal `failed`
+    // rows are not counted, and a drained kind is *absent* rather than zero.
+    assert_eq!(
+        cp.queue_depth().await.expect("queue_depth"),
+        vec![QueueDepth {
+            kind: "t".into(),
+            state: "available".into(),
+            count: 1,
+        }],
+        "depth counts pending states only; the abandoned job and the drained \
+         kind \"tx\" contribute nothing"
+    );
+
+    // A known mix: two kinds, both pending states, ordered by (kind, state).
+    cp.enqueue(job("t")).await.unwrap();
+    cp.enqueue(job("depth-a")).await.unwrap();
+    cp.enqueue(job("depth-a")).await.unwrap();
+    let b = cp.enqueue(job("depth-b")).await.unwrap();
+    let claimed = cp
+        .dequeue(&["depth-a".into()], w)
+        .await
+        .unwrap()
+        .expect("a depth-a job to claim");
+    let expected = vec![
+        QueueDepth {
+            kind: "depth-a".into(),
+            state: "available".into(),
+            count: 1,
+        },
+        QueueDepth {
+            kind: "depth-a".into(),
+            state: "running".into(),
+            count: 1,
+        },
+        QueueDepth {
+            kind: "depth-b".into(),
+            state: "available".into(),
+            count: 1,
+        },
+        QueueDepth {
+            kind: "t".into(),
+            state: "available".into(),
+            count: 2,
+        },
+    ];
+    assert_eq!(
+        cp.queue_depth().await.expect("queue_depth"),
+        expected,
+        "one row per (kind, state) with the right counts, (kind, state)-ordered"
+    );
+
+    // A LAPSED worker lock still reads as `running` — `dequeue` treats such a
+    // row as eligible, so the label means "claimed and unfinished", never
+    // "actively worked". This is the semantic the trait doc promises.
+    tokio::time::sleep(lock_timeout + Duration::from_millis(50)).await;
+    assert_eq!(
+        cp.queue_depth().await.expect("queue_depth"),
+        expected,
+        "a job whose lock has expired is still counted under `running`"
+    );
+
+    // Draining a kind removes its bucket entirely — it is never reported as a
+    // zero. (The gauge consumer is the one obliged to zero-fill.)
+    cp.complete(b).await.unwrap();
+    let depth = cp.queue_depth().await.expect("queue_depth");
+    assert!(
+        depth.iter().all(|d| d.kind != "depth-b"),
+        "a drained kind is absent from the result, not present with count 0: {depth:?}"
+    );
+    assert!(
+        depth.iter().all(|d| d.count > 0),
+        "no bucket is ever reported with a zero count: {depth:?}"
+    );
+
+    // Abandoning the claimed job moves it to the terminal `failed` state, so
+    // its `running` bucket disappears too.
+    cp.fail(claimed.id, "done in", RetryPolicy::Abandon)
+        .await
+        .unwrap();
+    let depth = cp.queue_depth().await.expect("queue_depth");
+    assert!(
+        depth.iter().all(|d| d.state != "running"),
+        "an abandoned job leaves the `running` bucket: {depth:?}"
+    );
+    assert_eq!(
+        depth.iter().find(|d| d.kind == "depth-a").map(|d| d.count),
+        Some(1),
+        "the sibling `available` depth-a job is untouched: {depth:?}"
+    );
 }
 
 /// Contract for the job-schedule surface

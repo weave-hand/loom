@@ -30,6 +30,14 @@ pub async fn serve(
     let env = service_runtime::env_map();
     let app_cfg: crate::config::IngestConfig = service_runtime::load(&env)?;
 
+    // Built here, not passed in: `global::meter` binds to the meter provider
+    // installed *at call time*, and `main` has already run `init_observability`.
+    // Taking the meter any earlier (or threading an argument down from a caller
+    // that ran before init) would permanently bind the no-op provider.
+    let http_metrics = Arc::new(service_runtime::HttpMetrics::new(
+        &opentelemetry::global::meter(service_runtime::METER_NAME),
+    ));
+
     let compact_small_file_bytes = app_cfg.routing.compact_small_file_bytes;
     // The materializer takes ownership of the pool; the operator compact surface
     // needs its own handle, and the `/readyz` probe needs a third (`PgPool` is
@@ -75,6 +83,9 @@ pub async fn serve(
         app_cfg.routing.http_max_body_bytes,
     ));
     let app = service_runtime::with_openapi(app, crate::build_openapi());
+    // Outermost, so the timing covers the whole stack (auth rejections included)
+    // and unmatched paths are still counted.
+    let app = service_runtime::with_http_metrics(app, http_metrics);
     service_runtime::serve_with_shutdown(listener, app, shutdown).await?;
     Ok(())
 }

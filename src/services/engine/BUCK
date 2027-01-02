@@ -10,6 +10,7 @@ rust_library(
     deps = [
         "//src/control-plane/core:core",
         "//src/control-plane/postgres:postgres",
+        "//src/observability:observability",
         "//src/services/datafusion-io:datafusion-io",
         "//src/services/engine-serving:engine-serving",
         "//src/services/engine-wire:engine-wire",
@@ -20,6 +21,7 @@ rust_library(
         "//third-party:futures",
         "//third-party:iceberg",
         "//third-party:object_store",
+        "//third-party:opentelemetry",
         "//third-party:prost",
         "//third-party:serde",
         "//third-party:serde_json",
@@ -46,6 +48,9 @@ rust_binary(
         "//src/control-plane/postgres:postgres",
         "//src/services/engine-serving:engine-serving",
         "//src/services/engine-wire:engine-wire",
+        # Readiness + the admin listener (`LOOM_ADMIN_ADDR`) — the engine's only
+        # HTTP surface; it otherwise serves Flight over a UDS.
+        "//src/services/lifecycle:lifecycle",
         "//src/services/runtime:runtime",
         "//third-party:arrow-flight",
         "//third-party:iceberg",
@@ -208,6 +213,25 @@ rust_test(
     ],
 )
 
+# Pure logic: the queue-depth gauge's zero-fill. The loop itself is
+# interval + select! (the shape the two sibling loops already have); the part
+# that can silently regress is expanding a sparse `queue_depth` result into the
+# full KNOWN_JOB_KINDS x {available, running} sample set, so that is tested
+# directly rather than behind a Postgres fixture.
+rust_test(
+    name = "queue-depth-samples",
+    crate = "queue_depth_samples",
+    srcs = ["tests/queue_depth_samples.rs"],
+    crate_root = "tests/queue_depth_samples.rs",
+    deps = [
+        ":engine",
+        "//src/control-plane/core:core",
+        "//src/observability:metrics-test-support",
+        "//src/observability:observability",
+        "//third-party:opentelemetry",
+    ],
+)
+
 rust_test(
     name = "flight-membership-helper",
     crate = "flight_membership_helper",
@@ -215,6 +239,29 @@ rust_test(
     crate_root = "tests/flight_membership_helper.rs",
     deps = [
         ":engine",
+    ],
+)
+
+# Pure logic: drives the governed-query counting adapter over a synthetic batch
+# stream. The governed execution path itself needs a Postgres + object-store
+# fixture (see :governed-flight), so the adapter — the part that can actually
+# regress — is tested directly and cheaply.
+rust_test(
+    name = "governed-query-metrics",
+    crate = "governed_query_metrics",
+    srcs = ["tests/governed_query_metrics.rs"],
+    crate_root = "tests/governed_query_metrics.rs",
+    deps = [
+        ":engine",
+        "//src/observability:metrics-test-support",
+        "//src/observability:observability",
+        "//third-party:arrow-array",
+        "//third-party:arrow-flight",
+        "//third-party:arrow-schema",
+        "//third-party:futures",
+        "//third-party:opentelemetry",
+        "//third-party:opentelemetry_sdk",
+        "//third-party:tokio",
     ],
 )
 

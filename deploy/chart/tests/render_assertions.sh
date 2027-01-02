@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Golden helm-render assertions for the loom chart. Requires `helm` 3.x on PATH.
+# Golden helm-render assertions for the loom chart. Requires `helm` on PATH — the
+# repo's pinned build is v4.2.1 (`buck2 build deploy//buck2/bin:helm`).
 # Not run in CI (the deploy// cell is off the //src sweep and needs the homelab
 # external cell); run locally / in the release path:
 #   bash deploy/chart/tests/render_assertions.sh
@@ -14,11 +15,24 @@ job() { echo "$1" | awk '/^kind: Job$/{f=1} f; /^---$/{if(f)exit}'; }
 # Extract the query-api Deployment document (podAffinity lives only there, but the
 # `component: query-api` label also tags the Service — scope to the Deployment).
 qapi_deploy() { echo "$1" | awk '/^kind: Deployment$/{d=1} d && /component: query-api/{p=1} p; /^---$/{if(p)exit}'; }
-# Same technique for the ingest Deployment (the `component: ingest` label also tags
-# the Service, and the query-api/worker podAffinity selectors mention it too).
-ingest_deploy() { echo "$1" | awk '/^kind: Deployment$/{d=1} d && /component: ingest/{p=1} p; /^---$/{if(p)exit}'; }
-# Extract the allow-s3 NetworkPolicy document (scope, don't rely on a fixed window).
+# Extract the ingest Deployment document. `component: ingest` also appears in the
+# query-api / worker podAffinity selectors, so scope on the Deployment's own
+# metadata name (2-space indent) rather than on the component label.
+ingest_deploy() { echo "$1" | awk '/^kind: Deployment$/{d=1} d && /^  name: .*-ingest$/{p=1} p; /^---$/{if(p)exit}'; }
+# Extract the allow-s3 / allow-otlp NetworkPolicy documents (scope, don't rely on
+# a fixed window).
 allow_s3() { echo "$1" | awk '/name: .*-allow-s3$/{f=1} f; /^---$/{if(f)exit}'; }
+allow_otlp() { echo "$1" | awk '/name: .*-allow-otlp$/{f=1} f; /^---$/{if(f)exit}'; }
+# Extract ONE container's block from a Deployment document piped in on stdin.
+# Containers sit at 8 spaces of indent and nested keys are deeper, so the next
+# `- name: ` at that exact indent is the next container's boundary. Stop at an
+# 8-space comment too, not just `- name:` — otherwise a sidecar's leading comment
+# block lands inside "this container" and a stray mention of an env var in prose
+# satisfies an assertion that should have failed.
+container() { awk -v n="$1" '$0 == "        - name: " n {f=1;next} f && (/^        - name: /||/^        #/){exit} f'; }
+# The LOOM_ADMIN_ADDR value(s) in whatever is piped in, one bare host:port per
+# line. `grep -A1` emits `--` group separators, hence the second filter.
+admin_addr() { grep -A1 'name: LOOM_ADMIN_ADDR' | grep -E '^ +value:' | tr -d ' "' | sed 's/^value://'; }
 # Every rendered doc EXCEPT the worker Deployment. The worker is the one workload
 # that legitimately carries LOOM_WAREHOUSE_URI in file:// mode (it is postgres-free,
 # so parse_from_env has no data_path fallback — see loom.workerWarehouseEnv); every
@@ -129,15 +143,17 @@ done
 qapi_deploy "$OUT" | has 'timeoutSeconds: 3'
 ingest_deploy "$OUT" | has 'timeoutSeconds: 3'
 
-echo "== engine sidecar: still no probe (binary-only image, UDS only) =="
-# Count rather than scope: the query-api Deployment must carry EXACTLY the two
-# probes of its own container. `worker_container`'s 8-space boundary technique
-# does not transfer here (the sidecar's rationale comment renders at 10 spaces),
-# and a mis-scoped `hasnt Probe` would fail against query-api's own probes.
-# `Probe:` (capital P) matches only `readinessProbe:`/`livenessProbe:`, never the
-# sidecar's "# No readiness probe:" comment.
-[ "$(qapi_deploy "$OUT" | grep -c 'Probe:')" = "2" ] \
-  || fail "query-api Deployment must carry exactly 2 probes (none on the engine sidecar)"
+echo "== query-api pod: the service probes its own port, the engine sidecar its admin port =="
+# Four probes in the pod: query-api's two on the main port (/livez, /readyz,
+# #694) and the engine sidecar's two on its admin listener (#612; asserted by
+# path further down). Count rather than scope: `Probe:` (capital P) matches only
+# `readinessProbe:`/`livenessProbe:`, never a comment that mentions a probe.
+[ "$(qapi_deploy "$OUT" | grep -c 'Probe:')" = "4" ] \
+  || fail "query-api Deployment must carry exactly 4 probes (2 query-api, 2 engine sidecar)"
+# The service's own probes must stay on the main port: /livez is not served by
+# the admin listener and /healthz is not served by the main one.
+[ "$(qapi_deploy "$OUT" | grep -c 'path: /livez')" = "1" ] \
+  || fail "query-api Deployment must carry exactly one /livez probe (query-api's own)"
 
 # --- worker -------------------------------------------------------------------
 # Extract the worker Deployment, and the worker CONTAINER within it (containers sit
@@ -146,8 +162,9 @@ echo "== engine sidecar: still no probe (binary-only image, UDS only) =="
 worker_deploy() { echo "$1" | awk '/^kind: Deployment$/{d=1} d && /component: worker/{p=1} p; /^---$/{if(p)exit}'; }
 # Stop at the sidecar's leading comment block too, not just its `- name:` — otherwise
 # those 8-space `#` lines land inside "the worker container" and a future comment
-# mentioning LOOM_DB_ would fail the zero-pool assertion spuriously.
-worker_container() { worker_deploy "$1" | awk '/^        - name: worker$/{f=1;next} f && (/^        - name: /||/^        #/){exit} f'; }
+# mentioning LOOM_DB_ would fail the zero-pool assertion spuriously. (That rule is
+# shared with every other container extractor, so it lives in container() above.)
+worker_container() { worker_deploy "$1" | container worker; }
 
 echo "== worker: Deployment renders with worker + engine containers =="
 OUT="$(helm template loom "$CHART")"
@@ -179,8 +196,15 @@ echo "== worker: container carries NO DB credentials (zero-pool) =="
 # Only the engine sidecar talks to PG.
 worker_container "$OUT" | hasnt 'LOOM_DB_'
 
-echo "== worker: no probes (binary-only image, no port to probe) =="
-worker_container "$OUT" | hasnt 'Probe'
+echo "== worker: httpGet probes on the admin port (it finally has a port to probe) =="
+# Inverted from the old "no probes" assertion: the worker now serves an admin
+# listener, which is the only thing in this container the kubelet can reach. The
+# image is still binary-only, so exec probes remain impossible — hence httpGet.
+worker_container "$OUT" | has 'readinessProbe'
+worker_container "$OUT" | has 'livenessProbe'
+worker_container "$OUT" | has 'path: /readyz'
+worker_container "$OUT" | has 'path: /healthz'
+worker_container "$OUT" | has 'port: admin'
 
 echo "== worker: stable per-pod lease identity from the pod name =="
 worker_container "$OUT" | has 'LOOM_WORKER_ID'
@@ -196,5 +220,88 @@ worker_deploy "$S3OUT" | hasnt 'podAffinity'
 # NOT folded into loom.objectStoreEnv, which would have changed the rendered env of
 # ingest/query-api/engine — is the `without_worker … hasnt LOOM_WAREHOUSE_URI`
 # assertion in the "default (no S3)" block above.
+
+# --- admin listener + observability -------------------------------------------
+OUT="$(helm template loom "$CHART")"
+
+echo "== admin listener: admin port + LOOM_ADMIN_ADDR on the four service containers =="
+ingest_deploy "$OUT" | container ingest | has 'name: admin'
+[ "$(ingest_deploy "$OUT" | container ingest | admin_addr)" = "0.0.0.0:9090" ] \
+  || fail "ingest admin addr"
+qapi_deploy "$OUT" | container query-api | has 'name: admin'
+[ "$(qapi_deploy "$OUT" | container query-api | admin_addr)" = "0.0.0.0:9090" ] \
+  || fail "query-api admin addr"
+worker_container "$OUT" | has 'name: admin'
+[ "$(worker_container "$OUT" | admin_addr)" = "0.0.0.0:9090" ] \
+  || fail "worker admin addr"
+# The engine sidecar, in BOTH the query-api and the worker pod.
+qapi_deploy "$OUT" | container engine | has 'name: engine-admin'
+[ "$(qapi_deploy "$OUT" | container engine | admin_addr)" = "0.0.0.0:9091" ] \
+  || fail "query-api pod engine admin addr"
+worker_deploy "$OUT" | container engine | has 'name: engine-admin'
+[ "$(worker_deploy "$OUT" | container engine | admin_addr)" = "0.0.0.0:9091" ] \
+  || fail "worker pod engine admin addr"
+# Those five containers and nothing else — in particular, not the migrate Job.
+[ "$(echo "$OUT" | grep -c 'name: LOOM_ADMIN_ADDR')" = "5" ] || fail "expected 5 LOOM_ADMIN_ADDR"
+
+echo "== admin listener: the engine sidecar never shares its pod-mate's admin port =="
+# Containers in a pod share one network namespace, so two of them binding the same
+# admin port means the second crash-loops. Assert two DISTINCT admin addresses in
+# each engine-bearing pod rather than hard-coding "9091 != 9090" in one more place.
+[ "$(qapi_deploy "$OUT" | admin_addr | sort -u | wc -l)" = "2" ] \
+  || fail "query-api pod: engine admin port clashes with query-api's"
+[ "$(worker_deploy "$OUT" | admin_addr | sort -u | wc -l)" = "2" ] \
+  || fail "worker pod: engine admin port clashes with the worker's"
+# ContainerPort.name is documented as unique within the POD, not just within the
+# container, so the two admin ports must differ by name as well as by number.
+[ "$(qapi_deploy "$OUT" | grep -E '^            - name: .*admin$' | sort -u | wc -l)" = "2" ] \
+  || fail "query-api pod: duplicate admin containerPort name"
+[ "$(worker_deploy "$OUT" | grep -E '^            - name: .*admin$' | sort -u | wc -l)" = "2" ] \
+  || fail "worker pod: duplicate admin containerPort name"
+
+echo "== engine sidecar: httpGet probes on its admin port, in BOTH pods =="
+qapi_deploy "$OUT" | container engine | has 'path: /readyz'
+qapi_deploy "$OUT" | container engine | has 'path: /healthz'
+qapi_deploy "$OUT" | container engine | has 'port: engine-admin'
+worker_deploy "$OUT" | container engine | has 'path: /readyz'
+worker_deploy "$OUT" | container engine | has 'path: /healthz'
+worker_deploy "$OUT" | container engine | has 'port: engine-admin'
+
+echo "== observability: metrics OFF by default (no OTLP env, no egress hole) =="
+# Absent LOOM_OTLP_ENDPOINT is what keeps the exporter, reader thread and socket
+# from existing at all — an empty-valued var would not.
+echo "$OUT" | hasnt 'LOOM_OTLP'
+echo "$OUT" | hasnt 'allow-otlp'
+
+echo "== observability.otlpEndpoint: OTLP env on the four service containers + egress hole =="
+OTLPOUT="$(helm template loom "$CHART" --set observability.otlpEndpoint=http://collector:4317)"
+[ "$(echo "$OTLPOUT" | grep -c 'name: LOOM_OTLP_ENDPOINT')" = "5" ] \
+  || fail "expected 5 LOOM_OTLP_ENDPOINT"
+[ "$(echo "$OTLPOUT" | grep -c 'name: LOOM_OTLP_INTERVAL_MS')" = "5" ] \
+  || fail "expected 5 LOOM_OTLP_INTERVAL_MS"
+ingest_deploy "$OTLPOUT" | container ingest | has 'value: "http://collector:4317"'
+qapi_deploy "$OTLPOUT" | container query-api | has 'value: "http://collector:4317"'
+qapi_deploy "$OTLPOUT" | container engine | has 'value: "http://collector:4317"'
+worker_container "$OTLPOUT" | has 'value: "http://collector:4317"'
+worker_deploy "$OTLPOUT" | container engine | has 'value: "http://collector:4317"'
+# The chart is default-deny on EGRESS, so without this policy setting an endpoint
+# yields zero metrics and — export failures being logged and otherwise ignored —
+# near-zero diagnostics. Its port tracks observability.otlpPort.
+allow_otlp "$OTLPOUT" | has 'port: 4317'
+allow_otlp "$(helm template loom "$CHART" \
+  --set observability.otlpEndpoint=http://collector:4318 \
+  --set observability.otlpPort=4318)" | has 'port: 4318'
+
+echo "== migrate Job: neither an admin listener nor an OTLP exporter =="
+# The Job runs the ingest image as a one-shot migrator that returns before it ever
+# serves — an admin port it would never bind and an exporter it would never flush.
+# Its env list is explicit (no shared include), so omitting both is a decision; this
+# locks it in. The `has LOOM_MIGRATE` guards the extractor itself: a job() that
+# silently matched nothing would make both hasnt's vacuously true.
+job "$OUT" | has 'name: LOOM_MIGRATE'
+job "$OUT" | hasnt 'LOOM_ADMIN_ADDR'
+job "$OTLPOUT" | has 'name: LOOM_MIGRATE'
+job "$OTLPOUT" | hasnt 'LOOM_ADMIN_ADDR'
+job "$OTLPOUT" | hasnt 'LOOM_OTLP'
 
 echo "ALL ASSERTIONS PASSED"

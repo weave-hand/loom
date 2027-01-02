@@ -12,15 +12,20 @@ const DEFAULT_INGEST_ADDR: &str = "0.0.0.0:8081";
 
 #[tokio::main]
 async fn main() -> Result<(), BoxErr> {
-    service_runtime::init_tracing();
+    let mut env = service_runtime::env_map();
+
+    // Logging always; OTLP metrics only when LOOM_OTLP_ENDPOINT is set. Held for
+    // the whole of `main` so its Drop performs the bounded final flush — which is
+    // what covers the create-admin and migrate-and-exit early returns below.
+    let _observability = service_runtime::init_observability(
+        &service_runtime::ObservabilityConfig::from_map(&env, "loom")?,
+    );
 
     // Out-of-band first-admin bootstrap. `loom create-admin --username <u>` reads
     // the password from stdin (prompt to stderr); no network path.
     if std::env::args().nth(1).as_deref() == Some("create-admin") {
         return create_admin_cli().await;
     }
-
-    let mut env = service_runtime::env_map();
 
     // Registered immediately after the env snapshot — before the migrate-and-exit
     // gate below and, on the normal boot path, before the embedded-Postgres
@@ -41,29 +46,72 @@ async fn main() -> Result<(), BoxErr> {
     }
 
     // Embedded + no external bin dir: self-extract the baked-in PG and inject it.
-    let embedded = env.get("LOOM_PG_MODE").map(String::as_str) == Some("embedded");
-    if embedded && !env.contains_key("LOOM_PG_BIN_DIR") {
-        let data_path = env
-            .get("LOOM_DATA_PATH")
-            .ok_or_else(|| -> BoxErr { "LOOM_DATA_PATH is required in embedded mode".into() })?;
-        let cache_root = std::path::Path::new(data_path).join("cache");
-        std::fs::create_dir_all(&cache_root)?;
-        let ex = managed_postgres_embed::extract_pg(&cache_root)?;
-        env.insert("LOOM_PG_BIN_DIR".into(), ex.bin_dir.display().to_string());
-        env.insert(
-            "LOOM_PG_LD_LIBRARY_PATH".into(),
-            ex.lib_dir.display().to_string(),
-        );
-    }
+    // Runs AFTER the migrate gate above (that path targets an external PG).
+    extract_embedded_pg(&mut env)?;
 
     let cfg = service_runtime::Config::from_map(&env)?;
     let addrs = resolve_addrs(&env)?;
     let tuning = standalone::StandaloneTuning::from_map(&env)?;
 
+    // Binds the optional admin listener here, AFTER the create-admin and
+    // migrate-and-exit returns above, so neither one-shot mode ever binds a
+    // port. Yields the composite's readiness sender.
+    let ready_tx = spawn_admin_listener(&env, &shutdown).await?;
+
     // The composite is deliberately NOT wrapped in `run_bounded`: cutting its
     // drain short would skip stopping the embedded Postgres, which is worse
     // than waiting.
-    standalone::run(cfg, addrs, tuning, shutdown.signalled(), ready_noop()).await
+    standalone::run(cfg, addrs, tuning, shutdown.signalled(), ready_tx).await
+}
+
+/// Embedded mode with no externally supplied bin dir: self-extract the baked-in
+/// Postgres under `LOOM_DATA_PATH/cache` and inject its `bin`/`lib` paths into
+/// the env snapshot. A no-op in every other mode.
+fn extract_embedded_pg(env: &mut HashMap<String, String>) -> Result<(), BoxErr> {
+    let embedded = env.get("LOOM_PG_MODE").map(String::as_str) == Some("embedded");
+    if !embedded || env.contains_key("LOOM_PG_BIN_DIR") {
+        return Ok(());
+    }
+    let data_path = env
+        .get("LOOM_DATA_PATH")
+        .ok_or_else(|| -> BoxErr { "LOOM_DATA_PATH is required in embedded mode".into() })?;
+    let cache_root = std::path::Path::new(data_path).join("cache");
+    std::fs::create_dir_all(&cache_root)?;
+    let ex = managed_postgres_embed::extract_pg(&cache_root)?;
+    env.insert("LOOM_PG_BIN_DIR".into(), ex.bin_dir.display().to_string());
+    env.insert(
+        "LOOM_PG_LD_LIBRARY_PATH".into(),
+        ex.lib_dir.display().to_string(),
+    );
+    Ok(())
+}
+
+/// Optional admin listener (`LOOM_ADMIN_ADDR`; absent ⇒ not served). ONE
+/// listener for the whole composite: this is a single process running all four
+/// services, so there is one `LOOM_ADMIN_ADDR` and one readiness answer. Bound
+/// eagerly, so an operator who asked for the port gets a hard startup failure
+/// rather than a silently-down probe endpoint; the caller is responsible for
+/// only reaching here on the normal boot path (never a one-shot mode).
+///
+/// Readiness is gated on the composite's own `ready` signal, which fires only
+/// once engine, worker, ingest and query-api have all bound (`standalone::run`)
+/// — the reason this binary now passes a real sender where it used to throw the
+/// channel away. The returned sender is that signal's input.
+async fn spawn_admin_listener(
+    env: &HashMap<String, String>,
+    shutdown: &service_runtime::Shutdown,
+) -> Result<tokio::sync::oneshot::Sender<()>, BoxErr> {
+    let readiness = loom_lifecycle::Readiness::new();
+    if let Some(admin) = loom_lifecycle::admin_addr(env)? {
+        loom_lifecycle::spawn_admin(admin, readiness.clone(), shutdown.signalled()).await?;
+    }
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    drop(tokio::spawn(async move {
+        if ready_rx.await.is_ok() {
+            readiness.mark_ready();
+        }
+    }));
+    Ok(ready_tx)
 }
 
 async fn create_admin_cli() -> Result<(), BoxErr> {
@@ -117,11 +165,4 @@ fn resolve_addrs(env: &HashMap<String, String>) -> Result<StandaloneAddrs, BoxEr
         ingest: parse("LOOM_INGEST_BIND_ADDR", DEFAULT_INGEST_ADDR)?,
         engine_socket,
     })
-}
-
-/// The composite requires a `ready` sender; the binary does not consume readiness,
-/// so it hands over a channel whose receiver it immediately drops.
-fn ready_noop() -> tokio::sync::oneshot::Sender<()> {
-    let (tx, _rx) = tokio::sync::oneshot::channel();
-    tx
 }
