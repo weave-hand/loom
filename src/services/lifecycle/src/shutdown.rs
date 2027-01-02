@@ -41,8 +41,6 @@ pub async fn shutdown_signal() {
 }
 
 use std::collections::HashMap;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use loom_config::ConfigError;
@@ -85,22 +83,12 @@ pub fn shutdown_delay(vars: &HashMap<String, String>) -> Result<Duration, Config
 /// an optional pre-drain delay that holds the drain off for a fixed window
 /// after the signal.
 ///
-/// Cheap to clone (a `CancellationToken` handle, a `Duration` and an
-/// `Arc<AtomicU64>`). `delay` is stored behind the atomic rather than a plain
-/// `Duration` so that [`Shutdown::with_delay`] — called on the value returned
-/// by [`Shutdown::install`]/[`Shutdown::driven_by`], after the background
-/// watch task has already been spawned — can still update the figure that
-/// task logs when the signal arrives; every clone shares the same cell.
+/// Cheap to clone (a `CancellationToken` handle and two `Duration`s).
 #[derive(Clone, Debug)]
 pub struct Shutdown {
     token: CancellationToken,
     bound: Duration,
-    delay: Arc<AtomicU64>,
-}
-
-/// Read `cell` (milliseconds) as a [`Duration`].
-fn load_delay(cell: &AtomicU64) -> Duration {
-    Duration::from_millis(cell.load(Ordering::Relaxed))
+    delay: Duration,
 }
 
 impl Shutdown {
@@ -142,27 +130,27 @@ impl Shutdown {
     ) -> Shutdown {
         let token = CancellationToken::new();
         let sig = token.clone();
-        let delay = Arc::new(AtomicU64::new(0));
-        let delay_for_task = Arc::clone(&delay);
         drop(tokio::spawn(async move {
             signal.await;
             // The only record that this process ever saw a shutdown signal: log it
-            // here, once, before `draining()`'s delay (if any) and `drain_deadline()`'s
-            // bound (if in-flight work doesn't finish first) play out. Per-poll
-            // callers (e.g. `/readyz`'s shutdown check) deliberately do not log again —
-            // see the comment on `ShutdownReadyCheck::check` in
-            // `runtime::health`.
+            // here, once, before any pre-drain delay and the drain bound (if
+            // in-flight work doesn't finish first) play out. Per-poll callers
+            // (e.g. `/readyz`'s shutdown check) deliberately do not log again —
+            // see the comment on `ShutdownReadyCheck::check` in `runtime::health`.
+            // `timeout_ms` is the drain bound measured from this instant; the
+            // configured pre-drain delay (if any) is not logged here — it is not
+            // yet known to this task (see `with_delay`) — but is visible in the
+            // chart values, the container env, and `docs/deploy.md`.
             tracing::info!(
-                delay_ms = delay_for_task.load(Ordering::Relaxed),
                 timeout_ms = u64::try_from(bound.as_millis()).unwrap_or(u64::MAX),
-                "shutdown signalled; draining after the delay, bounded by the timeout"
+                "shutdown signalled; draining, bounded by the timeout"
             );
             sig.cancel();
         }));
         Shutdown {
             token,
             bound,
-            delay,
+            delay: Duration::ZERO,
         }
     }
 
@@ -175,9 +163,8 @@ impl Shutdown {
     /// change — only the two HTTP services that read `LOOM_SHUTDOWN_DELAY_MS`
     /// chain this on.
     #[must_use]
-    pub fn with_delay(self, delay: Duration) -> Shutdown {
-        let ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX);
-        self.delay.store(ms, Ordering::Relaxed);
+    pub fn with_delay(mut self, delay: Duration) -> Shutdown {
+        self.delay = delay;
         self
     }
 
@@ -227,7 +214,7 @@ impl Shutdown {
     // No `#[must_use]` here either, for the same reason as `signalled`.
     pub fn draining(&self) -> impl Future<Output = ()> + Send + 'static {
         let token = self.token.clone();
-        let delay = load_delay(&self.delay);
+        let delay = self.delay;
         async move {
             token.cancelled().await;
             tokio::time::sleep(delay).await;
@@ -245,7 +232,7 @@ impl Shutdown {
     // No `#[must_use]` here either, for the same reason as `signalled`.
     pub fn drain_deadline(&self) -> impl Future<Output = ()> + Send + 'static {
         let token = self.token.clone();
-        let total = load_delay(&self.delay) + self.bound;
+        let total = self.delay + self.bound;
         async move {
             token.cancelled().await;
             tokio::time::sleep(total).await;
@@ -261,7 +248,7 @@ impl Shutdown {
     /// The configured pre-drain delay.
     #[must_use]
     pub fn delay(&self) -> Duration {
-        load_delay(&self.delay)
+        self.delay
     }
 
     /// Whether shutdown has been signalled yet. A point-in-time snapshot for
