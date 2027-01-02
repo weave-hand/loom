@@ -33,8 +33,12 @@ spec:
             {{- toYaml .Values.containerSecurityContext | nindent 12 }}
           # No probes: the image is binary-only (no shell, no coreutils), so an
           # exec probe has nothing to run (#356), and the worker exposes no port
-          # to tcpSocket-probe. It fails loud and restarts if the engine socket
-          # is absent — the same posture as the engine sidecar next door.
+          # to tcpSocket-probe. The /livez and /readyz endpoints (#694) are HTTP
+          # routes on the two services that serve HTTP — the worker serves no
+          # HTTP at all (it is a queue drainer, not a server), so there is
+          # nothing for an httpGet probe to address either. It fails loud and
+          # restarts if the engine socket is absent — the same posture as the
+          # engine sidecar next door.
           env:
             - name: LOOM_ENGINE_SOCKET
               value: {{ .Values.engine.socketPath | quote }}

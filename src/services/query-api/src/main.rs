@@ -31,6 +31,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             ctx.pg.clone(),
             ctx.auth.clone(),
             engine_socket,
+            // query-api carries no sqlx dependency, so the `/readyz` Postgres
+            // check is built here, from the pool `bootstrap` already opened.
+            service_runtime::pg_ready_check(ctx.pool.clone()),
             listener,
             shutdown.signalled(),
         )),

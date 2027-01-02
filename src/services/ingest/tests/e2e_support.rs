@@ -158,12 +158,16 @@ pub fn protected(state: AppState, pg: Arc<PgControlPlane>) -> Router {
 
 /// The WHOLE ingest app, composed exactly as `serve::serve` composes it: the
 /// authn-only data plane (`protect(router(state))`) `merge`d with the
-/// admin-gated operator sub-router (`compact_routes`) and the auth surfaces.
-/// Tests that drive `router` or `compact_routes` in isolation cannot see the
-/// composition — e.g. an admin gate bleeding onto `/datasets` — so the
-/// merged-router test drives this.
+/// admin-gated operator sub-router (`compact_routes`), the auth surfaces, and
+/// the unauthenticated `/livez` + `/readyz` probes (#694) — merged as a
+/// sibling of the auth routes, outside `protect`, exactly as `serve::serve`
+/// does. Tests that drive `router` or `compact_routes` in isolation cannot see
+/// the composition — e.g. an admin gate bleeding onto `/datasets`, or a probe
+/// accidentally landing inside `protect` — so the merged-router test drives
+/// this.
 pub fn merged_app(state: AppState, pg: Arc<PgControlPlane>) -> Router {
     let auth = auth_state(pg.clone());
+    let pool = state.pool.clone();
     let app = protect(router(state.clone()), auth.clone())
         .merge(compact_routes(state, auth.clone()))
         .merge(service_runtime::login_routes(auth.clone()))
@@ -172,7 +176,10 @@ pub fn merged_app(state: AppState, pg: Arc<PgControlPlane>) -> Router {
             auth,
             pg,
             Duration::from_secs(3600),
-        ));
+        ))
+        .merge(service_runtime::health_routes(vec![
+            service_runtime::pg_ready_check(pool),
+        ]));
     let app = app.layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024));
     service_runtime::with_openapi(app, ingest::build_openapi())
 }

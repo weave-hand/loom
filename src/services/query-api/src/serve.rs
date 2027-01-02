@@ -16,25 +16,30 @@ pub async fn serve(
     direct: Arc<dyn ControlPlane>,
     auth: service_runtime::AuthState,
     engine_socket: String,
+    // The already-built Postgres readiness check rather than a `PgPool`:
+    // query-api deliberately carries no `//third-party:sqlx` dependency, so the
+    // caller (which already holds the pool) builds it.
+    pg_ready: Arc<dyn service_runtime::ReadyCheck>,
     listener: tokio::net::TcpListener,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), BoxErr> {
     let env = service_runtime::env_map();
     let app_cfg: crate::config::QueryApiConfig = service_runtime::load(&env)?;
 
+    // Dial the engine before the router is composed — every read, action and probe
+    // below is served through one of these clients.
+    let EngineClients {
+        gov,
+        serving,
+        action: action_engine,
+        health: health_flight,
+    } = connect_engine_clients(&engine_socket).await?;
+
     // Governance reads relocate to the engine wire; queue() still delegates to `pg`.
-    let gov_client = engine_wire::client::GrpcQueueClient::connect(engine_socket.clone()).await?;
     let cp: Arc<dyn ControlPlane> = Arc::new(crate::wire_control_plane::WireControlPlane::new(
-        gov_client,
+        gov,
         direct.clone(),
     ));
-
-    let (serving, action_engine): (Arc<dyn ServingEngine>, Arc<dyn ActionEngine>) = (
-        Arc::new(EngineServingClient::connect(engine_socket.clone()).await?),
-        Arc::new(
-            crate::engine_action_client::EngineActionClient::connect(engine_socket.clone()).await?,
-        ),
-    );
 
     // Clones for the optional Flight export server, captured before `cp` is moved into AppState.
     let cp_flight = cp.clone();
@@ -73,12 +78,55 @@ pub async fn serve(
         auth,
         direct.clone(),
         max_ttl,
-    ));
+    ))
+    // Merged as a sibling of the auth routes above, deliberately OUTSIDE
+    // `service_runtime::protect`'s `route_layer` gate — that is what makes
+    // `/livez` + `/readyz` reachable with no bearer token (#694). query-api is
+    // the one service with two dependencies: the control-plane pool and the
+    // engine it serves every read through.
+    //
+    // DANGER — on THIS service a probe-route regression is SILENT, not loud.
+    // With `ui.enabled` (the chart default) `with_web_layers` below installs the
+    // SPA `fallback_service`, which answers 200 + index.html for ANY unmatched
+    // path. Drop this merge in a UI-serving deployment and `/livez`/`/readyz` do
+    // not 404 — they return a cheerful 200 of HTML, so both probes pass
+    // VACUOUSLY and the pod reports Ready with Postgres down. Ingest has no
+    // fallback, so the same mistake there is an honest 404 that CrashLoops
+    // immediately. That asymmetry is why the real-composition assertion in
+    // `src/services/standalone/tests/composite_e2e.rs` matters more here than it
+    // does for ingest: it is the only thing standing between this line and a
+    // silently-always-Ready deployment.
+    .merge(service_runtime::health_routes(vec![
+        pg_ready,
+        crate::health::engine_ready_check(health_flight),
+    ]));
 
+    let app = with_web_layers(app, &env, direct);
+
+    spawn_external_listeners(
+        &app_cfg,
+        &engine_socket,
+        auth_flight,
+        cp_flight,
+        auth_sql,
+        cp_sql,
+    )
+    .await?;
+
+    service_runtime::serve_with_shutdown(listener, app, shutdown).await?;
+    Ok(())
+}
+
+/// Layer the browser-facing extras onto the routed `app`: the dynamic OpenAPI
+/// provider, then the optional static UI and CORS. Split out of [`serve`].
+fn with_web_layers(
+    app: axum::Router,
+    env: &std::collections::HashMap<String, String>,
+    openapi_cp: Arc<dyn ControlPlane>,
+) -> axum::Router {
     // Dynamic OpenAPI: `/openapi.json` regenerates per request from the LIVE ontology, read
     // through the direct Postgres control plane rather than the engine-wire proxy — the
     // docs endpoint needs no engine dependency. `/docs` (Scalar) loads the live spec by URL.
-    let openapi_cp: Arc<dyn ControlPlane> = direct;
     let app = service_runtime::with_openapi_provider(app, move || {
         let cp = openapi_cp.clone();
         async move { crate::live_openapi(cp).await }
@@ -91,15 +139,55 @@ pub async fn serve(
         env.get("LOOM_CORS_ALLOWED_ORIGINS")
             .map_or("", String::as_str),
     );
-    let app = crate::web_static::with_cors(app, &origins);
+    crate::web_static::with_cors(app, &origins)
+}
 
+/// The four engine clients query-api dials at startup, all over the same socket.
+struct EngineClients {
+    /// Governance reads; the `WireControlPlane`'s engine half.
+    gov: engine_wire::client::GrpcQueueClient,
+    serving: Arc<dyn ServingEngine>,
+    action: Arc<dyn ActionEngine>,
+    /// A client of its own for the `/readyz` engine check: `EngineServingClient`'s
+    /// inner `FlightSqlClient` is private, so the probe cannot borrow it. One
+    /// cached client is all that is needed — its tonic channel re-dials on demand,
+    /// so it detects the engine both going away and coming back (see
+    /// `crate::health`).
+    health: engine_wire::flight::FlightSqlClient,
+}
+
+/// Dial every engine client query-api needs. Split out of [`serve`] so that
+/// function reads as config → clients → router → listeners.
+async fn connect_engine_clients(engine_socket: &str) -> Result<EngineClients, BoxErr> {
+    Ok(EngineClients {
+        gov: engine_wire::client::GrpcQueueClient::connect(engine_socket.to_string()).await?,
+        serving: Arc::new(EngineServingClient::connect(engine_socket.to_string()).await?),
+        action: Arc::new(
+            crate::engine_action_client::EngineActionClient::connect(engine_socket.to_string())
+                .await?,
+        ),
+        health: engine_wire::flight::FlightSqlClient::connect(engine_socket.to_string()).await?,
+    })
+}
+
+/// Start the two optional external listeners (Flight export, Flight SQL wire).
+/// Split out of [`serve`]; the `cp`/`auth` clones stay in that frame because they
+/// are captured before `cp`/`auth` are moved into the router, so they are passed in.
+async fn spawn_external_listeners(
+    app_cfg: &crate::config::QueryApiConfig,
+    engine_socket: &str,
+    auth_flight: Arc<dyn control_plane_core::Auth + Send + Sync>,
+    cp_flight: Arc<dyn ControlPlane>,
+    auth_sql: Arc<dyn control_plane_core::Auth + Send + Sync>,
+    cp_sql: Arc<dyn ControlPlane>,
+) -> Result<(), BoxErr> {
     // Optional external Arrow Flight export listener (opt-in via LOOM_FLIGHT_BIND_ADDR;
     // typed seam — its knobs are the typed `FlightExportTuning`, validated at config
     // load, not raw env reads, per road-flight-export-config-seam).
     if let Some(bind) = app_cfg.flight_export.bind_addr.clone() {
         spawn_flight_export(
             &bind,
-            &engine_socket,
+            engine_socket,
             auth_flight,
             cp_flight,
             app_cfg.flight_export.max_rows,
@@ -112,15 +200,13 @@ pub async fn serve(
     if let Some(bind) = app_cfg.sql_wire.bind_addr.clone() {
         spawn_sql_wire(
             &bind,
-            &engine_socket,
+            engine_socket,
             auth_sql,
             cp_sql,
             app_cfg.sql_wire.max_rows,
         )
         .await?;
     }
-
-    service_runtime::serve_with_shutdown(listener, app, shutdown).await?;
     Ok(())
 }
 

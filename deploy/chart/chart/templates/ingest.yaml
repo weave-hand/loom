@@ -43,16 +43,27 @@ spec:
               value: /tmp
             {{- include "loom.dbEnv" . | nindent 12 }}
             {{- include "loom.migrateOnBootEnv" . | nindent 12 }}
+          # /readyz round-trips ingest's one readiness dependency (the
+          # control-plane Postgres); /livez touches nothing and answers 200 as
+          # long as the process serves HTTP, so a Postgres blip de-registers the
+          # pod from the Service without restarting it. Both routes are
+          # un-gated (a kubelet carries no bearer token). timeoutSeconds must
+          # exceed n_deps x service_runtime::READY_CHECK_TIMEOUT (1s each) — 1s
+          # for ingest, with headroom.
           readinessProbe:
-            tcpSocket:
+            httpGet:
+              path: /readyz
               port: http
             initialDelaySeconds: 5
             periodSeconds: 10
+            timeoutSeconds: 3
           livenessProbe:
-            tcpSocket:
+            httpGet:
+              path: /livez
               port: http
             initialDelaySeconds: 15
             periodSeconds: 20
+            timeoutSeconds: 3
           volumeMounts:
             {{- if not .Values.objectStore.s3.enabled }}
             - name: data

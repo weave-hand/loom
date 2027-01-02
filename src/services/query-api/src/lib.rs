@@ -20,6 +20,7 @@ pub mod flight_export;
 pub mod flight_sql;
 pub mod governed;
 pub mod handler;
+pub mod health;
 pub mod http;
 pub mod lineage_filter;
 pub mod lineage_read;

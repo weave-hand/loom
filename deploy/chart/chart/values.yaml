@@ -10,6 +10,14 @@ fullnameOverride: ""
 # image.repository/digest are digest-pinned by the buck2 release build
 # (helm_images_values overlays them). image.tag is the fallback used by
 # `helm template` and manual installs when no digest is injected.
+#
+# CHART/IMAGE SKEW: this chart's ingest + query-api probes are `httpGet` against
+# /livez and /readyz, which exist only in images at or after #694. Pinning either
+# image.tag below to a pre-#694 release fails ASYMMETRICALLY: ingest CrashLoops
+# (hard 404 -> Kubernetes' default liveness failureThreshold of 3), while
+# query-api passes VACUOUSLY and reports Ready with Postgres down (with
+# ui.enabled the SPA fallback answers 200 for any unknown path). See
+# docs/deploy.md -> "Health probes".
 ingest:
   image:
     repository: ghcr.io/weave-hand/loom-ingest
@@ -27,6 +35,9 @@ ingest:
 
 queryApi:
   image:
+    # Same chart/image skew caveat as ingest.image above — and this is the side
+    # that fails SILENTLY (vacuous 200s from the UI SPA fallback), so a pre-#694
+    # tag here will not announce itself.
     repository: ghcr.io/weave-hand/loom-query-api
     tag: latest
     digest: ""

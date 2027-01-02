@@ -373,7 +373,14 @@ impl FlightService for FlightDataService {
         &self,
         _: Request<Streaming<HandshakeRequest>>,
     ) -> Result<Response<Self::HandshakeStream>, Status> {
-        Err(Status::unimplemented("handshake"))
+        // Deliberately dependency-free: this touches no Postgres and no catalog,
+        // so it is the engine's pure liveness signal and nothing more — a probe
+        // that "the engine Flight service is up" must not await the client's
+        // first message or reflect any of its content back.
+        let reply: Self::HandshakeStream = Box::pin(futures::stream::once(async {
+            Ok(HandshakeResponse::default())
+        }));
+        Ok(Response::new(reply))
     }
     async fn list_flights(
         &self,

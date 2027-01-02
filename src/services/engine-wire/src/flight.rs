@@ -8,7 +8,7 @@ use arrow_array::RecordBatch;
 use arrow_flight::decode::FlightRecordBatchStream;
 use arrow_flight::flight_service_client::FlightServiceClient;
 use arrow_flight::sql::{Any, CommandStatementQuery, ProstMessageExt, TicketStatementQuery};
-use arrow_flight::{FlightData, FlightDescriptor, Ticket};
+use arrow_flight::{FlightData, FlightDescriptor, HandshakeRequest, Ticket};
 use arrow_schema::{ArrowError, SchemaRef};
 use control_plane_core::{GovernedCatalog, Result};
 use futures::{Stream, TryStreamExt};
@@ -485,6 +485,37 @@ impl FlightSqlClient {
         Ok(Self {
             inner: FlightServiceClient::new(channel),
         })
+    }
+
+    /// The cheap "is the engine serving?" probe used by `/readyz`: sends a single
+    /// `HandshakeRequest` and resolves once the server's first `HandshakeResponse`
+    /// arrives. Touches no Postgres and no catalog on the engine side — it only
+    /// proves the Flight service itself is up, nothing more.
+    pub async fn handshake(&self) -> Result<()> {
+        let req = futures::stream::once(async {
+            HandshakeRequest {
+                protocol_version: 0,
+                payload: Default::default(),
+            }
+        });
+        let mut resp = self
+            .inner
+            .clone()
+            .handshake(req)
+            .await
+            // `be`, not `sql_status`: the handshake carries no SQL, so
+            // `sql_status`'s only non-default arm (`InvalidArgument` ->
+            // `Validation`, the engine's `ctx.sql()` planning-fault class) is
+            // unreachable here and every status would fall through to `be`
+            // anyway. Calling `be` directly says what it means — and matches the
+            // two arms below, which already use it.
+            .map_err(crate::client::be)?
+            .into_inner();
+        resp.try_next()
+            .await
+            .map_err(crate::client::be)?
+            .ok_or_else(|| crate::client::be("handshake stream ended with no response"))?;
+        Ok(())
     }
 
     /// Execute already-compiled, param-inlined `sql` and collect the streamed result.

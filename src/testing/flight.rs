@@ -67,8 +67,17 @@ impl Default for EngineOpts {
 }
 
 /// Keep-alive guard for a spawned engine: socket path, serve-task handle,
-/// and the owned socket TempDir. Dropping it aborts the serve task and
-/// tears the socket dir down.
+/// and the owned socket TempDir.
+///
+/// Dropping it only aborts tonic's *accept* loop and tears the socket dir
+/// down — it does NOT make a connected client's RPCs start failing. Tonic
+/// serves each already-established connection on its own spawned task,
+/// independent of the accept loop, so a client that connected before the drop
+/// keeps being served after it. A test that needs the engine to genuinely go
+/// away (a real disappearance, not just "stop accepting new connections")
+/// needs to tear down the whole runtime the engine runs on — see
+/// `RemoteEngine` in `src/services/query-api/tests/health_e2e.rs`, which runs
+/// the engine on its own dedicated runtime/thread and drops that runtime.
 pub struct EngineGuard {
     /// Filesystem path of the bound unix socket.
     pub sock: String,

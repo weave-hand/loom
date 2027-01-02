@@ -32,8 +32,10 @@ pub async fn serve(
 
     let compact_small_file_bytes = app_cfg.routing.compact_small_file_bytes;
     // The materializer takes ownership of the pool; the operator compact surface
-    // needs its own handle (`PgPool` is an Arc'd handle — cloning is cheap).
+    // needs its own handle, and the `/readyz` probe needs a third (`PgPool` is
+    // an Arc'd handle — cloning is cheap).
     let state_pool = pool.clone();
+    let health_pool = pool.clone();
 
     let materializer: Arc<dyn LandingMaterializer> = {
         let catalog = Arc::new(build_iceberg_catalog(cfg, &app_cfg.routing).await?);
@@ -60,7 +62,13 @@ pub async fn serve(
         .merge(service_runtime::session_routes(auth.clone()))
         .merge(service_runtime::service_account_routes(
             auth, sa_cp, max_ttl,
-        ));
+        ))
+        // Merged as a sibling of the auth routes above, deliberately outside
+        // `service_runtime::protect`'s `route_layer` gate — that is what
+        // makes `/livez` + `/readyz` reachable with no bearer token (#694).
+        .merge(service_runtime::health_routes(vec![
+            service_runtime::pg_ready_check(health_pool),
+        ]));
     // Raise axum's stock 2 MB body cap: Arrow IPC bodies must be able to
     // exceed inline_byte_limit or the Parquet branch is unreachable (#370).
     let app = app.layer(axum::extract::DefaultBodyLimit::max(

@@ -144,46 +144,21 @@ async fn serve_composite(
     let ingest_listener = tokio::net::TcpListener::bind(addrs.ingest).await?;
     let qapi_listener = tokio::net::TcpListener::bind(addrs.query_api).await?;
 
-    let ingest_cfg = cfg.clone();
-    let ingest_cp: Arc<dyn ControlPlane> = pg.clone();
-    let ingest_auth = auth.clone();
-    let ingest_pool = pool.clone();
-    let ingest_sd = sub(sd_rx.clone());
-    tasks.spawn(async move {
-        (
-            "ingest",
-            ingest::serve(
-                &ingest_cfg,
-                ingest_pool,
-                ingest_cp,
-                ingest_auth,
-                max_ttl,
-                ingest_listener,
-                ingest_sd,
-            )
-            .await,
-        )
-    });
-
-    let qapi_cfg = cfg.clone();
-    let qapi_pg = pg.clone();
-    let qapi_auth = auth.clone();
-    let qapi_socket = addrs.engine_socket.clone();
-    let qapi_sd = sub(sd_rx);
-    tasks.spawn(async move {
-        (
-            "query-api",
-            query_api::serve(
-                &qapi_cfg,
-                qapi_pg,
-                qapi_auth,
-                qapi_socket,
-                qapi_listener,
-                qapi_sd,
-            )
-            .await,
-        )
-    });
+    let http = HttpDeps {
+        cfg: cfg.clone(),
+        cp: pg.clone(),
+        auth,
+        pool,
+        max_ttl,
+    };
+    spawn_ingest(&mut tasks, &http, ingest_listener, sub(sd_rx.clone()));
+    spawn_query_api(
+        &mut tasks,
+        &http,
+        addrs.engine_socket.clone(),
+        qapi_listener,
+        sub(sd_rx),
+    );
 
     // All listeners are bound and serving: signal composite readiness.
     let _sent = ready.send(());
@@ -200,6 +175,64 @@ async fn serve_composite(
         record(&mut outcome, joined);
     }
     outcome
+}
+
+/// The singletons the two HTTP spawns need between them: the shared config, the
+/// direct control plane over the embedded pool, the auth state, the pool itself,
+/// and the service-token TTL cap — consumed only by [`spawn_ingest`]; query-api
+/// re-derives its own from env. Grouped into one struct so [`spawn_ingest`] and
+/// [`spawn_query_api`] stay inside clippy's argument-count budget.
+struct HttpDeps {
+    cfg: service_runtime::Config,
+    cp: Arc<dyn ControlPlane>,
+    auth: service_runtime::AuthState,
+    pool: sqlx::PgPool,
+    max_ttl: std::time::Duration,
+}
+
+/// Spawn `ingest::serve` on its already-bound listener into `tasks`. Split out of
+/// [`serve_composite`] alongside [`spawn_query_api`] so that function reads as one
+/// `spawn_*` per service (see [`spawn_engine_awaiting_ready`]).
+fn spawn_ingest(
+    tasks: &mut JoinSet<(&'static str, Result<(), BoxErr>)>,
+    http: &HttpDeps,
+    listener: tokio::net::TcpListener,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) {
+    let cfg = http.cfg.clone();
+    let cp = http.cp.clone();
+    let auth = http.auth.clone();
+    let pool = http.pool.clone();
+    let max_ttl = http.max_ttl;
+    tasks.spawn(async move {
+        (
+            "ingest",
+            ingest::serve(&cfg, pool, cp, auth, max_ttl, listener, shutdown).await,
+        )
+    });
+}
+
+/// Spawn `query_api::serve` on its already-bound listener into `tasks`, pointed at
+/// the engine `socket`. Split out of [`serve_composite`] alongside [`spawn_ingest`].
+fn spawn_query_api(
+    tasks: &mut JoinSet<(&'static str, Result<(), BoxErr>)>,
+    http: &HttpDeps,
+    socket: String,
+    listener: tokio::net::TcpListener,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) {
+    let cfg = http.cfg.clone();
+    let cp = http.cp.clone();
+    let auth = http.auth.clone();
+    // query-api carries no sqlx dependency, so its `/readyz` Postgres check is
+    // built here from the shared pool (a `PgPool` is an Arc'd handle).
+    let pg_ready = service_runtime::pg_ready_check(http.pool.clone());
+    tasks.spawn(async move {
+        (
+            "query-api",
+            query_api::serve(&cfg, cp, auth, socket, pg_ready, listener, shutdown).await,
+        )
+    });
 }
 
 /// Bind the engine's UDS, spawn `engine::run` into `tasks`, and return only once

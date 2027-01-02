@@ -422,6 +422,27 @@ rust_library(
 )
 
 loom_fixture_test(
+    name = "health-e2e",
+    crate = "health_e2e",
+    srcs = ["tests/health_e2e.rs"],
+    crate_root = "tests/health_e2e.rs",
+    deps = [
+        ":query-api",
+        ":e2e-support",
+        "//src/control-plane/postgres:postgres",
+        "//src/services/engine-wire:engine-wire",
+        "//src/services/runtime:runtime",
+        "//src/testing:flight",
+        "//third-party:axum",
+        "//third-party:http-body-util",
+        "//third-party:serde_json",
+        "//third-party:tempfile",
+        "//third-party:tokio",
+        "//third-party:tower",
+    ],
+)
+
+loom_fixture_test(
     name = "vector_search_e2e",
     crate = "vector_search_e2e",
     srcs = ["tests/vector_search_e2e.rs"],

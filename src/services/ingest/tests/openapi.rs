@@ -62,3 +62,18 @@ fn documents_exactly_the_expected_routes() {
     let doc = ingest::build_openapi();
     assert_eq!(documented(&doc), expected());
 }
+
+/// Documents the intent, but cannot fail on its own: `documents_exactly_the_expected_routes`
+/// above pins the path set exactly, so any `#[utoipa::path]` on a probe reddens that test
+/// first. Keep this as the statement of WHY, not as the guard.
+#[test]
+fn health_routes_are_not_documented() {
+    let doc = ingest::build_openapi();
+    let paths = documented(&doc);
+    for p in ["/livez", "/readyz"] {
+        assert!(
+            !paths.iter().any(|(_, path)| path.as_str() == p),
+            "{p} is an infrastructure probe and must stay out of the OpenAPI catalog"
+        );
+    }
+}

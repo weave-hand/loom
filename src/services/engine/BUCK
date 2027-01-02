@@ -255,6 +255,20 @@ loom_fixture_test(
 )
 
 loom_fixture_test(
+    name = "flight-handshake",
+    crate = "flight_handshake",
+    srcs = ["tests/flight_handshake.rs"],
+    crate_root = "tests/flight_handshake.rs",
+    deps = [
+        "//src/testing:flight",
+        "//src/control-plane/postgres:postgres",
+        "//src/services/engine-wire:engine-wire",
+        "//third-party:tempfile",
+        "//third-party:tokio",
+    ],
+)
+
+loom_fixture_test(
     name = "as-of-wire",
     crate = "as_of_wire",
     srcs = ["tests/as_of_wire.rs"],

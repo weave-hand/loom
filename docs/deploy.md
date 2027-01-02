@@ -248,6 +248,89 @@ it applies as-is. The chart does not (yet) surface
 `LOOM_SHUTDOWN_TIMEOUT_MS` as a `values.yaml` field; operators set the env var
 directly on the service containers.
 
+## Health probes (#694)
+
+The two services that serve HTTP — ingest and query-api — expose a pair of
+unauthenticated probe routes from a single shared definition in
+`service_runtime::health_routes`, and the chart's `readinessProbe` /
+`livenessProbe` are `httpGet` against them (they were `tcpSocket` on the
+container port, which proved only that something had bound the socket):
+
+- **`GET /livez`** — 200 `{"status":"ok"}`. Touches **no** dependency at all. It
+  answers as long as the process is serving HTTP, so a kubelet restart is
+  triggered only by a genuinely wedged process, never by a Postgres blip.
+- **`GET /readyz`** — 200 `{"status":"ready"}` when every registered dependency
+  round-trips, otherwise 503
+  `{"status":"unready","failed":[{"dependency":"<name>","error":"<detail>"}]}`.
+  A failing dependency therefore takes the pod out of its Service's endpoints
+  without restarting the container.
+
+The dependency set is per-service: **ingest has one** (`postgres`, a `select 1`
+on its own pool); **query-api has two** (`postgres`, then `engine` — an Arrow
+Flight handshake against the engine sidecar over the shared unix-domain socket,
+which the engine answers from a fixed response, so it proves the engine is
+serving and nothing more; it touches no Postgres and no catalog, and is *not*
+the `CommandStatementQuery` round-trip a governed read takes). Each check is
+bounded by
+`service_runtime::READY_CHECK_TIMEOUT` (**1 second**) — the single home for the
+readiness timeout, so no individual check carries one of its own — and the
+checks run **sequentially with no short-circuit**, because the 503 body must
+name *every* failing dependency, not just the first. The worst case for one
+`/readyz` request is therefore `n_deps × 1s`: 1 s for ingest, 2 s for
+query-api. Both templates set **`timeoutSeconds: 3`** to clear that product
+with headroom; set it below the product and the kubelet gives up before the
+handler can report which dependency is down. A test pins the 1 s constant
+(`src/services/runtime/tests/health.rs`) so the chart value and the code cannot
+silently drift apart.
+
+The routes are deliberately **un-gated** — mounted as a sibling of the
+authenticated plane, outside `protect`, because a kubelet carries no bearer
+token — and deliberately **absent from the OpenAPI document** (each service has
+a test asserting that absence): they are orchestrator infrastructure, not part
+of loom's public API. One consequence drives the body format: with
+`gateway.enabled=true` and the default `gateway.matchPath: /`, that prefix is
+routed straight at the service port, so `/readyz` is reachable from outside the
+cluster with no credentials. Every 503 `error` detail is therefore
+**content-free** — each check's own failure arm returns a fixed string
+(`connection check failed`, `handshake failed`), and the router's timeout arm
+synthesises the only other one, `timed out after 1000ms`, which names the
+budget and nothing about the dependency. The real error (which can name the
+database user, host, or socket path) goes to the log at WARN, where an operator
+with cluster access can read it. Do not "improve" the probe by echoing the
+underlying error onto the wire.
+
+**Upgrading the chart ahead of the images is asymmetric — and one half is
+silent.** These paths exist only in images at or after #694, so an operator who
+`helm upgrade`s to this chart while pinning `ingest.image.tag` /
+`queryApi.image.tag` to an older release gets two different failures from the
+same mistake. **ingest** has no fallback route, so `/livez` is a hard 404: the
+liveness probe fails, hits Kubernetes' default `failureThreshold` of 3, and
+every replica CrashLoopBackOffs — loud and immediate. **query-api** is the
+dangerous one: `ui.enabled` defaults to `true`, which sets `LOOM_UI_DIR`, and
+`web_static::with_static` then installs a `fallback_service` that answers **200
+with `index.html` for any unknown path**. Both probes therefore pass
+**vacuously** — the pod reports Ready with Postgres down and serves traffic it
+cannot fulfil, with nothing in the events to suggest why. Upgrade the images and
+the chart together, or pin neither.
+
+**Also new on upgrade: with `ui.enabled`, a Postgres blip now pulls the pod out
+of the Service's endpoints**, so the statically-served UI bundle goes unreachable
+along with the API. Under the previous `tcpSocket` readiness probe the socket
+stayed bound through a database outage and the UI kept being served (showing its
+own API errors). Gating the UI on control-plane health is the requested
+semantics — a Ready pod should mean a usable pod — but it is a user-visible
+behaviour change: a brief database blip now takes the console offline rather than
+degrading it.
+
+**The worker and the engine sidecar keep no probes**, and that is not an
+oversight. Both images are binary-only (no shell, no coreutils), so an exec
+probe has nothing to run (#356); neither serves HTTP, so there is nothing for
+an `httpGet` probe to address — the worker exposes no port and the engine
+serves Arrow Flight plus the control plane only on the unix socket. The engine
+needs none regardless: query-api's `/readyz` probes it **directly** with the
+Flight handshake described above, so the query-api pod reads Ready only once
+its sidecar answers.
+
 ## Release pipeline (`buildbuddy.yaml` + `.github/workflows/release.yml`)
 
 Three independent flows, by event — the push- and PR-triggered ones are

@@ -172,6 +172,56 @@ async fn assert_queued_job_drains(cp: &impl Queue, pool: &sqlx::PgPool) {
     }
 }
 
+/// Assert both HTTP services' REAL `serve()` composition answers `/livez` and
+/// `/readyz` with no bearer token.
+///
+/// This is the only test that drives the production wiring: every other probe
+/// test builds a *mirror* router (`ingest/tests/e2e_support.rs`'s `merged_app`,
+/// `query-api/tests/e2e_support.rs`'s `probe_app`), so deleting the
+/// `.merge(service_runtime::health_routes(...))` line from either `serve.rs`
+/// leaves the whole suite green while the chart's `httpGet` liveness probe 404s
+/// in production, trips `failureThreshold: 3`, and CrashLoops every replica.
+///
+/// No `authorization` header on purpose: token-free reachability is half of what
+/// this asserts (a kubelet carries no credentials), so adding one would hide a
+/// regression that moved the probes inside `protect`'s gate.
+///
+/// The body is asserted too, not just the status: `query_api::serve` reads
+/// `LOOM_UI_DIR` from the real process environment, and when it is set
+/// `web_static::with_static` installs a `fallback_service` that answers 200
+/// with `index.html` for any unknown path. A status-only assertion would pass
+/// vacuously against that fallback; checking the exact `{"status": ...}` body
+/// (per `service_runtime::health`) catches that shape regardless of whether
+/// `LOOM_UI_DIR` happens to be set in the test environment.
+async fn assert_probes_are_ungated(
+    client: &reqwest::Client,
+    ingest: std::net::SocketAddr,
+    qapi: std::net::SocketAddr,
+) {
+    for (name, addr) in [("ingest", ingest), ("query-api", qapi)] {
+        for (path, want_status) in [("/livez", "ok"), ("/readyz", "ready")] {
+            let res = client
+                .get(format!("http://{addr}{path}"))
+                .send()
+                .await
+                .unwrap_or_else(|e| panic!("{name}{path} request failed: {e}"));
+            assert_eq!(
+                res.status(),
+                reqwest::StatusCode::OK,
+                "{name}{path} must answer 200 un-gated"
+            );
+            let body: serde_json::Value = res
+                .json()
+                .await
+                .unwrap_or_else(|e| panic!("{name}{path} body must be JSON: {e}"));
+            assert_eq!(
+                body["status"], want_status,
+                "{name}{path} body must be {{\"status\": \"{want_status}\"}}, got {body}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn composite_round_trips_and_shuts_down_cleanly() {
     let tmp = tempfile::tempdir().unwrap();
@@ -238,6 +288,9 @@ async fn composite_round_trips_and_shuts_down_cleanly() {
 
     // (3.5) The composite runs a worker in-process, so a queued job drains.
     assert_queued_job_drains(&cp, &pool).await;
+
+    // (3.6) Both HTTP services' REAL serve() composition carries the un-gated probes.
+    assert_probes_are_ungated(&client, ingest, qapi).await;
 
     // (4) Graceful shutdown: signal -> composite returns Ok, embedded PG stopped cleanly.
     shutdown_tx.send(()).unwrap();
