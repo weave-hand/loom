@@ -503,7 +503,13 @@ impl FlightSqlClient {
             .clone()
             .handshake(req)
             .await
-            .map_err(crate::client::sql_status)?
+            // `be`, not `sql_status`: the handshake carries no SQL, so
+            // `sql_status`'s only non-default arm (`InvalidArgument` ->
+            // `Validation`, the engine's `ctx.sql()` planning-fault class) is
+            // unreachable here and every status would fall through to `be`
+            // anyway. Calling `be` directly says what it means — and matches the
+            // two arms below, which already use it.
+            .map_err(crate::client::be)?
             .into_inner();
         resp.try_next()
             .await

@@ -146,6 +146,22 @@ async fn readyz(State(checks): State<Checks>) -> Response {
             Ok(Ok(())) => continue,
             Ok(Err(detail)) => detail,
             Err(_elapsed) => {
+                // This WARN must live HERE, not in the `ReadyCheck` impl. The
+                // per-implementation `tracing::warn!` sits inside `check()`, and
+                // `timeout` DROPS that future the instant the budget expires —
+                // so a hung dependency's own future is cancelled before it can
+                // log anything. Without this line the only record of a timeout
+                // is the aggregate `failed = N` count below, which names no
+                // dependency at all: with query-api's two checks an operator
+                // sees `failed=1` and has a coin flip between postgres and the
+                // engine, on exactly the wedged-dependency case the 1s bound
+                // exists to surface. Do NOT "de-duplicate" this against the
+                // impl's warn — they cover disjoint paths (failure vs timeout),
+                // and collapsing them is what created the hole. The name is a
+                // `&'static str` constant and never secret, so logging it is
+                // consistent with the redaction rule, which redacts error
+                // *text*, not dependency names.
+                tracing::warn!(dependency = check.name(), "readyz: check timed out");
                 format!("timed out after {}ms", READY_CHECK_TIMEOUT.as_millis())
             }
         };
@@ -164,11 +180,14 @@ async fn readyz(State(checks): State<Checks>) -> Response {
             .into_response();
     }
 
-    // The per-check `tracing::warn!` in `PgReadyCheck::check` (and any other
-    // `ReadyCheck` impl) already carries the redacted-away detail an operator
-    // needs; logging at `warn` here too would double every failing poll to
-    // two WARN lines. Keep this one at `info` so a probe flap is one WARN per
-    // failing dependency, not two per poll.
+    // Every failing dependency has already produced its own named WARN — from
+    // `PgReadyCheck::check` (and any other `ReadyCheck` impl) on the failure
+    // path, or from the timeout arm above on the cancellation path — so an
+    // operator can always tell WHICH dependency is down from the log. Logging
+    // at `warn` here too would double every failing poll to two WARN lines.
+    // Keep this one at `info` so a probe flap is one WARN per failing
+    // dependency, not two per poll. This aggregate deliberately carries only a
+    // count; the names come from the per-dependency lines.
     tracing::info!(failed = failed.len(), "readyz: dependencies not ready");
     (
         StatusCode::SERVICE_UNAVAILABLE,

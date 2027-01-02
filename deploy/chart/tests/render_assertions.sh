@@ -121,8 +121,13 @@ for scope in ingest_deploy qapi_deploy; do
   probe_path "$scope" "$OUT" liveness | has 'path: /livez'
 done
 # The probe budget must exceed the service's own worst-case readiness wait
-# (n_deps x READY_CHECK_TIMEOUT = 2s for query-api).
+# (n_deps x READY_CHECK_TIMEOUT: 2s for query-api's two checks, 1s for ingest's
+# one). Assert BOTH: ingest's single check makes its worst case exactly 1s, so an
+# edit dropping it to `timeoutSeconds: 1` would have the kubelet give up at the
+# very instant the handler gives up — and with only query-api asserted here,
+# nothing would notice.
 qapi_deploy "$OUT" | has 'timeoutSeconds: 3'
+ingest_deploy "$OUT" | has 'timeoutSeconds: 3'
 
 echo "== engine sidecar: still no probe (binary-only image, UDS only) =="
 # Count rather than scope: the query-api Deployment must carry EXACTLY the two

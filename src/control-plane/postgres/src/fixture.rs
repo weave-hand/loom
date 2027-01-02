@@ -491,6 +491,15 @@ impl PgFixture {
     /// Valid only on a [`start`](Self::start) fixture: [`shared`](Self::shared)
     /// hands out `&'static PgFixture`, so `&mut self` methods are unreachable
     /// on it by construction — no runtime guard needed.
+    ///
+    /// **NOT idempotent — always pair it with [`resume`](Self::resume).** The
+    /// `wait()` below reaps the child, which frees its PID back to the kernel,
+    /// so a second `stop()` with no intervening `resume()` would `kill` a PID
+    /// this fixture no longer owns (and which the kernel may have recycled onto
+    /// an unrelated process) and then panic on the resulting `ESRCH`. No caller
+    /// does this today, and the cure is to keep it that way rather than to track
+    /// state: a `stopped` flag would silently swallow the double-stop, which in
+    /// a test fixture is a bug worth surfacing, not hiding.
     pub fn stop(&mut self) {
         let pid = self.server.id();
         // SAFETY: pid is our own child's; signalling one's own child with

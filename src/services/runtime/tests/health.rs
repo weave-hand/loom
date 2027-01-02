@@ -9,6 +9,7 @@ use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use service_runtime::{ReadyCheck, health_routes};
 use tower::ServiceExt;
+use tracing_test::traced_test;
 
 struct Stub {
     name: &'static str,
@@ -113,6 +114,36 @@ async fn readyz_times_out_a_hanging_dependency() {
             .unwrap()
             .contains("timed out"),
         "the detail must say it timed out: {body}"
+    );
+}
+
+/// A timed-out check is cancelled mid-flight, so it can never log for itself —
+/// the router's timeout arm must name the dependency instead, or an operator
+/// facing a wedged Postgres/engine gets only the aggregate `failed = N` count
+/// and cannot tell which one hung.
+///
+/// NOTE (per the gotcha in `postgres/tests/fixture_timing.rs`): the test fn name
+/// becomes the captured span name, and `logs_contain` substring-matches the
+/// rendered lines — so a dependency named after any fragment of this fn name
+/// would make the assertion trivially true. `wedged-dep` appears nowhere in the
+/// fn name, so only our own instrumentation can satisfy it.
+#[tokio::test]
+#[traced_test]
+async fn readyz_timeout_logs_the_name_of_the_hung_dependency() {
+    let hung: Arc<dyn ReadyCheck> = Arc::new(Stub {
+        name: "wedged-dep",
+        outcome: Ok(()),
+        delay: service_runtime::READY_CHECK_TIMEOUT * 5,
+    });
+    let (status, _body) = get(vec![hung], "/readyz").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        logs_contain("wedged-dep"),
+        "the timeout path must log WHICH dependency hung, not just a count"
+    );
+    assert!(
+        logs_contain("readyz: check timed out"),
+        "the timeout path must log at WARN that the check timed out"
     );
 }
 

@@ -340,6 +340,10 @@ rust_test(
         "//third-party:serde_json",
         "//third-party:tokio",
         "//third-party:tower",
+        # `tracing` is required alongside `tracing-test`: the `#[traced_test]`
+        # attribute expands to code that names `tracing::` directly.
+        "//third-party:tracing",
+        "//third-party:tracing-test",
     ],
 )
 

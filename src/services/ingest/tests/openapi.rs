@@ -63,6 +63,9 @@ fn documents_exactly_the_expected_routes() {
     assert_eq!(documented(&doc), expected());
 }
 
+/// Documents the intent, but cannot fail on its own: `documents_exactly_the_expected_routes`
+/// above pins the path set exactly, so any `#[utoipa::path]` on a probe reddens that test
+/// first. Keep this as the statement of WHY, not as the guard.
 #[test]
 fn health_routes_are_not_documented() {
     let doc = ingest::build_openapi();
