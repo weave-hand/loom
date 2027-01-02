@@ -17,6 +17,10 @@
 //! inner `do_commit` rebase, loom's own CAS-conflict retry, and the stream path's
 //! caller-driven retry alike. The refusal is deliberately NOT retryable: every one of
 //! those loops would otherwise rebase onto the recreated table and re-commit.
+//!
+//! Imports are by name only — all three support libs (`stream_race_support`,
+//! `gc_test_support`, `end_cap_seed`) export a `columns`/`lineage`, so a glob
+//! `use …::*` would be ambiguous.
 //! loom_fixture_test (Postgres).
 
 use control_plane_core::{ColumnSpec, TableRef};
@@ -113,6 +117,65 @@ async fn a_land_whose_table_was_dropped_and_recreated_is_refused_terminally() {
     );
 }
 
+/// The production batch `land` path never sets `expect_table` —
+/// `append_parquet_snapshot` forwards the caller's `extras` verbatim — so #701 is armed
+/// for it solely by the `.or_else` default inside `append_batches_with_extras`, which
+/// pins the loaded handle's own uuid. This is the ONE test that fails if that default
+/// is ever removed: every other test here hands the writer an explicit witness, so all
+/// of them stay green with the default gone. Same arrangement as
+/// `a_land_whose_table_was_dropped_and_recreated_is_refused_terminally`, which covers
+/// the different property that a caller's *own* pin is honored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_writer_primitive_arms_the_witness_for_an_unpinned_caller() {
+    let fx = PgFixture::shared();
+    let (_cp, _db, _wh, catalog, pool) = harness(fx).await;
+    let table = table_ref();
+
+    seed_land(&pool, &catalog, &table).await;
+    let tid_before = live_tid(&pool, &table.schema, &table.name).await;
+    assert!(
+        live_file_count(&pool, tid_before).await > 0,
+        "the seed land left live files"
+    );
+
+    // The in-flight writer's handle, taken BEFORE the drop.
+    let stale = catalog
+        .load_table(&ident(&table))
+        .await
+        .expect("stale handle");
+
+    catalog.drop_table(&ident(&table)).await.expect("drop");
+    create_iceberg_table(&catalog, &table, &columns()).await;
+
+    // No witness from the caller — exactly what `append_parquet_snapshot` passes.
+    let res = append_batches_with_extras(
+        &catalog,
+        &stale,
+        vec![ice_batch(&stale, vec![41, 42])],
+        CommitExtras::default(),
+    )
+    .await;
+
+    let err = res.err().expect(
+        "the writer primitive must pin the loaded handle's identity itself, so an \
+         unpinned caller is still refused rather than projected under the new table",
+    );
+    assert_eq!(
+        err.kind(),
+        ErrorKind::PreconditionFailed,
+        "the `.or_else` default must arm the witness for a caller that sets none: {err}"
+    );
+    assert!(
+        err.to_string().contains(TABLE_IDENTITY_LOST_PREFIX),
+        "got: {err}"
+    );
+    assert_eq!(
+        live_files_by_name(&pool, &table).await,
+        0,
+        "the recreated table must carry none of the unpinned writer's files"
+    );
+}
+
 /// A bare drop (no recreate) is ALREADY terminal: `stage_commit`'s `load_table`
 /// returns `no_such_table_err`. Pinned so a future "resurrect on absent pointer"
 /// change cannot silently land files under a revived table.
@@ -140,10 +203,22 @@ async fn a_land_whose_table_was_dropped_with_no_recreate_projects_nothing() {
     let err = res
         .err()
         .expect("a land onto a dropped table must be refused");
-    assert_ne!(
+    // `load_table` on an absent pointer raises `no_such_table_err`
+    // (`iceberg_sql_catalog/error.rs`), which is an `Unexpected` naming the ident —
+    // crucially NOT the retryable `CatalogCommitConflicts`, and nothing between here
+    // and there remaps it.
+    assert_eq!(
         err.kind(),
-        ErrorKind::CatalogCommitConflicts,
+        ErrorKind::Unexpected,
         "an absent pointer is terminal, not a retryable conflict: {err}"
+    );
+    assert!(
+        err.to_string().contains("No such table"),
+        "the refusal must be `load_table`'s absent-pointer error; got: {err}"
+    );
+    assert!(
+        err.to_string().contains(&table.name),
+        "the refusal must name the table; got: {err}"
     );
     assert_eq!(
         live_files_by_name(&pool, &table).await,

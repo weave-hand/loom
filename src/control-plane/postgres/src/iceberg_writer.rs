@@ -158,6 +158,7 @@ impl std::fmt::Debug for CommitExtrasCatalog<'_> {
             .field("end_cap", &self.extras.end_cap.is_some())
             .field("overwrite", &self.extras.overwrite)
             .field("jobs", &self.extras.jobs.len())
+            .field("expect_table", &self.extras.expect_table.is_some())
             .finish()
     }
 }
@@ -328,6 +329,7 @@ impl std::fmt::Debug for TxCommitCatalog<'_, '_> {
             .field("reuse_snapshot", &self.extras.reuse_snapshot.is_some())
             .field("overwrite", &self.extras.overwrite)
             .field("jobs", &self.extras.jobs.len())
+            .field("expect_table", &self.extras.expect_table.is_some())
             .finish()
     }
 }

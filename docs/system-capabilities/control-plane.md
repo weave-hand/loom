@@ -251,8 +251,10 @@ retry loop: `CommitExtras::expect_table` carries an optional `TableWitness`
 (`metadata_uuid`, the Iceberg metadata UUID the write first loaded; `mirror_table_id`,
 the `iceberg_mirror.table.table_id` a stream write already staged offset allocation
 under). `stage_commit` compares `metadata_uuid` against the freshly-reloaded table
-*before* `commit.apply`, so a lost write stages no metadata and touches no object
-storage beyond the load it already did; `commit_mirror_in_tx` compares
+*before* `commit.apply`, so a lost write stages no metadata — though on the batch path
+`append_batches_with_extras` has already run `write_parquet`, so a refused write does
+leave its data files orphaned in object storage for the orphan sweep to reclaim;
+`commit_mirror_in_tx` compares
 `mirror_table_id` against the id `write_mirror`'s `ensure_table` just re-resolved by
 name — necessarily *after* the projection, which is safe only because every caller
 rolls the commit tx back on a non-conflict error. Either refusal is a terminal
@@ -789,4 +791,4 @@ lives entirely in the service layer.
 - `#fut-mirror-only-commit-witness` — `land_additive`/`write_steps`/`IcebergTx::commit` (`CommitTransform`, compaction)/`overwrite_truncate` carry no pointer CAS and no `TableWitness`; need a mirror-row generation lock, a prerequisite of a future drop-dataset feature.
 - `#fut-drop-no-recreate-window` — the witness only catches drop-then-*recreate*; a land that resolved its `table_id` before a drop with no recreate can still write rows under an end-capped id (inferred, not traced with a reproducing test).
 - `#fut-inline-only-table-drop` — a table with a mirror row but no Iceberg pointer (inline-only) cannot be dropped at all; the witness is pointer-keyed and has nothing to say about that case.
-- `#fut-flush-witness-attempt-zero` — the flush loop (`iceberg_flush.rs`, untouched — owned by #703) reloads its tables inside its own retry loop, so the uuid half re-pins per attempt and only guards attempt 0, while `append_batches_on_tx`'s default `mirror_table_id: None` makes the mirror half a no-op for flush; the bare `Catalog::update_table` seam carries no witness at all (fixture-seeder only, no production caller).
+- `#fut-flush-witness-attempt-zero` — the flush loop (`iceberg_flush.rs`, untouched — owned by #703) reloads its tables inside its own retry loop, so the uuid half re-pins per attempt and only guards attempt 0, while `append_batches_on_tx`'s default `mirror_table_id: None` makes the mirror half a no-op for flush; the bare `Catalog::update_table` seam carries no witness at all (fixture-seeder only, no production caller). Consequence: on the flush path the refusal is not terminal — `iceberg_flush.rs` wraps it with `backend(e)` rather than `commit_error`, so it surfaces as `Backend`, which `src/services/worker/src/handler.rs` retries; a lost-identity flush is therefore re-driven, reloads, re-pins against the recreated table and can eventually commit under it, rather than failing terminally the way the rest of this section claims.

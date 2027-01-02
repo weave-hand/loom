@@ -1159,7 +1159,7 @@ from the continuous-query slice.
     forking the bucket-assignment logic again.
 - **#701 — closed.** `SqlCatalog::drop_table` still takes no lock against an in-flight
   land, and the landing commit still re-resolves its target by name, so a land that
-  began before a drop could have its files projected under a later, possibly
+  began before a drop would otherwise have its files projected under a later, possibly
   stream-declared, `table_id`. Closed not by locking but by a `TableWitness` pinned
   outside every retry loop (`CommitExtras::expect_table`) that refuses such a commit
   with a terminal `Conflict` instead of silently projecting under the wrong

@@ -2077,8 +2077,6 @@ loom_fixture_test(
     ],
 )
 
-# Import by name only — all three support libs export a `columns`/`lineage`, so a glob
-# `use …::*` would be ambiguous.
 loom_fixture_test(
     name = "drop-recreate-land-race",
     crate = "drop_recreate_land_race",
@@ -2092,7 +2090,6 @@ loom_fixture_test(
         "//src/control-plane/core:core",
         "//src/testing:seed",
         "//third-party:iceberg",
-        "//third-party:sqlx",
         "//third-party:tokio",
     ],
 )
