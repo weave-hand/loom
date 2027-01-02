@@ -177,9 +177,10 @@ async fn serve_composite(
     outcome
 }
 
-/// The singletons both HTTP services are spawned from: the shared config, the
-/// direct control plane over the embedded pool, the auth state, the pool itself
-/// and the service-token TTL cap. Grouped into one struct so [`spawn_ingest`] and
+/// The singletons the two HTTP spawns need between them: the shared config, the
+/// direct control plane over the embedded pool, the auth state, the pool itself,
+/// and the service-token TTL cap — consumed only by [`spawn_ingest`]; query-api
+/// re-derives its own from env. Grouped into one struct so [`spawn_ingest`] and
 /// [`spawn_query_api`] stay inside clippy's argument-count budget.
 struct HttpDeps {
     cfg: service_runtime::Config,
@@ -191,8 +192,7 @@ struct HttpDeps {
 
 /// Spawn `ingest::serve` on its already-bound listener into `tasks`. Split out of
 /// [`serve_composite`] alongside [`spawn_query_api`] so that function reads as one
-/// `spawn_*` per service (see [`spawn_engine_awaiting_ready`]). The listener is
-/// bound by the caller, before query-api's, so readiness stays race-free.
+/// `spawn_*` per service (see [`spawn_engine_awaiting_ready`]).
 fn spawn_ingest(
     tasks: &mut JoinSet<(&'static str, Result<(), BoxErr>)>,
     http: &HttpDeps,
