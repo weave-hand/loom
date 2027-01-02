@@ -507,6 +507,28 @@ loom_fixture_test(
     ],
 )
 
+# Shared seed helpers for the worker fixture-test family (#704): the
+# `(id, val)` column specs, Arrow batch builders, and canonical lineage event
+# previously hand-copied between stream-consolidate-job and
+# flush-refusal-abandons. House pattern: a rust_library whose crate_root is a
+# tests/*.rs file, consumed only from within this BUCK package (no
+# visibility, like e2e-support/gc-test-support/stream-race-support).
+rust_library(
+    name = "fixture-support",
+    crate = "fixture_support",
+    srcs = ["tests/fixture_support.rs"],
+    crate_root = "tests/fixture_support.rs",
+    edition = "2024",
+    deps = [
+        "//src/control-plane/core:core",
+        "//third-party:arrow-array",
+        "//third-party:arrow-schema",
+        "//third-party:serde_json",
+        "//third-party:time",
+        "//third-party:uuid",
+    ],
+)
+
 # Stream-consolidate job e2e: seed a CDC table with an unconsolidated update
 # delta (flushed to real Parquet), run handle_stream_consolidate over the wire
 # (decode payload -> EngineControl::ConsolidateStream RPC), assert the base
@@ -522,12 +544,11 @@ loom_fixture_test(
         "//src/testing:seed",
         "//src/testing:flight",
         ":worker",
+        ":fixture-support",
         "//src/control-plane/core:core",
         "//src/control-plane/postgres:postgres",
         "//src/loom-config:loom-config",
         "//src/services/engine-wire:engine-wire",
-        "//third-party:arrow-array",
-        "//third-party:arrow-schema",
         "//third-party:serde_json",
         "//third-party:tempfile",
         "//third-party:time",
@@ -552,12 +573,11 @@ loom_fixture_test(
         "//src/testing:seed",
         "//src/testing:flight",
         ":worker",
+        ":fixture-support",
         "//src/control-plane/core:core",
         "//src/control-plane/postgres:postgres",
         "//src/loom-config:loom-config",
         "//src/services/engine-wire:engine-wire",
-        "//third-party:arrow-array",
-        "//third-party:arrow-schema",
         "//third-party:iceberg",
         "//third-party:serde_json",
         "//third-party:sqlx",

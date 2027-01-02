@@ -7,92 +7,24 @@
 //! columns (`id`, `val`) but whose *physical* Iceberg table was created
 //! directly through the raw `iceberg::Catalog` with only `id` — so
 //! `ensure_iceberg_table`'s create-if-absent no-ops on it at flush time and
-//! `checked_arrow_schema` refuses the mismatch. `create_iceberg_table` and its
-//! `ice_field` helper are copied from
-//! `postgres/tests/stream_physical_schema_agrees.rs:39-88` rather than shared:
-//! that file's `stream_race_support` library declares no `visibility`, so it
-//! is unreachable from `//src/services/worker`, and this branch does not own
-//! `//src/control-plane/postgres/BUCK` to add one.
+//! `checked_arrow_schema` refuses the mismatch. `create_iceberg_table` (and its
+//! `ice_field` helper) is shared with
+//! `postgres/tests/stream_physical_schema_agrees.rs` via `//src/testing:seed`.
 //! loom_fixture_test (Postgres).
 
-use std::collections::HashMap;
-use std::sync::Arc;
-
-use arrow_array::{Int64Array, RecordBatch};
-use arrow_schema::{DataType, Field, Schema};
-use control_plane_core::{
-    ColumnSpec, EventType, FLUSH_JOB_KIND, FlushJob, Job, JobId, LineageEvent, RetryPolicy, RunId,
-    TableRef,
-};
+use control_plane_core::{FLUSH_JOB_KIND, FlushJob, Job, JobId, RetryPolicy, RunId, TableRef};
 use control_plane_postgres::fixture::PgFixture;
 use control_plane_postgres::iceberg_flush::flush_table;
 use control_plane_postgres::iceberg_inline::inline_append;
 use control_plane_postgres::iceberg_mirror::{ensure_table, live_table_id, next_snapshot};
-use control_plane_postgres::iceberg_sql_catalog::SqlCatalog;
 use engine_wire::client::GrpcQueueClient;
-use iceberg::spec::{NestedField, PrimitiveType, Schema as IceSchema, Type};
-use iceberg::{Catalog, NamespaceIdent, TableCreation, TableIdent};
+use fixture_support::{full_row_batch, id_spec, lin, val_spec};
+use iceberg::{Catalog, NamespaceIdent, TableIdent};
 use loom_config::WorkerTuning;
 use loom_test_flight::{EngineGuard, EngineOpts, spawn_engine_uds};
-use loom_test_seed::local_sql_catalog;
+use loom_test_seed::{create_iceberg_table, local_sql_catalog};
 use sqlx::PgPool;
 use worker::handler::handle_flush;
-
-// ---- helpers shared with `postgres/tests/stream_physical_schema_agrees.rs` ----
-
-/// One Iceberg field for `spec`, mirroring what `ice_schema`/`primitive_from` build for
-/// the three logical types this family uses (`long`/`integer`/`string`): `nullable` maps
-/// to optional-vs-required, and `integer` to Iceberg `int`.
-fn ice_field(id: i32, spec: &ColumnSpec) -> Arc<NestedField> {
-    let ty = Type::Primitive(match spec.ty.as_str() {
-        "long" => PrimitiveType::Long,
-        "integer" => PrimitiveType::Int,
-        "string" => PrimitiveType::String,
-        other => panic!("test fixture has no iceberg mapping for {other:?}"),
-    });
-    Arc::new(if spec.nullable {
-        NestedField::optional(id, &spec.name, ty)
-    } else {
-        NestedField::required(id, &spec.name, ty)
-    })
-}
-
-/// Create the Iceberg namespace + table for `table` with exactly `cols` as its physical
-/// schema — field ids sequential from 1 in `cols` order, exactly as `ice_schema` assigns
-/// them. Deliberately bypasses `ensure_iceberg_table` (which is `pub(crate)` and would
-/// pick the framing itself) and goes through the public `iceberg::Catalog`, so the test
-/// can plant a schema that disagrees with the write it then drives. The location is left
-/// unset so the catalog derives it from the warehouse, as production does.
-async fn create_iceberg_table(catalog: &SqlCatalog, table: &TableRef, cols: &[ColumnSpec]) {
-    let ns = NamespaceIdent::new(table.schema.clone());
-    if !catalog
-        .namespace_exists(&ns)
-        .await
-        .expect("namespace_exists")
-    {
-        catalog
-            .create_namespace(&ns, HashMap::new())
-            .await
-            .expect("create_namespace");
-    }
-    let fields: Vec<Arc<NestedField>> = cols
-        .iter()
-        .enumerate()
-        .map(|(i, c)| ice_field(i32::try_from(i).expect("field id") + 1, c))
-        .collect();
-    let schema = IceSchema::builder()
-        .with_fields(fields)
-        .build()
-        .expect("iceberg schema");
-    let creation = TableCreation::builder()
-        .name(table.name.clone())
-        .schema(schema)
-        .build();
-    catalog
-        .create_table(&ns, creation)
-        .await
-        .expect("create_table");
-}
 
 // ---- test-local helpers ----------------------------------------------------
 
@@ -100,48 +32,6 @@ fn widget_ref() -> TableRef {
     TableRef {
         schema: "main".into(),
         name: "widget".into(),
-    }
-}
-
-fn id_spec() -> ColumnSpec {
-    ColumnSpec {
-        name: "id".to_string(),
-        ty: "long".to_string(),
-        nullable: false,
-    }
-}
-
-fn val_spec() -> ColumnSpec {
-    ColumnSpec {
-        name: "val".to_string(),
-        ty: "long".to_string(),
-        nullable: false,
-    }
-}
-
-fn full_row_batch(id: i64, val: i64) -> RecordBatch {
-    let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Int64, false),
-        Field::new("val", DataType::Int64, false),
-    ]));
-    RecordBatch::try_new(
-        schema,
-        vec![
-            Arc::new(Int64Array::from(vec![id])),
-            Arc::new(Int64Array::from(vec![val])),
-        ],
-    )
-    .expect("full row batch")
-}
-
-fn lin() -> LineageEvent {
-    LineageEvent {
-        run_id: RunId(uuid::Uuid::new_v4()),
-        event_type: EventType::Complete,
-        event_time: time::OffsetDateTime::now_utc(),
-        inputs: vec![],
-        outputs: vec![],
-        payload: serde_json::json!({ "source": "flush-refusal-abandons-test" }),
     }
 }
 
@@ -207,7 +97,7 @@ async fn setup_divergent_table(fx: &PgFixture) -> DivergentFixture {
         &table,
         &cols,
         &full_row_batch(1, 100),
-        lin(),
+        lin("flush-refusal-abandons-test"),
         Some(1),
         None,
     )
@@ -334,7 +224,7 @@ async fn a_transient_fault_still_retries() {
         &table,
         &cols,
         &full_row_batch(1, 100),
-        lin(),
+        lin("flush-refusal-abandons-test"),
         Some(1),
         None,
     )
@@ -365,7 +255,7 @@ async fn a_transient_fault_still_retries() {
         &table,
         &cols,
         &full_row_batch(2, 200),
-        lin(),
+        lin("flush-refusal-abandons-test"),
         Some(1),
         None,
     )
