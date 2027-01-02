@@ -199,6 +199,11 @@ routed HTTP services whose brief /readyz-503 lag needs covering; adding it here
 would also delay the worker and the engine sidecars, which nothing ever routes
 to on readiness and would just lengthen every rollout for no benefit.
 
+Deliberately NOT included by templates/migrations-job.yaml: that Job runs the
+ingest image as a one-shot migrator which returns before it ever serves, so it
+has no drain to bound — same reasoning, and the same explicit-env-list
+decision, as loom.observabilityEnv's omission there.
+
 Also fails the render when delayMs + timeoutMs would not fit inside
 terminationGracePeriodSeconds — a mis-set value must be a loud render error, not
 a pod that gets SIGKILLed by the kubelet mid-drain.
