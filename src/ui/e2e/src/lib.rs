@@ -16,6 +16,7 @@ use std::time::Duration;
 use control_plane_core::{
     ADMIN_ROLE, Acl, Action, Effect, ObjectType, Ontology, PolicyTarget, RoleId, TypeName,
 };
+use control_plane_postgres::PgControlPlane;
 use control_plane_postgres::fixture::{IcebergWriter, PgFixture, SeedCol};
 use fantoccini::{Client, ClientBuilder};
 use serde_json::{Map, Value, json};
@@ -75,6 +76,55 @@ pub async fn start_backend_with_objects(fx: &'static PgFixture) -> Backend {
     boot(fx, true).await
 }
 
+/// Seed one governed object type to browse: `Customer` over `main.customer`
+/// (identity `id`; rows `(1,"CA") (2,"NY") (3,"WA")`), granted `read` to the `admin`
+/// role. Returns the writer, which owns the Iceberg warehouse the mirror catalog
+/// points at and so must outlive the running backend.
+async fn seed_customer_type(
+    fx: &'static PgFixture,
+    db: &str,
+    cp: &PgControlPlane,
+) -> IcebergWriter {
+    let pool = fx.pool_for(db).await;
+    let writer = IcebergWriter::new(pool, fx.pg_dsn(db));
+    let columns = vec![
+        ("id".to_string(), "long".to_string(), false),
+        ("region".to_string(), "string".to_string(), true),
+    ];
+    writer
+        .seed_arrays(
+            "main",
+            "customer",
+            &columns,
+            &[
+                SeedCol::Long(vec![1, 2, 3]),
+                SeedCol::Str(vec!["CA", "NY", "WA"]),
+            ],
+        )
+        .await;
+    cp.define_type(
+        ObjectType::build("Customer", ("main", "customer"))
+            .prop_req("id", "Long")
+            .prop("region", "String")
+            // Required: the paged `GET /objects/{type}?limit=` read 400s on a type
+            // with no declared identity (keyset pagination needs a key).
+            .identity("id")
+            .done(),
+    )
+    .await
+    .expect("define Customer");
+    // Object reads are deny-by-default; the admin role does not bypass ACL.
+    cp.grant(
+        &RoleId(ADMIN_ROLE.to_string()),
+        Action::Read,
+        PolicyTarget::Type(TypeName("Customer".to_string())),
+        Effect::Allow,
+    )
+    .await
+    .expect("grant read on Customer");
+    writer
+}
+
 async fn boot(fx: &'static PgFixture, seed_objects: bool) -> Backend {
     // Fresh, already-migrated database on the shared cluster.
     let (cp, db) = fx.fresh_db().await;
@@ -84,44 +134,7 @@ async fn boot(fx: &'static PgFixture, seed_objects: bool) -> Backend {
         .expect("seed admin");
 
     let seed = if seed_objects {
-        let pool = fx.pool_for(&db).await;
-        let writer = IcebergWriter::new(pool, fx.pg_dsn(&db));
-        let columns = vec![
-            ("id".to_string(), "long".to_string(), false),
-            ("region".to_string(), "string".to_string(), true),
-        ];
-        writer
-            .seed_arrays(
-                "main",
-                "customer",
-                &columns,
-                &[
-                    SeedCol::Long(vec![1, 2, 3]),
-                    SeedCol::Str(vec!["CA", "NY", "WA"]),
-                ],
-            )
-            .await;
-        cp.define_type(
-            ObjectType::build("Customer", ("main", "customer"))
-                .prop_req("id", "Long")
-                .prop("region", "String")
-                // Required: the paged `GET /objects/{type}?limit=` read 400s on a type
-                // with no declared identity (keyset pagination needs a key).
-                .identity("id")
-                .done(),
-        )
-        .await
-        .expect("define Customer");
-        // Object reads are deny-by-default; the admin role does not bypass ACL.
-        cp.grant(
-            &RoleId(ADMIN_ROLE.to_string()),
-            Action::Read,
-            PolicyTarget::Type(TypeName("Customer".to_string())),
-            Effect::Allow,
-        )
-        .await
-        .expect("grant read on Customer");
-        Some(writer)
+        Some(seed_customer_type(fx, &db, &cp).await)
     } else {
         None
     };
