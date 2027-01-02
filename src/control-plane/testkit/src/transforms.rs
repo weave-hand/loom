@@ -15,9 +15,88 @@ async fn seed_type<O: Ontology>(o: &O, name: &str, schema: &str, table: &str) {
         .unwrap();
 }
 
+/// The `Physical` src→dst Append body shared by `daily_def`'s base shape.
+fn phys_body() -> TransformBody {
+    TransformBody::Physical {
+        inputs: vec![tref("main", "src")],
+        output: tref("main", "dst"),
+        sql: "select * from src".into(),
+        output_mode: OutputMode::Append,
+    }
+}
+
+/// The base `daily` def: unscheduled, not data-triggered.
+fn daily_def() -> TransformDef {
+    TransformDef {
+        name: TransformName("daily".into()),
+        body: phys_body(),
+        schedule: None,
+        on_input_commit: false,
+    }
+}
+
+/// `daily`, redefined (upsert) with a different source/output-mode body —
+/// certifies that `define_transform` is an upsert.
+fn redefined_def() -> TransformDef {
+    TransformDef {
+        name: TransformName("daily".into()),
+        body: TransformBody::Physical {
+            inputs: vec![tref("main", "src2")],
+            output: tref("main", "dst"),
+            sql: "select * from src2".into(),
+            output_mode: OutputMode::Overwrite,
+        },
+        schedule: None,
+        on_input_commit: false,
+    }
+}
+
+/// `nightly`: scheduled on a daily cron, body mirrors `daily_def`'s (pre-upsert).
+fn nightly_def() -> TransformDef {
+    TransformDef {
+        name: TransformName("nightly".into()),
+        body: daily_def().body,
+        schedule: Some("0 3 * * *".into()),
+        on_input_commit: false,
+    }
+}
+
+/// `typed`: a valid `Typed` body (`Widget` -> `Gadget`), unscheduled.
+fn typed_def() -> TransformDef {
+    TransformDef {
+        name: TransformName("typed".into()),
+        body: TransformBody::Typed {
+            inputs: vec!["Widget".into()],
+            output: "Gadget".into(),
+            sql: "select 1".into(),
+            output_mode: OutputMode::Append,
+        },
+        schedule: None,
+        on_input_commit: false,
+    }
+}
+
 /// Contract for the transforms concern. Seeds two ontology types (`Widget`,
 /// `Gadget`) for typed-body validation; callers pass a fresh plane.
 pub async fn transforms_contract<CP>(cp: &CP)
+where
+    CP: ControlPlane + Transforms + Ontology + control_plane_core::MvWatermarks,
+{
+    def_crud_contract(cp).await;
+    schedules_contract(cp).await;
+    typed_and_cycle_contract(cp).await;
+    runs_contract(cp).await;
+    run_not_found_contract(cp).await;
+    mv_watermark_gc_contract(cp).await;
+    shared_output_guard_contract(cp).await;
+    rebind_cycle_contract(cp).await;
+}
+
+/// define/get/upsert CRUD plus the full `list_transforms` listing — seeds all
+/// three transforms (`daily`, `nightly`, `typed`) that the other
+/// transforms sub-contracts build on when run through the parent
+/// `transforms_contract` on a shared plane.
+pub async fn def_crud_contract<CP>(cp: &CP)
 where
     CP: ControlPlane + Transforms + Ontology + control_plane_core::MvWatermarks,
 {
@@ -26,31 +105,12 @@ where
     seed_type(cp, "Widget", "main", "widget").await;
     seed_type(cp, "Gadget", "main", "gadget").await;
 
-    let phys = TransformBody::Physical {
-        inputs: vec![tref("main", "src")],
-        output: tref("main", "dst"),
-        sql: "select * from src".into(),
-        output_mode: OutputMode::Append,
-    };
-    let def = TransformDef {
-        name: TransformName("daily".into()),
-        body: phys.clone(),
-        schedule: None,
-        on_input_commit: false,
-    };
+    let def = daily_def();
 
     // define + get + upsert redefine
     cp.define_transform(def.clone()).await.unwrap();
     assert_eq!(cp.get_transform(&def.name).await.unwrap(), def);
-    let redefined = TransformDef {
-        body: TransformBody::Physical {
-            inputs: vec![tref("main", "src2")],
-            output: tref("main", "dst"),
-            sql: "select * from src2".into(),
-            output_mode: OutputMode::Overwrite,
-        },
-        ..def.clone()
-    };
+    let redefined = redefined_def();
     cp.define_transform(redefined.clone()).await.unwrap();
     assert_eq!(
         cp.get_transform(&def.name).await.unwrap(),
@@ -58,7 +118,31 @@ where
         "define is an upsert"
     );
 
-    // slice-1 rejections + typed validation
+    cp.define_transform(nightly_def()).await.unwrap();
+    cp.define_transform(typed_def()).await.unwrap();
+
+    // list: name-ordered, full page
+    let page = cp.list_transforms(PageReq::default()).await.unwrap();
+    assert_eq!(
+        page.items
+            .iter()
+            .map(|d| d.name.0.as_str())
+            .collect::<Vec<_>>(),
+        vec!["daily", "nightly", "typed"]
+    );
+    assert!(page.next.is_none());
+}
+
+/// Cron scheduling lifecycle: invalid cron rejected; valid cron accepted with
+/// a derived `next_run_at` in the future; claiming is exactly-once and
+/// advances past the probe; unscheduling clears the derived state.
+pub async fn schedules_contract<CP>(cp: &CP)
+where
+    CP: ControlPlane + Transforms + Ontology + control_plane_core::MvWatermarks,
+{
+    let def = daily_def();
+    cp.define_transform(def.clone()).await.unwrap();
+
     // Schedules (slice 2): invalid cron rejected; valid cron accepted with
     // derived next_run_at in the future; unscheduling clears it.
     // NOTE: capture `before` BEFORE the define — next_cron_occurrence is
@@ -75,12 +159,7 @@ where
         ),
         "invalid cron rejected"
     );
-    let scheduled = TransformDef {
-        name: TransformName("nightly".into()),
-        body: def.body.clone(),
-        schedule: Some("0 3 * * *".into()),
-        on_input_commit: false,
-    };
+    let scheduled = nightly_def();
     cp.define_transform(scheduled.clone()).await.unwrap();
     let nra = cp
         .next_run_at(&scheduled.name)
@@ -140,6 +219,20 @@ where
     };
     cp.define_transform(unscheduled).await.unwrap();
     assert_eq!(cp.next_run_at(&scheduled.name).await.unwrap(), None);
+}
+
+/// Typed-body validation (unknown input rejected; valid input accepted) plus
+/// data-trigger cycle validation at define time: self-loops, 2-cycles (both
+/// physical and typed, the latter resolved through the ontology), and the
+/// exact `data_triggered_defs` set.
+pub async fn typed_and_cycle_contract<CP>(cp: &CP)
+where
+    CP: ControlPlane + Transforms + Ontology + control_plane_core::MvWatermarks,
+{
+    // Seed types for typed-body validation (mirror the ObjectType seeding the
+    // ontology_contract uses — same table/property shapes).
+    seed_type(cp, "Widget", "main", "widget").await;
+    seed_type(cp, "Gadget", "main", "gadget").await;
 
     let bad_typed = TransformDef {
         name: TransformName("typed".into()),
@@ -171,9 +264,6 @@ where
     cp.define_transform(good_typed.clone()).await.unwrap();
 
     // -- data triggers: define-time cycle validation (slice 3) --
-    // NOTE: named `dt_phys`/`dt_typed` (not `phys`/`typed`) to avoid
-    // shadowing the outer `phys: TransformBody` local, which is still read
-    // further below (the "frozen body" leg's `mutated` def).
 
     let dt_phys = |name: &str, input: (&str, &str), output: (&str, &str)| TransformDef {
         name: TransformName(name.to_string()),
@@ -249,25 +339,24 @@ where
     let dt = cp.data_triggered_defs().await.unwrap();
     let names: Vec<&str> = dt.iter().map(|d| d.name.0.as_str()).collect();
     assert_eq!(names, vec!["dt-a", "dt-t1"]);
+}
 
-    // Cleanup so later legs' def counts are unaffected.
-    cp.delete_transform(&TransformName("dt-a".into()))
-        .await
-        .unwrap();
-    cp.delete_transform(&TransformName("dt-t1".into()))
-        .await
-        .unwrap();
+/// Run lifecycle (submit, dequeue, frozen body, running/retry/succeeded) plus
+/// `reconcile_stranded_runs` scenarios and `list_runs` filtering — kept as one
+/// contract because the count assertions below tally the submit-run baseline
+/// together with all four reconcile-scenario runs.
+pub async fn runs_contract<CP>(cp: &CP)
+where
+    CP: ControlPlane + Transforms + Ontology + control_plane_core::MvWatermarks,
+{
+    seed_type(cp, "Widget", "main", "widget").await;
+    seed_type(cp, "Gadget", "main", "gadget").await;
 
-    // list: name-ordered, full page
-    let page = cp.list_transforms(PageReq::default()).await.unwrap();
-    assert_eq!(
-        page.items
-            .iter()
-            .map(|d| d.name.0.as_str())
-            .collect::<Vec<_>>(),
-        vec!["daily", "nightly", "typed"]
-    );
-    assert!(page.next.is_none());
+    let def = daily_def();
+    cp.define_transform(def.clone()).await.unwrap();
+    let redefined = redefined_def();
+    cp.define_transform(redefined.clone()).await.unwrap();
+    let good_typed = typed_def();
 
     // submit_run: run recorded Queued + job dequeueable
     let rid = uuid::Uuid::new_v4();
@@ -300,7 +389,7 @@ where
 
     // Frozen body: redefinition never rewrites run history.
     let mutated = TransformDef {
-        body: phys.clone(),
+        body: phys_body(),
         ..redefined.clone()
     };
     cp.define_transform(mutated).await.unwrap();
@@ -501,22 +590,6 @@ where
         "daily filter includes the original run plus the four reconcile-scenario runs"
     );
 
-    // unknown-id errors
-    let nope = uuid::Uuid::new_v4();
-    assert!(matches!(
-        cp.get_run(nope).await,
-        Err(ControlPlaneError::NotFound(_))
-    ));
-    assert!(matches!(
-        cp.mark_run_running(nope).await,
-        Err(ControlPlaneError::NotFound(_))
-    ));
-    assert!(matches!(
-        cp.finish_run(nope, RunOutcome::Failed { error: "e".into() })
-            .await,
-        Err(ControlPlaneError::NotFound(_))
-    ));
-
     // delete: idempotent; runs survive with the frozen name
     cp.delete_transform(&TransformName("daily".into()))
         .await
@@ -533,7 +606,40 @@ where
         .await
         .unwrap();
     assert_eq!(named.items.len(), 5, "runs survive definition deletion");
+}
 
+/// Unknown-run-id probes: `get_run`, `mark_run_running`, and `finish_run` all
+/// report `NotFound` for an id that was never submitted.
+pub async fn run_not_found_contract<CP>(cp: &CP)
+where
+    CP: ControlPlane + Transforms + Ontology + control_plane_core::MvWatermarks,
+{
+    // unknown-id errors
+    let nope = uuid::Uuid::new_v4();
+    assert!(matches!(
+        cp.get_run(nope).await,
+        Err(ControlPlaneError::NotFound(_))
+    ));
+    assert!(matches!(
+        cp.mark_run_running(nope).await,
+        Err(ControlPlaneError::NotFound(_))
+    ));
+    assert!(matches!(
+        cp.finish_run(nope, RunOutcome::Failed { error: "e".into() })
+            .await,
+        Err(ControlPlaneError::NotFound(_))
+    ));
+}
+
+/// road-mv-watermark-aware-gc: deleting or redefining a micro-batch def
+/// atomically releases its output's watermark rows — the documented escape
+/// hatch out of a GC floor a dead MV would otherwise hold forever — and
+/// #627: a CAS whose def is already gone is refused outright rather than
+/// resurrecting a defless watermark key.
+pub async fn mv_watermark_gc_contract<CP>(cp: &CP)
+where
+    CP: ControlPlane + Transforms + Ontology + control_plane_core::MvWatermarks,
+{
     // --- deleting an MV's registration releases its watermark rows
     // (road-mv-watermark-aware-gc): an MV's watermarks are part of its
     // registration and must go with it, atomically, when the def is deleted —
@@ -806,69 +912,15 @@ where
         cp.mv_watermarks(&gk, tid).await.expect("read").is_empty(),
         "nothing lands after refusal"
     );
-
-    // #644 — one output ↔ one micro-batch def. Kept in its own contract fn (below) so this
-    // already-large contract does not grow further; certified on both backends via this call.
-    shared_output_guard_contract(cp).await;
-
-    // --- rebind cycle: a define_type that re-points a binding into a trigger
-    // cycle among data-triggered defs is rejected (not silently allowed) ---
-    let ta = tref("main", "rc_a");
-    let tb = tref("main", "rc_b");
-    let tc = tref("main", "rc_c");
-    let mk_type = |name: &str, table: &TableRef| {
-        ObjectType::build(name, (table.schema.clone(), table.name.clone()))
-            .prop_req("id", "Long")
-            .identity("id")
-            .done()
-    };
-    cp.define_type(mk_type("RcA", &ta)).await.unwrap();
-    cp.define_type(mk_type("RcB", &tb)).await.unwrap();
-    cp.define_type(mk_type("RcC", &tc)).await.unwrap();
-
-    let typed_dt = |name: &str, input: &str, output: &str| TransformDef {
-        name: TransformName(name.into()),
-        body: TransformBody::Typed {
-            inputs: vec![input.into()],
-            output: output.into(),
-            sql: format!("select * from {input}"),
-            output_mode: OutputMode::Append,
-        },
-        schedule: None,
-        on_input_commit: true,
-    };
-    // X: RcA -> RcB, Y: RcB -> RcC — a linear chain, no cycle at define time.
-    cp.define_transform(typed_dt("rc-x", "RcA", "RcB"))
-        .await
-        .expect("define X");
-    cp.define_transform(typed_dt("rc-y", "RcB", "RcC"))
-        .await
-        .expect("define Y");
-
-    // Rebind RcC onto RcA's table: Y now outputs where X reads → X->Y->X cycle.
-    // The rebind MUST be rejected.
-    let rebind = cp.define_type(mk_type("RcC", &ta)).await;
-    assert!(
-        matches!(
-            rebind,
-            Err(control_plane_core::ControlPlaneError::Validation(_))
-        ),
-        "a rebind that creates a trigger cycle is rejected: {rebind:?}"
-    );
-    // ... and the rejected rebind left RcC's binding untouched (no partial mutation):
-    // a subsequent same-table redefine of RcC (its ORIGINAL table) is a no-op success.
-    cp.define_type(mk_type("RcC", &tc))
-        .await
-        .expect("RcC still bound to its original table");
 }
 
 /// #644 — one output ↔ one micro-batch def. An output table is materialized by AT MOST one
 /// micro-batch def; a second, differently-named def over the same output is REFUSED at define
 /// time. This invariant is what makes the unqualified `mv_key(output)` watermark deletes in
 /// `delete_transform` / `reconcile_mv_watermarks` correct — with it, deleting or redefining one
-/// def can never wipe a surviving def's cursor. Exercised by [`transforms_contract`] on both
-/// backends. Kept a separate fn so that already-large contract does not grow further.
-async fn shared_output_guard_contract<CP>(cp: &CP)
+/// def can never wipe a surviving def's cursor. Certified on both backends as one of
+/// `transforms_contract`'s sub-contracts.
+pub async fn shared_output_guard_contract<CP>(cp: &CP)
 where
     CP: Transforms + control_plane_core::MvWatermarks,
 {
@@ -986,6 +1038,64 @@ where
         ),
         "a MicroBatchJoin claiming a MicroBatch's output is refused (kind-cross)"
     );
+}
+
+/// A `define_type` that re-points a binding into a trigger cycle among
+/// data-triggered defs is rejected (not silently allowed) — and the rejected
+/// rebind leaves the type's binding untouched.
+pub async fn rebind_cycle_contract<CP>(cp: &CP)
+where
+    CP: ControlPlane + Transforms + Ontology + control_plane_core::MvWatermarks,
+{
+    // --- rebind cycle: a define_type that re-points a binding into a trigger
+    // cycle among data-triggered defs is rejected (not silently allowed) ---
+    let ta = tref("main", "rc_a");
+    let tb = tref("main", "rc_b");
+    let tc = tref("main", "rc_c");
+    let mk_type = |name: &str, table: &TableRef| {
+        ObjectType::build(name, (table.schema.clone(), table.name.clone()))
+            .prop_req("id", "Long")
+            .identity("id")
+            .done()
+    };
+    cp.define_type(mk_type("RcA", &ta)).await.unwrap();
+    cp.define_type(mk_type("RcB", &tb)).await.unwrap();
+    cp.define_type(mk_type("RcC", &tc)).await.unwrap();
+
+    let typed_dt = |name: &str, input: &str, output: &str| TransformDef {
+        name: TransformName(name.into()),
+        body: TransformBody::Typed {
+            inputs: vec![input.into()],
+            output: output.into(),
+            sql: format!("select * from {input}"),
+            output_mode: OutputMode::Append,
+        },
+        schedule: None,
+        on_input_commit: true,
+    };
+    // X: RcA -> RcB, Y: RcB -> RcC — a linear chain, no cycle at define time.
+    cp.define_transform(typed_dt("rc-x", "RcA", "RcB"))
+        .await
+        .expect("define X");
+    cp.define_transform(typed_dt("rc-y", "RcB", "RcC"))
+        .await
+        .expect("define Y");
+
+    // Rebind RcC onto RcA's table: Y now outputs where X reads → X->Y->X cycle.
+    // The rebind MUST be rejected.
+    let rebind = cp.define_type(mk_type("RcC", &ta)).await;
+    assert!(
+        matches!(
+            rebind,
+            Err(control_plane_core::ControlPlaneError::Validation(_))
+        ),
+        "a rebind that creates a trigger cycle is rejected: {rebind:?}"
+    );
+    // ... and the rejected rebind left RcC's binding untouched (no partial mutation):
+    // a subsequent same-table redefine of RcC (its ORIGINAL table) is a no-op success.
+    cp.define_type(mk_type("RcC", &tc))
+        .await
+        .expect("RcC still bound to its original table");
 }
 
 /// A `DataFile` with representative stats, copying the full 7-field literal

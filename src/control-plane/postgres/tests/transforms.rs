@@ -14,6 +14,62 @@ async fn postgres_passes_transforms_contract() {
     control_plane_testkit::transforms_contract(&cp).await;
 }
 
+#[tokio::test]
+async fn postgres_passes_transforms_def_crud_contract() {
+    let fixture = PgFixture::shared();
+    let cp = fixture.fresh_control_plane().await;
+    control_plane_testkit::transforms::def_crud_contract(&cp).await;
+}
+
+#[tokio::test]
+async fn postgres_passes_transforms_schedules_contract() {
+    let fixture = PgFixture::shared();
+    let cp = fixture.fresh_control_plane().await;
+    control_plane_testkit::transforms::schedules_contract(&cp).await;
+}
+
+#[tokio::test]
+async fn postgres_passes_transforms_typed_and_cycle_contract() {
+    let fixture = PgFixture::shared();
+    let cp = fixture.fresh_control_plane().await;
+    control_plane_testkit::transforms::typed_and_cycle_contract(&cp).await;
+}
+
+#[tokio::test]
+async fn postgres_passes_transforms_runs_contract() {
+    let fixture = PgFixture::shared();
+    let cp = fixture.fresh_control_plane().await;
+    control_plane_testkit::transforms::runs_contract(&cp).await;
+}
+
+#[tokio::test]
+async fn postgres_passes_transforms_run_not_found_contract() {
+    let fixture = PgFixture::shared();
+    let cp = fixture.fresh_control_plane().await;
+    control_plane_testkit::transforms::run_not_found_contract(&cp).await;
+}
+
+#[tokio::test]
+async fn postgres_passes_transforms_mv_watermark_gc_contract() {
+    let fixture = PgFixture::shared();
+    let cp = fixture.fresh_control_plane().await;
+    control_plane_testkit::transforms::mv_watermark_gc_contract(&cp).await;
+}
+
+#[tokio::test]
+async fn postgres_passes_transforms_shared_output_guard_contract() {
+    let fixture = PgFixture::shared();
+    let cp = fixture.fresh_control_plane().await;
+    control_plane_testkit::transforms::shared_output_guard_contract(&cp).await;
+}
+
+#[tokio::test]
+async fn postgres_passes_transforms_rebind_cycle_contract() {
+    let fixture = PgFixture::shared();
+    let cp = fixture.fresh_control_plane().await;
+    control_plane_testkit::transforms::rebind_cycle_contract(&cp).await;
+}
+
 async fn iceberg_cp(fx: &PgFixture) -> (IcebergControlPlane, tempfile::TempDir) {
     let (pg, db) = fx.fresh_db().await;
     let wh = tempfile::tempdir().expect("wh");
