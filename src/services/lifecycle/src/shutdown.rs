@@ -60,14 +60,35 @@ pub fn shutdown_timeout(vars: &HashMap<String, String>) -> Result<Duration, Conf
     Ok(Duration::from_millis(ms))
 }
 
+/// Default pre-drain delay, in milliseconds. Zero: only the deploy chart's
+/// routed HTTP services (query-api, ingest) set `LOOM_SHUTDOWN_DELAY_MS`
+/// above zero so they can keep answering requests — and an honest `/readyz`
+/// 503 — while kube-proxy and the gateway stop routing to the terminating
+/// pod. Every other binary (worker, engine, the standalone composite, an
+/// interactive `^C`) has no routing lag to wait out, so it must stay at zero.
+pub const DEFAULT_SHUTDOWN_DELAY_MS: u64 = 0;
+
+/// Read the pre-drain delay from the env snapshot (`LOOM_SHUTDOWN_DELAY_MS`,
+/// default [`DEFAULT_SHUTDOWN_DELAY_MS`]). Strict parse: a malformed value
+/// fails startup rather than silently falling back to the default — the same
+/// rule as [`shutdown_timeout`].
+pub fn shutdown_delay(vars: &HashMap<String, String>) -> Result<Duration, ConfigError> {
+    let mut ms = DEFAULT_SHUTDOWN_DELAY_MS;
+    loom_config::overlay_opt(vars, "LOOM_SHUTDOWN_DELAY_MS", &mut ms)?;
+    Ok(Duration::from_millis(ms))
+}
+
 /// The process's shutdown seam: one signal source fanned out to every serve
-/// future, plus the deadline that bounds the drain once the signal fires.
+/// future, plus the deadline that bounds the drain once the signal fires, plus
+/// an optional pre-drain delay that holds the drain off for a fixed window
+/// after the signal.
 ///
-/// Cheap to clone (a `CancellationToken` handle and a `Duration`).
+/// Cheap to clone (a `CancellationToken` handle and two `Duration`s).
 #[derive(Clone, Debug)]
 pub struct Shutdown {
     token: CancellationToken,
     bound: Duration,
+    delay: Duration,
 }
 
 impl Shutdown {
@@ -113,7 +134,25 @@ impl Shutdown {
             signal.await;
             sig.cancel();
         }));
-        Shutdown { token, bound }
+        Shutdown {
+            token,
+            bound,
+            delay: Duration::ZERO,
+        }
+    }
+
+    /// Set the pre-drain delay. Consuming builder: call it right after
+    /// [`Shutdown::install`]/[`Shutdown::driven_by`], before handing the seam
+    /// to any serve future.
+    ///
+    /// Kept separate from `install`'s/`driven_by`'s own parameters rather than
+    /// a third positional argument, so their five existing call sites need no
+    /// change — only the two HTTP services that read `LOOM_SHUTDOWN_DELAY_MS`
+    /// chain this on.
+    #[must_use]
+    pub fn with_delay(mut self, delay: Duration) -> Shutdown {
+        self.delay = delay;
+        self
     }
 
     /// The underlying token, for components that already take one (the worker's
@@ -124,6 +163,15 @@ impl Shutdown {
     }
 
     /// Resolves when shutdown is signalled. Hand one to each serve future.
+    ///
+    /// This is the **readiness** flip: it resolves at the signal itself, not
+    /// after the pre-drain delay, so `/readyz` turns unhealthy the instant
+    /// SIGTERM arrives — the earliest honest moment to tell kube-proxy and the
+    /// gateway to stop routing here. Use [`Shutdown::draining`], not this, for
+    /// the future that actually ends the serve loop: awaiting `signalled()`
+    /// in a graceful-shutdown hook would close the listener immediately and
+    /// make the delay pointless, since axum 0.7 stops accepting connections
+    /// the instant that future resolves.
     //
     // No `#[must_use]` here: `Future` itself already carries one, so adding a
     // second trips clippy::double_must_use.
@@ -132,15 +180,42 @@ impl Shutdown {
         async move { token.cancelled().await }
     }
 
-    /// Resolves `bound` after the signal fires — never before.
+    /// Resolves `delay` after the signal fires — never before.
+    ///
+    /// This is the **serve** future: wire it, not [`Shutdown::signalled`],
+    /// into a listener's graceful-shutdown hook. While it is still pending the
+    /// pod stays in rotation and keeps answering requests — including an
+    /// honest `/readyz` 503 — for the window in which kube-proxy and the
+    /// gateway may still route to a pod that is already terminating. The
+    /// delay defaults to zero ([`DEFAULT_SHUTDOWN_DELAY_MS`]), so only the
+    /// chart's two HTTP services that opt in via `with_delay` pay it; every
+    /// other caller sees `draining()` resolve exactly when `signalled()` does.
+    //
+    // No `#[must_use]` here either, for the same reason as `signalled`.
+    pub fn draining(&self) -> impl Future<Output = ()> + Send + 'static {
+        let token = self.token.clone();
+        let delay = self.delay;
+        async move {
+            token.cancelled().await;
+            tokio::time::sleep(delay).await;
+        }
+    }
+
+    /// Resolves `delay + bound` after the signal fires — never before.
+    ///
+    /// The drain bound is measured from the signal, same as always, but now
+    /// spans the pre-drain delay too: a caller that holds the listener open
+    /// for `delay` before draining must not have that wait eat into its own
+    /// drain budget, or the bound silently shrinks by `delay` for exactly the
+    /// services that opted into a delay.
     //
     // No `#[must_use]` here either, for the same reason as `signalled`.
     pub fn drain_deadline(&self) -> impl Future<Output = ()> + Send + 'static {
         let token = self.token.clone();
-        let bound = self.bound;
+        let total = self.delay + self.bound;
         async move {
             token.cancelled().await;
-            tokio::time::sleep(bound).await;
+            tokio::time::sleep(total).await;
         }
     }
 
@@ -148,6 +223,20 @@ impl Shutdown {
     #[must_use]
     pub fn bound(&self) -> Duration {
         self.bound
+    }
+
+    /// The configured pre-drain delay.
+    #[must_use]
+    pub fn delay(&self) -> Duration {
+        self.delay
+    }
+
+    /// Whether shutdown has been signalled yet. A point-in-time snapshot for
+    /// callers that need to branch synchronously (e.g. a readiness check
+    /// answering a single HTTP request) rather than await [`Shutdown::signalled`].
+    #[must_use]
+    pub fn is_signalled(&self) -> bool {
+        self.token.is_cancelled()
     }
 }
 
