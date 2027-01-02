@@ -429,7 +429,6 @@ loom_fixture_test(
     deps = [
         ":query-api",
         ":e2e-support",
-        "//src/control-plane/core:core",
         "//src/control-plane/postgres:postgres",
         "//src/services/engine-wire:engine-wire",
         "//src/services/runtime:runtime",

@@ -1,7 +1,9 @@
 //! query-api's `/readyz` has two dependencies (#694): the control-plane pool
 //! and a Flight handshake against the engine's UDS. Both up → 200; the engine
-//! gone → 503 naming `engine`; `/livez` 200 throughout, with no token, while
-//! the governed plane in the same router still 401s.
+//! gone → 503 naming `engine`; `/livez`, checked once the engine is already
+//! gone and `/readyz` has already gone 503, still reports 200 with no token
+//! (liveness must not regress just because a readiness dependency failed),
+//! while the governed plane in the same router still 401s.
 
 use std::sync::Arc;
 use std::time::Duration;
