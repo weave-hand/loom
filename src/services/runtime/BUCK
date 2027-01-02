@@ -201,7 +201,6 @@ rust_test(
         "//src/control-plane/testkit:testkit",
         "//third-party:axum",
         "//third-party:http-body-util",
-        "//third-party:time",
         "//third-party:tokio",
         "//third-party:tower",
         "//third-party:tracing",
