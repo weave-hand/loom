@@ -10,9 +10,15 @@
 //! signal, so the listener — and therefore a fresh `/readyz` probe — stays
 //! answerable through the whole window. A kubelet always dials a *new*
 //! connection for each liveness/readiness probe, never reusing one, which is
-//! exactly the case this test exercises: it is the only test in this crate
-//! that drives the server over a real socket instead of an in-process router
-//! call, because the listener-drop behaviour only exists at that layer.
+//! exactly the case this test exercises.
+//!
+//! Like `serve_shutdown.rs`, this test drives the server over a real socket
+//! instead of an in-process router call, because the listener-drop behaviour
+//! only exists at that layer. The two tests are complementary, not
+//! duplicative: `serve_shutdown.rs` proves the drain is graceful (an
+//! in-flight request survives shutdown and `serve` waits for it); this one
+//! proves readiness stays reachable *through* the pre-drain delay before the
+//! listener closes at all.
 use std::time::Duration;
 
 use axum::{Router, routing::get};
@@ -100,20 +106,24 @@ async fn readyz_answers_503_through_the_delay_then_refuses() {
         "expected /livez to stay 200 inside the pre-drain window, got: {livez_body}"
     );
 
-    // From t≈100ms, sleep the full DELAY again, landing at t≈500ms — ~100ms
+    // From t≈100ms, sleep the full DELAY again, landing at t≈500ms — ~50ms
     // past the t≈450ms window close, with ~400ms still left before `/slow`
     // answers at t≈900ms. Deliberately not sleeping to land at exactly
     // t≈450ms: axum only drops the listener when its accept `select!` next
     // polls, so a wake-up at the exact boundary is a coin flip between
-    // "already dropped" and "not yet" — landing 100ms past it removes that
-    // race while still leaving ~400ms of margin before `/slow` would
-    // otherwise resolve and confound the ordering assertion below.
+    // "already dropped" and "not yet" — landing 50ms past it removes that
+    // race (a timer-wheel deadline separation, serviced in order, not a
+    // margin that contention could erode) while still leaving ~400ms before
+    // `/slow` would otherwise resolve and confound the ordering assertion
+    // below.
     sleep(DELAY).await;
 
     let refused = tokio::net::TcpStream::connect(addr).await;
-    assert!(
-        refused.is_err(),
-        "expected a fresh connection to be refused once the pre-drain window closed"
+    assert_eq!(
+        refused.as_ref().err().map(std::io::Error::kind),
+        Some(std::io::ErrorKind::ConnectionRefused),
+        "expected a fresh connection to be refused (ConnectionRefused) once the \
+         pre-drain window closed, got: {refused:?}"
     );
 
     // Still well inside `/slow`'s 900ms sleep (we're at t≈500ms): if `serve`
