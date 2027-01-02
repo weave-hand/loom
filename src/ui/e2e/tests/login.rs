@@ -8,7 +8,7 @@
 //! (resource-light, per the shared-cluster/fresh-db model).
 
 use fantoccini::Locator;
-use loom_ui_e2e::{ADMIN_PASS, ADMIN_USER, start_backend, start_browser};
+use loom_ui_e2e::{ADMIN_PASS, ADMIN_USER, assert_unknown_path_404, start_backend, start_browser};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn login_flow() {
@@ -101,23 +101,8 @@ async fn login_flow() {
     );
 
     // 4. A path the router does not serve is an honest 404 even with the UI
-    //    bundle mounted (#710) — the SPA fallback used to answer 200+index.html
-    //    here, which made any route regression (notably the un-gated /livez and
-    //    /readyz probes) pass vacuously.
-    let res = reqwest::Client::new()
-        .get(format!("{}/objects/nope/extra", backend.base_url))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(
-        res.status(),
-        reqwest::StatusCode::NOT_FOUND,
-        "unknown path must 404 with LOOM_UI_DIR set"
-    );
-    assert!(
-        res.text().await.unwrap().is_empty(),
-        "the 404 must not carry the UI bundle"
-    );
+    //    bundle mounted (#710).
+    assert_unknown_path_404(&backend.base_url).await;
 
     c.clone().close().await.unwrap();
 }

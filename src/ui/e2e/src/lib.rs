@@ -446,3 +446,24 @@ pub async fn sign_in(client: &Client, base_url: &str) {
         .await
         .expect("shell nav after sign-in");
 }
+
+/// Assert that a path the router does not serve answers an honest, body-less 404
+/// even with the UI bundle mounted (`LOOM_UI_DIR`). query-api used to install an SPA
+/// fallback answering 200 + `index.html` for ANY unknown path (#710), which made route
+/// regressions — notably the un-gated `/livez` and `/readyz` probes — pass vacuously.
+pub async fn assert_unknown_path_404(base_url: &str) {
+    let res = reqwest::Client::new()
+        .get(format!("{base_url}/objects/nope/extra"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        res.status(),
+        reqwest::StatusCode::NOT_FOUND,
+        "unknown path must 404 with LOOM_UI_DIR set"
+    );
+    assert!(
+        res.text().await.unwrap().is_empty(),
+        "the 404 must not carry the UI bundle"
+    );
+}

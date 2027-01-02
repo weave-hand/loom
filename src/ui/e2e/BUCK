@@ -31,6 +31,7 @@ rust_library(
     deps = [
         "//third-party:axum",
         "//third-party:fantoccini",
+        "//third-party:reqwest",
         "//third-party:serde_json",
         "//third-party:tempfile",
         "//third-party:tokio",
@@ -60,7 +61,6 @@ loom_fixture_test(
     deps = [
         ":e2e-support",
         "//third-party:fantoccini",
-        "//third-party:reqwest",
         "//third-party:tokio",
         "//src/control-plane/postgres:postgres",
     ],
