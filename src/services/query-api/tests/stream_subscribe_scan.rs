@@ -27,15 +27,19 @@ use engine_serving::feed::changelog_feed_scan;
 use query_api::action::{ActionDeps, run_action};
 use serde_json::json;
 
-fn keys(evs: &[ChangeEvent]) -> Vec<(i32, i64, String)> {
+/// `(bucket, offset, change_kind)` per event — the feed-shape key the assertions
+/// in this suite compare on. `pub(crate)` because `bulk_cdc_changelog_feed` makes
+/// the same comparison and must not re-copy it.
+pub(crate) fn keys(evs: &[ChangeEvent]) -> Vec<(i32, i64, String)> {
     evs.iter()
         .map(|e| (e.bucket, e.offset, e.change_kind.clone()))
         .collect()
 }
 
 /// Per-bucket offsets are gapless from the given start positions, and the whole
-/// sequence is sorted by (bucket, offset).
-fn assert_ordered_gapless(evs: &[ChangeEvent], start: &BTreeMap<i32, i64>) {
+/// sequence is sorted by (bucket, offset). `pub(crate)` for the same reason as
+/// [`keys`] — `bulk_cdc_changelog_feed` asserts the identical property.
+pub(crate) fn assert_ordered_gapless(evs: &[ChangeEvent], start: &BTreeMap<i32, i64>) {
     let k = keys(evs);
     let mut sorted = k.clone();
     sorted.sort();

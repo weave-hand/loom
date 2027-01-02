@@ -17,16 +17,12 @@ use std::sync::Arc;
 
 use arrow_array::{Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
-use control_plane_core::{ColumnSpec, MergeEngine, TableRef};
+use control_plane_core::ColumnSpec;
 use control_plane_postgres::fixture::PgFixture;
 use control_plane_postgres::iceberg_inline::{
     current_inline_version, inline_table_name, write_inline_delta,
 };
-use control_plane_postgres::iceberg_landing::{CdcDecl, InlineLimits, land_cdc};
-use control_plane_postgres::iceberg_mirror::live_table_id;
-use control_plane_postgres::iceberg_sql_catalog::SqlCatalog;
-use end_cap_seed::{batch, columns, id_only_batch, lineage, tref};
-use loom_test_seed::local_sql_catalog;
+use end_cap_seed::{ParquetCdc, columns, id_only_batch, lineage, seed_parquet_cdc};
 use sqlx::AssertSqlSafe;
 
 /// The one-cell `(id)` spec a typed DELETE lowers to.
@@ -54,67 +50,6 @@ fn row(id: i64, label: &str) -> RecordBatch {
     .expect("row batch")
 }
 
-/// A CDC `main.widget` declared by a land that is forced STRAIGHT TO PARQUET
-/// (`inline_byte_limit: 0`), so its mirror carries framing and it has no inline storage.
-async fn seed_parquet_cdc(fx: &PgFixture, db: &str, wh: &str) -> (sqlx::PgPool, TableRef, i64) {
-    let pool = fx.pool_for(db).await;
-    let catalog: SqlCatalog = local_sql_catalog(fx.pg_dsn(db), wh).await;
-    let table = tref("main", "widget");
-    let (schema, batches) = batch(2); // ids 0..2, labels row-0/row-1
-    land_cdc(
-        &pool,
-        &catalog,
-        &table,
-        &columns(),
-        schema,
-        batches,
-        InlineLimits {
-            // 0 => every write is over the limit, so the land takes the direct-write
-            // Parquet stream path and NEVER provisions `inline_<tid>`.
-            inline_byte_limit: 0,
-            flush_byte_threshold: i64::MAX,
-        },
-        lineage(&table),
-        None,
-        Some(CdcDecl {
-            buckets: 1,
-            bucket_key: "id".into(),
-            merge_engine: MergeEngine::LastRow,
-        }),
-        &[],
-    )
-    .await
-    .expect("land cdc to parquet");
-
-    let mut conn = pool.acquire().await.expect("conn");
-    let tid = live_table_id(&mut conn, &table.schema, &table.name)
-        .await
-        .expect("tid")
-        .expect("live tid");
-    // The premise: framing IS in the mirror, and inline storage is NOT provisioned.
-    let framing: i64 = sqlx::query_scalar(
-        "select count(*) from iceberg_mirror.column where table_id = $1 \
-         and end_snapshot is null \
-         and column_name in ('loom_change_kind', 'loom_bucket', 'loom_offset')",
-    )
-    .bind(tid)
-    .fetch_one(&mut *conn)
-    .await
-    .expect("count framing columns");
-    assert_eq!(framing, 3, "a parquet-landed CDC table must carry framing");
-    let inline: Option<String> = sqlx::query_scalar("select to_regclass($1)::text")
-        .bind(inline_table_name(tid))
-        .fetch_one(&mut *conn)
-        .await
-        .expect("to_regclass");
-    assert!(
-        inline.is_none(),
-        "the parquet land must NOT have provisioned inline storage"
-    );
-    drop(conn);
-    (pool, table, tid)
-}
-
 /// Rows of `inline_<tid>` with the given change kind, and whether they are framed.
 async fn kind_rows(pool: &sqlx::PgPool, tid: i64, kind: &str) -> Vec<(bool, bool)> {
     sqlx::query_as(AssertSqlSafe(format!(
@@ -134,7 +69,10 @@ async fn typed_delete_on_a_parquet_landed_cdc_table_succeeds() {
     let fx = PgFixture::shared();
     let (_cp, db) = fx.fresh_db().await;
     let wh = tempfile::tempdir().expect("warehouse");
-    let (pool, table, tid) = seed_parquet_cdc(fx, &db, &wh.path().display().to_string()).await;
+    // 2 rows (ids 0..2, labels row-0/row-1), 1 bucket.
+    let ParquetCdc {
+        pool, table, tid, ..
+    } = seed_parquet_cdc(fx, &db, &wh.path().display().to_string(), 2, 1).await;
 
     let v = current_inline_version(&pool, &table, &id_specs(), "id", &id_only_batch(1))
         .await
@@ -166,7 +104,10 @@ async fn typed_update_on_a_parquet_landed_cdc_table_succeeds() {
     let fx = PgFixture::shared();
     let (_cp, db) = fx.fresh_db().await;
     let wh = tempfile::tempdir().expect("warehouse");
-    let (pool, table, tid) = seed_parquet_cdc(fx, &db, &wh.path().display().to_string()).await;
+    // 2 rows (ids 0..2, labels row-0/row-1), 1 bucket.
+    let ParquetCdc {
+        pool, table, tid, ..
+    } = seed_parquet_cdc(fx, &db, &wh.path().display().to_string(), 2, 1).await;
 
     let v = current_inline_version(&pool, &table, &id_specs(), "id", &id_only_batch(1))
         .await

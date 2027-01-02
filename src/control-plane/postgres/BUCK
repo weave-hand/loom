@@ -1765,10 +1765,12 @@ loom_fixture_test(
     deps = [
         ":postgres",
         "//src/control-plane/core:core",
+        "//src/testing:seed",
         "//third-party:arrow-array",
         "//third-party:arrow-schema",
         "//third-party:serde_json",
         "//third-party:sqlx",
+        "//third-party:tempfile",
         "//third-party:time",
         "//third-party:tokio",
         "//third-party:uuid",
@@ -1823,6 +1825,7 @@ loom_fixture_test(
     deps = [
         "//src/testing:seed",
         ":end-cap-seed",
+        ":stream-race-support",
         ":postgres",
         "//src/control-plane/core:core",
         "//third-party:arrow-array",

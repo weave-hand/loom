@@ -890,11 +890,18 @@ pub(crate) async fn pg_notify_changelog<'e, E: sqlx::PgExecutor<'e>>(
     Ok(())
 }
 
-/// Block until a stream inline write commits against `table`, or `timeout` elapses —
+/// Block until a stream write commits against `table`, or `timeout` elapses —
 /// whichever first (the poll-fallback bound for a missed notify). Never errors on
 /// timeout. Mirrors the queue's `await_jobs` waiter (`queue.rs:152`). Note the
 /// listen-after-scan race: an event committed between the caller's empty scan and
 /// this LISTEN is missed and picked up on the next poll — bounded by `timeout`.
+///
+/// Woken by EITHER landing tier: the inline writes
+/// (`iceberg_inline::{inline_append_decl, write_inline_delta}`) and, since #731, the
+/// bulk direct-to-Parquet land (`iceberg_landing::stage_stream_appends`). It was
+/// inline-only before that, which is why a bulk land used to be caught only by the
+/// poll fallback — see `#fut-stream-bulk-append-notify` in
+/// `docs/system-capabilities/stream.md`.
 pub async fn await_changelog(
     pool: &sqlx::PgPool,
     table: &TableRef,

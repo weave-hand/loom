@@ -33,13 +33,16 @@ use std::sync::Arc;
 use arrow_array::{Int32Array, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use control_plane_core::{
-    Catalog as _, ColumnSpec, ControlPlaneError, LineageEvent, PageReq, SnapshotId, TableRef,
+    Catalog as _, ColumnSpec, ControlPlaneError, LineageEvent, MergeEngine, PageReq, SnapshotId,
+    StreamTables as _, TableRef,
 };
 use control_plane_postgres::PgControlPlane;
 use control_plane_postgres::fixture::PgFixture;
 use control_plane_postgres::iceberg_catalog::IcebergCatalog;
-use control_plane_postgres::iceberg_landing::{InlineLimits, land};
-use control_plane_postgres::iceberg_mirror::next_snapshot;
+use control_plane_postgres::iceberg_landing::{InlineLimits, changelog_table_ref, land};
+use control_plane_postgres::iceberg_mirror::{
+    ProjectedColumn, ensure_table, next_snapshot, project_columns,
+};
 use control_plane_postgres::iceberg_sql_catalog::SqlCatalog;
 use iceberg::table::Table;
 use iceberg::{Catalog, NamespaceIdent, TableIdent};
@@ -398,6 +401,70 @@ pub async fn committed_declaration(
         .execute(&mut **tx)
         .await
         .expect("declaration creates the stream registry row");
+    tid
+}
+
+/// Re-create the #703 POISONED deployment state for `table` and then declare it CDC
+/// RAW, returning the base table's mirror `table_id`.
+///
+/// Arranges, in ONE committed transaction: live `iceberg_mirror.table` rows for both
+/// `table` and its computed `<table>__changelog` sibling, created at the SAME snapshot
+/// `at0`, plus a bare UNFRAMED `[id]` projection on the changelog's own
+/// `iceberg_mirror.column` rows — the poison. Then, and only then, it declares CDC via
+/// `declare_cdc` + `set_changelog_table_id`.
+///
+/// Two orderings are load-bearing, and getting either wrong makes a test built on this
+/// pass while proving nothing:
+///
+///   * the poisoned column is projected at `at0`, the same snapshot both mirror rows
+///     are created at, so it is live at whatever snapshot the guard reads as the
+///     changelog's current one. A column planted at a later snapshot would be
+///     invisible to the guard, and the test would go green without the guard doing
+///     anything.
+///   * the declaration is made RAW and AFTER the poison, bypassing every write-path
+///     guard — the doors `pg_refuse_changelog_adoption` (inside `pg_first_declare`)
+///     closed mean a real `cdc: Some(..)` declaration can no longer reach this state,
+///     so a caller must then drive its write with `StreamDecl::None` and let the
+///     committed registry answer.
+///
+/// `bucket_key` is `id` and the merge engine `MergeEngine::LastRow`; `buckets` is the
+/// caller's, since the declared bucket count differs across this family.
+pub async fn poisoned_changelog_declare(
+    pool: &PgPool,
+    cp: &PgControlPlane,
+    table: &TableRef,
+    buckets: i32,
+) -> i64 {
+    let clog = changelog_table_ref(table);
+    let mut tx = pool.begin().await.expect("begin");
+    let at0 = next_snapshot(&mut tx, None).await.expect("next_snapshot");
+    let tid = ensure_table(&mut tx, &table.schema, &table.name, at0)
+        .await
+        .expect("ensure_table base");
+    let clog_tid = ensure_table(&mut tx, &clog.schema, &clog.name, at0)
+        .await
+        .expect("ensure_table changelog");
+    project_columns(
+        &mut tx,
+        clog_tid,
+        at0,
+        &[ProjectedColumn {
+            order: 0,
+            name: "id".into(),
+            iceberg_type: "long".into(),
+            nullable: false,
+        }],
+    )
+    .await
+    .expect("project_columns: poison the changelog mirror");
+    tx.commit().await.expect("commit");
+
+    cp.declare_cdc(tid, buckets, "id", MergeEngine::LastRow)
+        .await
+        .expect("declare_cdc");
+    cp.set_changelog_table_id(tid, clog_tid)
+        .await
+        .expect("set_changelog_table_id");
     tid
 }
 

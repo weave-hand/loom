@@ -32,11 +32,11 @@ use control_plane_postgres::iceberg_catalog::IcebergCatalog;
 use control_plane_postgres::iceberg_inline::{
     current_inline_version, inline_append, inline_table_name, write_inline_delta,
 };
-use control_plane_postgres::iceberg_landing::{InlineLimits, land};
+use control_plane_postgres::iceberg_landing::{CdcDecl, InlineLimits, land, land_cdc};
 use control_plane_postgres::iceberg_mirror::{ensure_table, live_table_id, next_snapshot};
 use control_plane_postgres::iceberg_sql_catalog::SqlCatalog;
 use control_plane_postgres::mv_floor::mv_floor;
-use loom_test_seed::local_sql_catalog;
+use loom_test_seed::{cold_limits, local_sql_catalog};
 use sqlx::AssertSqlSafe;
 use time::OffsetDateTime;
 
@@ -431,6 +431,91 @@ pub async fn seed_floored_cdc(fx: &PgFixture, cp: &PgControlPlane, db: &str) -> 
         table,
         tid,
         _wh: wh,
+    }
+}
+
+/// A CDC `main.widget` whose FIRST land went straight to Parquet, plus the handles
+/// that land produced — see [`seed_parquet_cdc`].
+pub struct ParquetCdc {
+    pub pool: sqlx::PgPool,
+    pub catalog: SqlCatalog,
+    pub table: TableRef,
+    pub tid: i64,
+}
+
+/// Seed a CDC `main.widget` with a FIRST land forced straight to Parquet: `buckets`
+/// buckets keyed on `id` with `MergeEngine::LastRow`, a `(id, label)` body of ids
+/// `0..rows` ([`batch`]/[`columns`]), and `cold_limits()` (`inline_byte_limit: 0`, so
+/// every write is over the limit and the land takes the direct-write Parquet stream
+/// path, which NEVER provisions `inline_<tid>`).
+///
+/// Asserts that land's premise before returning, because every test built on this
+/// shape is meaningless without it: the three framing columns
+/// (`loom_change_kind`/`loom_bucket`/`loom_offset`) ARE live in the base table's
+/// `iceberg_mirror.column` set, and the physical `inline_<tid>` relation does NOT
+/// exist.
+pub async fn seed_parquet_cdc(
+    fx: &PgFixture,
+    db: &str,
+    wh: &str,
+    rows: i64,
+    buckets: i32,
+) -> ParquetCdc {
+    let pool = fx.pool_for(db).await;
+    let catalog: SqlCatalog = local_sql_catalog(fx.pg_dsn(db), wh).await;
+    let table = tref("main", "widget");
+    let (schema, batches) = batch(rows);
+    land_cdc(
+        &pool,
+        &catalog,
+        &table,
+        &columns(),
+        schema,
+        batches,
+        cold_limits(),
+        lineage(&table),
+        None,
+        Some(CdcDecl {
+            buckets,
+            bucket_key: "id".into(),
+            merge_engine: MergeEngine::LastRow,
+        }),
+        &[],
+    )
+    .await
+    .expect("land cdc to parquet");
+
+    let mut conn = pool.acquire().await.expect("conn");
+    let tid = live_table_id(&mut conn, &table.schema, &table.name)
+        .await
+        .expect("tid")
+        .expect("live tid");
+    let framing: i64 = sqlx::query_scalar(
+        "select count(*) from iceberg_mirror.column where table_id = $1 \
+         and end_snapshot is null \
+         and column_name in ('loom_change_kind', 'loom_bucket', 'loom_offset')",
+    )
+    .bind(tid)
+    .fetch_one(&mut *conn)
+    .await
+    .expect("count framing columns");
+    assert_eq!(framing, 3, "a parquet-landed CDC table must carry framing");
+    let inline: Option<String> = sqlx::query_scalar("select to_regclass($1)::text")
+        .bind(inline_table_name(tid))
+        .fetch_one(&mut *conn)
+        .await
+        .expect("to_regclass");
+    assert!(
+        inline.is_none(),
+        "the parquet land must NOT have provisioned inline storage"
+    );
+    drop(conn);
+
+    ParquetCdc {
+        pool,
+        catalog,
+        table,
+        tid,
     }
 }
 

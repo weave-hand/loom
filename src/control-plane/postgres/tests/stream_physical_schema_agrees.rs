@@ -24,13 +24,13 @@ use control_plane_postgres::iceberg_inline::{inline_append, write_inline_delta};
 use control_plane_postgres::iceberg_landing::{
     CdcDecl, InlineLimits, changelog_table_ref, framing_column_specs, land, land_cdc,
 };
-use control_plane_postgres::iceberg_mirror::{
-    ProjectedColumn, ensure_table, next_snapshot, project_columns,
-};
+use control_plane_postgres::iceberg_mirror::{ensure_table, next_snapshot};
 use control_plane_postgres::iceberg_sql_catalog::SqlCatalog;
 use loom_test_seed::create_iceberg_table;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-use stream_race_support::{body, columns, harness, iceberg_field_names, lineage, never_inline};
+use stream_race_support::{
+    body, columns, harness, iceberg_field_names, lineage, never_inline, poisoned_changelog_declare,
+};
 
 fn table_ref() -> TableRef {
     TableRef {
@@ -694,41 +694,11 @@ async fn a_cdc_flush_with_an_unframed_changelog_mirror_is_refused_by_name() {
     let table = table_ref();
     let clog = changelog_table_ref(&table);
 
-    // Raw route: ensure_table both the base and the changelog's mirror rows in one tx, at
-    // the same snapshot, then commit before anything else happens.
-    let mut tx = pool.begin().await.expect("begin");
-    let at0 = next_snapshot(&mut tx, None).await.expect("next_snapshot");
-    let tid = ensure_table(&mut tx, &table.schema, &table.name, at0)
-        .await
-        .expect("ensure_table base");
-    let clog_tid = ensure_table(&mut tx, &clog.schema, &clog.name, at0)
-        .await
-        .expect("ensure_table changelog");
-
-    // Poison the changelog's mirror: ONE unframed column, planted at `at0` — before the
-    // base's inline rows exist, so it is live at whatever snapshot the flush reads as
-    // `current`.
-    project_columns(
-        &mut tx,
-        clog_tid,
-        at0,
-        &[ProjectedColumn {
-            order: 0,
-            name: "id".into(),
-            iceberg_type: "long".into(),
-            nullable: false,
-        }],
-    )
-    .await
-    .expect("project_columns: poison the changelog mirror");
-    tx.commit().await.expect("commit");
-
-    cp.declare_cdc(tid, 2, "id", MergeEngine::LastRow)
-        .await
-        .expect("declare_cdc");
-    cp.set_changelog_table_id(tid, clog_tid)
-        .await
-        .expect("set_changelog_table_id");
+    // Raw route: both mirror rows at one snapshot, the unframed `[id]` poison on the
+    // changelog's, and only then the CDC declaration — all of it committed before the
+    // base's inline rows exist, so the poison is live at whatever snapshot the flush
+    // reads as `current`. See `poisoned_changelog_declare` for why each ordering matters.
+    poisoned_changelog_declare(&pool, &cp, &table, 2).await;
 
     // Seed base inline rows AFTER the poison is committed, then flush.
     let (_schema, batches) = body(3);
