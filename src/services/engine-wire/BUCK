@@ -187,6 +187,19 @@ rust_test(
 )
 
 rust_test(
+    name = "maintenance-status",
+    crate = "maintenance_status",
+    srcs = ["tests/maintenance_status.rs"],
+    crate_root = "tests/maintenance_status.rs",
+    edition = "2024",
+    deps = [
+        ":engine-wire",
+        "//src/control-plane/core:core",
+        "//third-party:tonic",
+    ],
+)
+
+rust_test(
     name = "governed-sql-status",
     crate = "governed_sql_status",
     srcs = ["tests/governed_sql_status.rs"],

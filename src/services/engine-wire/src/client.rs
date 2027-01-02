@@ -20,20 +20,47 @@ pub(crate) fn be<E: std::fmt::Display>(e: E) -> ControlPlaneError {
     ControlPlaneError::Backend(e.to_string().into())
 }
 
-/// Map a tonic [`tonic::Status`] from an `EngineControl` governance RPC back to a
-/// [`ControlPlaneError`], inverting the engine-side `status` mapping so the error
-/// *kind* (notably `NotFound`) survives the wire round-trip.
-#[must_use]
-pub fn cp_status(s: tonic::Status) -> ControlPlaneError {
+/// Shared class-preserving mapping from a tonic [`tonic::Status`] to a
+/// [`ControlPlaneError`]: `NotFound`/`Aborted`/`InvalidArgument` carry
+/// `s.message()` verbatim into `NotFound`/`Conflict`/`Validation`; every other
+/// code falls through to an opaque `Backend` tagged with `plane` so the two
+/// call sites ([`cp_status`]'s governance plane and [`maintenance_status`]'s
+/// maintenance plane) cannot drift apart on the three classes they share while
+/// still logging which plane produced an unclassified fault.
+fn classed_status(s: &tonic::Status, plane: &str) -> ControlPlaneError {
     use tonic::Code;
     match s.code() {
         Code::NotFound => ControlPlaneError::NotFound(s.message().to_string()),
         Code::Aborted => ControlPlaneError::Conflict(s.message().to_string()),
         Code::InvalidArgument => ControlPlaneError::Validation(s.message().to_string()),
         other => ControlPlaneError::Backend(
-            format!("engine governance RPC failed ({other:?}): {}", s.message()).into(),
+            format!("{plane} failed ({other:?}): {}", s.message()).into(),
         ),
     }
+}
+
+/// Map a tonic [`tonic::Status`] from an `EngineControl` governance RPC back to a
+/// [`ControlPlaneError`], inverting the engine-side `status` mapping so the error
+/// *kind* (notably `NotFound`) survives the wire round-trip.
+#[must_use]
+pub fn cp_status(s: tonic::Status) -> ControlPlaneError {
+    classed_status(&s, "engine governance RPC")
+}
+
+/// Map a tonic [`tonic::Status`] from one of the five queue-driven `EngineControl`
+/// maintenance RPCs (`flush_table`, `gc_table`, `sweep_orphans`,
+/// `build_vector_index`, `consolidate_stream`) back to a [`ControlPlaneError`],
+/// carrying the same three classes [`cp_status`] does. The worker's
+/// `run_wire_job` keys its retry-vs-abandon decision off that class — a
+/// deterministic refusal (e.g. `physical schema disagrees:`, `InvalidArgument`)
+/// must land as `Validation` so the job is abandoned instead of retried forever
+/// (#704). This is a sibling of [`cp_status`] rather than a reuse of it because
+/// these RPCs are not governance reads: reusing `cp_status` verbatim would tag
+/// every unclassified fault on this plane with the `"engine governance RPC"`
+/// wording, which is a lie here and would mislead anyone reading the error.
+#[must_use]
+pub fn maintenance_status(s: tonic::Status) -> ControlPlaneError {
+    classed_status(&s, "engine RPC")
 }
 
 /// Map a tonic [`tonic::Status`] from a data-plane write RPC (`write_delta`) back
@@ -236,14 +263,17 @@ impl GrpcQueueClient {
     }
 
     /// Flush a table by schema + name; returns the new snapshot id (or `None` if
-    /// there were no live inline rows to flush).
+    /// there were no live inline rows to flush). Preserves the RPC's error class
+    /// (`Validation`/`NotFound`/`Conflict`) via [`maintenance_status`], since a
+    /// flush-time schema mismatch is a deterministic refusal, not a transport
+    /// fault (#704).
     pub async fn flush_table(&self, schema: String, name: String) -> Result<Option<i64>> {
         let resp = self
             .inner
             .clone()
             .flush_table(pb::FlushTableRequest { schema, name })
             .await
-            .map_err(be)?
+            .map_err(maintenance_status)?
             .into_inner();
         Ok(resp.snapshot_id)
     }
@@ -322,14 +352,16 @@ impl GrpcQueueClient {
         Ok(())
     }
 
-    /// GC a table by schema + name; returns the reclaim + hold counts.
+    /// GC a table by schema + name; returns the reclaim + hold counts. Preserves
+    /// the RPC's error class via [`maintenance_status`] so a deterministic
+    /// refusal does not retry forever (#704).
     pub async fn gc_table(&self, schema: String, name: String) -> Result<GcCounts> {
         let resp = self
             .inner
             .clone()
             .gc_table(pb::GcTableRequest { schema, name })
             .await
-            .map_err(be)?
+            .map_err(maintenance_status)?
             .into_inner();
         Ok(GcCounts {
             data_file_rows: resp.data_file_rows,
@@ -341,14 +373,16 @@ impl GrpcQueueClient {
 
     /// Sweep orphaned warehouse objects (no mirror row references them and older
     /// than the engine's grace window). Returns
-    /// `(objects_deleted, bytes_deleted, candidates_skipped_grace)`.
+    /// `(objects_deleted, bytes_deleted, candidates_skipped_grace)`. Preserves the
+    /// RPC's error class via [`maintenance_status`] so a deterministic refusal
+    /// does not retry forever (#704).
     pub async fn sweep_orphans(&self) -> Result<(u64, u64, u64)> {
         let resp = self
             .inner
             .clone()
             .sweep_orphans(pb::SweepOrphansRequest {})
             .await
-            .map_err(be)?
+            .map_err(maintenance_status)?
             .into_inner();
         Ok((
             resp.objects_deleted,
@@ -389,6 +423,9 @@ impl GrpcQueueClient {
 
     /// Build (or rebuild) the named vector index declared for `(schema, name)`.
     /// Kind/metric/params are resolved engine-side from the ontology declaration.
+    /// Preserves the RPC's error class via [`maintenance_status`] — e.g. an
+    /// unknown index name surfaces as `NotFound`, not an opaque backend fault
+    /// (#704).
     pub async fn build_vector_index(
         &self,
         schema: String,
@@ -404,7 +441,7 @@ impl GrpcQueueClient {
                 index_name,
             })
             .await
-            .map_err(be)?
+            .map_err(maintenance_status)?
             .into_inner();
         Ok((resp.covered_snapshot, resp.puffin_path, resp.row_count))
     }
@@ -592,13 +629,15 @@ impl GrpcQueueClient {
     /// Fold a `kind='cdc'` table's base by LastRow-per-identity (the engine-side
     /// `consolidate_stream` op) and clear its inline-shadow flag. Returns the new
     /// base snapshot id, or `0` if the table is not a declared CDC table (a no-op).
+    /// Preserves the RPC's error class via [`maintenance_status`] so a
+    /// deterministic refusal does not retry forever (#704).
     pub async fn consolidate_stream(&self, schema: String, name: String) -> Result<i64> {
         let resp = self
             .inner
             .clone()
             .consolidate_stream(pb::ConsolidateStreamRequest { schema, name })
             .await
-            .map_err(be)?
+            .map_err(maintenance_status)?
             .into_inner();
         Ok(resp.snapshot_id)
     }
