@@ -505,8 +505,8 @@ fn bucket_for_row(
 }
 
 /// Compute each row's target bucket (and the per-bucket row counts) up front,
-/// before any offset is reserved. Pure — no database, no async — so it is the
-/// seam hoisted out of [`assign_row_framing_with_meta`]'s CAS retry loop: a
+/// before any offset is reserved. Pure — no database, no async — so it is cheap
+/// and safe to re-run on each `land_parquet_stream` retry attempt's CAS loop: a
 /// retried attempt recomputes nothing here wrong, it just redoes the (cheap)
 /// arithmetic. Also what makes the bucket math testable without a Postgres
 /// fixture.

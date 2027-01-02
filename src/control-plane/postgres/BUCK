@@ -1251,7 +1251,6 @@ loom_fixture_test(
     srcs = ["tests/stream_cdc_bucket_parquet.rs"],
     crate_root = "tests/stream_cdc_bucket_parquet.rs",
     deps = [
-        "//src/testing:seed",
         ":postgres",
         ":stream-race-support",
         "//src/control-plane/core:core",
@@ -1259,7 +1258,6 @@ loom_fixture_test(
         "//third-party:arrow-schema",
         "//third-party:serde_json",
         "//third-party:sqlx",
-        "//third-party:tempfile",
         "//third-party:time",
         "//third-party:tokio",
         "//third-party:uuid",

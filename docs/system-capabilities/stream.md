@@ -304,17 +304,19 @@ prefix) already excludes them from every logical-schema derivation site
 reporting): ordinary reads never see them.
 
 Bucket assignment differs by flavor, computed once per batch by the shared
-`iceberg_inline::assign_row_framing` primitive that **both** landing tiers
-call — the inline tier (`inline_append`) and the bulk direct-write Parquet
-tier (`iceberg_landing::land`/`land_cdc`) assign identical buckets from the
-same code path, so the two tiers cannot drift apart again:
+`assign_row_framing` / `assign_row_framing_with_meta` primitive, whose per-row
+bucket math is the single `bucket_for_row` both tiers reach — the inline tier
+(`inline_append`) and the bulk direct-write Parquet tier
+(`iceberg_landing::land`/`land_cdc`) assign identical buckets from the same
+code path, so the two tiers cannot drift apart again:
 
 - **Log tables:** `bucket = row_index % bucket_count` — a within-batch
   round-robin with no cross-batch balancing cursor (a documented v1
   simplification, `#fut-stream-partitioning`).
-- **CDC tables:** `bucket = stable_hash(identity_cell) % bucket_count`,
-  reusing the same deterministic hash family as the inline CAS's
-  `advisory_key_for_id`. Every event for one identity — its `+I`, each
+- **CDC tables:** `bucket = stable_hash(identity_cell) % bucket_count`
+  (the hash is only stable within a toolchain pin — see #717), reusing the
+  same deterministic hash family as the inline CAS's `advisory_key_for_id`.
+  Every event for one identity — its `+I`, each
   `(−U,+U)` pair, its eventual `−D` — lands in the **same bucket**, so a
   key's whole change history stays ordered together and LastRow compaction
   can fold per identity correctly. The invariant holds on **both** landing
@@ -445,7 +447,7 @@ does, via `reset_inline_trigger` (the one other caller is
 shadow-bearing non-CDC identity table — so on such a table a consolidate run
 landing after an abandoned flush can disarm the trigger and re-open
 byte-triggering into the same refusal) — and `inline_append`'s byte-trigger
-enqueue only fires when that flag is already clear (`iceberg_inline.rs:791`),
+enqueue only fires when that flag is already clear (`iceberg_inline.rs:913-915`),
 so the table stops auto-flushing until an operator intervenes. That is by
 design: the refusal means the physical Iceberg table and the mirror's column
 view have diverged, and silently re-enqueuing the same flush would either
@@ -788,7 +790,7 @@ session; the MV's authored SQL never sees `loom_*` columns.
 **The commit is one transaction: land, advance, mark succeeded.** After
 running the standing query's SQL over the stripped delta, the worker calls a
 single `EngineControl::CommitMicroBatch` RPC. On the engine side,
-`inline_append_mv` (`postgres/src/iceberg_inline.rs:820`, a thin wrapper
+`inline_append_mv` (`postgres/src/iceberg_inline.rs:984`, a thin wrapper
 widening `inline_append_decl` with an `Option<&MvCommit>` extra) does, on ONE
 Postgres transaction:
 
@@ -1141,8 +1143,10 @@ from the continuous-query slice.
   `loom_offset` is a per-bucket sequence and the consolidate fold
   (`engine-serving/src/consolidate.rs`) is `partition by <identity> order by loom_offset`,
   that could fold to the wrong current row. The fix deleted that separate primitive and
-  routed both landing tiers through one shared primitive, `iceberg_inline::assign_row_framing`,
-  so the two tiers cannot drift apart again. The fix deliberately does **not** do two things:
+  routed both landing tiers through one shared primitive, `assign_row_framing` /
+  `assign_row_framing_with_meta`, whose per-row bucket math is the single `bucket_for_row`
+  both tiers reach, so the two tiers cannot drift apart again. The fix deliberately does
+  **not** do two things:
   - **Already-landed round-robin CDC Parquet is not repaired.** Nothing in the tree can
     detect or re-bucket rows that were mis-bucketed before this fix landed — compaction
     skips stream tables, so it will not fix them either. **Re-landing the affected rows is

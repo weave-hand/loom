@@ -228,9 +228,9 @@ pub async fn iceberg_field_names(catalog: &SqlCatalog, table: &TableRef) -> Opti
 /// Read every live Parquet file's `(id, loom_bucket, loom_offset)` rows at `at`, via
 /// the real parquet reader — proving the framing is IN the written files. `id_col`
 /// must name an `Int64` column present in the physical schema. Also asserts the
-/// `loom_change_kind` framing column is present and always `"+I"` (`stamp_framing`,
-/// `iceberg_landing.rs:1323`, writes all `"+I"` — holds on both the log and CDC
-/// stream tiers this helper is shared across).
+/// `loom_change_kind` framing column is present and always `"+I"` (`stamp_framing`
+/// writes all `"+I"` — holds on both the log and CDC stream tiers this helper is
+/// shared across).
 pub async fn parquet_framing_by_id(
     ice: &IcebergCatalog,
     table: &TableRef,

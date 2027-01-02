@@ -5,8 +5,9 @@
 //! scattered across buckets on the bulk tier, and since `loom_offset` is a PER-BUCKET
 //! sequence, the read/consolidate fold (`partition by <identity> order by loom_offset`)
 //! could return the wrong "current" row. The fix deleted that separate primitive and
-//! replaced both tiers' call sites with one shared primitive, `iceberg_inline::assign_row_framing`,
-//! so they can no longer drift.
+//! replaced both tiers' call sites with one shared primitive, `assign_row_framing` /
+//! `assign_row_framing_with_meta`, whose per-row bucket math is the single
+//! `bucket_for_row` both tiers reach, so they can no longer drift.
 //!
 //! This file pins that regression: the tests below are the failing/guard tests that
 //! caught the bug and the behavior that must NOT change — no production code changes.
@@ -150,8 +151,8 @@ async fn declare_cdc_table(
 }
 
 /// (a) A CDC identity's bucket must agree between the inline tier (hashes the
-/// identity) and the bulk Parquet tier (today: round-robins by row index) — the
-/// core #700 bug. `id = 7` was chosen empirically: `hash(7) % 4 == 2`, a non-zero
+/// identity) and the bulk Parquet tier (used to round-robin by row index — the
+/// core #700 bug). `id = 7` was chosen empirically: `hash(7) % 4 == 2`, a non-zero
 /// bucket, so this case cannot pass vacuously by both tiers happening to agree on
 /// bucket 0.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -281,10 +282,10 @@ async fn a_duplicate_identity_in_one_bulk_batch_shares_a_bucket_in_row_order() {
 }
 
 /// (c) GUARD, NOT A PROVER: per-bucket offsets stay gapless across a bulk CDC
-/// write of several distinct identities. Round-robin bucketing (today's bug) is
-/// ALSO gapless — every row still gets a bucket and every bucket's offsets are
-/// still `0..n` — so this case passes on this tree regardless of #700. It exists
-/// to stay green across the fix, not to demonstrate it.
+/// write of several distinct identities. Round-robin bucketing, the pre-fix
+/// behaviour, was ALSO gapless — every row still gets a bucket and every bucket's
+/// offsets are still `0..n` — so this case would have passed regardless of #700.
+/// It exists to stay green across the fix, not to demonstrate it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bulk_cdc_offsets_stay_gapless_per_bucket() {
     let fx = PgFixture::shared();
@@ -418,7 +419,7 @@ async fn a_cdc_declare_whose_bucket_key_is_not_in_columns_is_a_loud_error() {
         Ok(snap) => panic!(
             "expected land_cdc to LOUDLY refuse a CdcDecl whose bucket_key ('id') is \
              absent from the declared columns (['val']), but it SUCCEEDED (snapshot \
-             {snap:?}) — the bulk path never reads bucket_key at all"
+             {snap:?}) — assign_row_framing must read bucket_key"
         ),
     }
 }
