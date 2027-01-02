@@ -6,8 +6,8 @@
 use std::collections::HashMap;
 
 use control_plane_core::{
-    Catalog, ColumnSpec, ControlPlaneError, DatasetId, EventType, LineageEvent, Result, RunId,
-    SnapshotId, TableRef,
+    Catalog, ControlPlaneError, DatasetId, EventType, LineageEvent, Result, RunId, SnapshotId,
+    TableRef,
 };
 use control_plane_postgres::fixture::PgFixture;
 use control_plane_postgres::iceberg_catalog::IcebergCatalog;
@@ -15,15 +15,7 @@ use control_plane_postgres::iceberg_landing::{InlineLimits, land};
 use control_plane_postgres::iceberg_sql_catalog::SqlCatalog;
 use loom_test_seed::local_sql_catalog;
 use sqlx::PgPool;
-use stream_race_support::{assert_gapless_per_bucket, body, parquet_framing};
-
-fn columns() -> Vec<ColumnSpec> {
-    vec![ColumnSpec {
-        name: "id".into(),
-        ty: "long".into(),
-        nullable: false,
-    }]
-}
+use stream_race_support::{assert_gapless_per_bucket, body, columns, parquet_framing};
 
 fn lineage(table: &TableRef) -> LineageEvent {
     LineageEvent {

@@ -160,20 +160,24 @@ async fn a_stream_land_into_an_unframed_table_is_refused() {
          framing columns; got {res:?} against iceberg fields {fields:?}"
     );
 
-    // And the refusal must leave nothing committed: no snapshot at all, or one with no
-    // files. (The mode claim commits a mirror row, so a snapshot may exist.)
+    // And the refusal must leave nothing committed. `claim_stream_mode` commits the mirror
+    // row AND its snapshot before any physical work, so that snapshot is guaranteed to
+    // exist — asserted rather than `if let Ok(..)`-skipped, which would let the files check
+    // below silently evaporate if the claim ever stopped committing.
     let ice = IcebergCatalog::new(pool.clone());
-    if let Ok(snap) = ice.current_snapshot(&table).await {
-        let files = ice
-            .files(&table, snap.id, PageReq::unbounded())
-            .await
-            .expect("files");
-        assert!(
-            files.items.is_empty(),
-            "the refused stream land must have committed no data files, got {:?}",
-            files.items.iter().map(|f| &f.path).collect::<Vec<_>>()
-        );
-    }
+    let snap = ice
+        .current_snapshot(&table)
+        .await
+        .expect("the committed mode claim must leave a snapshot to inspect");
+    let files = ice
+        .files(&table, snap.id, PageReq::unbounded())
+        .await
+        .expect("files");
+    assert!(
+        files.items.is_empty(),
+        "the refused stream land must have committed no data files, got {:?}",
+        files.items.iter().map(|f| &f.path).collect::<Vec<_>>()
+    );
 }
 
 /// BATCH path, too MANY fields. The mirror image: a framed Iceberg table routed as batch
@@ -360,10 +364,17 @@ async fn a_cdc_flush_into_an_unframed_changelog_is_refused() {
          {fields:?}, changelog parquet fields {written:?}"
     );
 
-    // And the refusal must leave the durable changelog empty — nothing half-written.
+    // And the refusal must leave the durable changelog with nothing committed. Asserted on
+    // the mirror row itself, not on `written`: the changelog's row is written only inside
+    // the commit tx that `checked_arrow_schema` preempts, so `current_snapshot` reports it
+    // absent — which is exactly why `written` is `Vec::new()` above and why asserting
+    // `written.is_empty()` could never fail. This form can: a half-written changelog leaves
+    // a snapshot behind and turns the `NotFound` into an `Ok`.
+    let snap = ice.current_snapshot(&clog).await;
     assert!(
-        written.is_empty(),
-        "the refused CDC flush must have committed no changelog data files, got parquet \
-         fields {written:?}"
+        matches!(&snap, Err(ControlPlaneError::NotFound(name))
+                 if name == &format!("{}.{}", clog.schema, clog.name)),
+        "the refused CDC flush must have committed nothing for the changelog — not even a \
+         mirror row — got {snap:?} (changelog parquet fields {written:?})"
     );
 }

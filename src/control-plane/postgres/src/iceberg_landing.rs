@@ -1039,14 +1039,24 @@ async fn land_parquet(
             .await;
     }
 
-    // BATCH path. `effective == None` means this table has no `stream.stream_table` row, so
-    // the only way `pg_refuse_stream_target` can fire here is the `changelog_table_id` arm: a
+    // BATCH path. `effective == None` means this table had no `stream.stream_table` row when
+    // the claim committed, so the EXPECTED trigger here is the `changelog_table_id` arm: a
     // direct write addressed at a CDC table's `<base>__changelog`, which `land_cdc` created
-    // WITH framing and which this path cannot frame. Every other write path already takes
-    // this guard (`write_steps`, `IcebergTx::commit`, `overwrite_with_cap`); `land_parquet`
-    // was the one omission. The legitimate changelog writer is
-    // `iceberg_flush::flush_locked_cdc`, which commits both the base and changelog tables
-    // through `append_batches_on_tx` directly and never through `land_parquet`.
+    // WITH framing and which this path cannot frame. The `table_id = $1` arm can also fire,
+    // because this is a post-claim read on a POOLED connection, not the claim's transaction:
+    // a declaration committing in that window makes this a plain batch land at a now-declared
+    // stream table. The refusal is still correct there (this path cannot stamp framing), only
+    // its message is less apt — it names "transform and multi-target write paths".
+    //
+    // Every other PARQUET write path already takes this guard (`write_steps`,
+    // `IcebergTx::commit`, `overwrite_with_cap`); `land_parquet`'s batch branch was the last
+    // Parquet path without it. The set of write paths is NOT complete: the inline tier
+    // (`iceberg_inline`) carries no equivalent refusal, and `land_cdc` routes a small enough
+    // write there instead of here — tracked separately (see #NNN).
+    //
+    // The legitimate changelog writer is `iceberg_flush::flush_locked_cdc`, which commits both
+    // the base and changelog tables through `append_batches_on_tx` directly and never through
+    // `land_parquet`.
     {
         let mut conn = pool.acquire().await.map_err(backend)?;
         crate::stream::pg_refuse_stream_target(&mut conn, table).await?;
@@ -1455,8 +1465,12 @@ async fn overwrite_with_cap(
     // Refuse a declared stream/CDC target. The framing-preserving overwrite exists for
     // exactly ONE caller — the CDC consolidate fold, via `overwrite_stream_base`. Every
     // other caller supplies user-columns-only batches; letting one land on a framed table
-    // either destroys the offset range (the truncate branch) or panics in
-    // `coerce_batch_to_ice` (the batch is three columns short of the framed schema).
+    // either destroys the offset range (the truncate branch) or, on the non-empty branch, is
+    // refused by `checked_arrow_schema` as a `Validation` (the batch is three columns short
+    // of the framed schema — before that guard it PANICKED in `coerce_batch_to_ice`). This
+    // refusal still earns its place: it is what the truncate branch has (that branch writes no
+    // Parquet, so `checked_arrow_schema` never runs), and it names the actual fault instead
+    // of a schema disagreement.
     //
     // Pre-flight, on its own connection: the non-empty branch's commit tx is opened deep
     // inside `append_parquet_snapshot`. A stream declaration is never removed, so the only

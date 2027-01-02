@@ -105,11 +105,14 @@ validated before any row is written:
   decision honest but cannot make a table's *physical* schema honest — a table whose
   physical schema was created by something else is silently accepted. Two sources are
   reachable, both of which the tree already documents: a bare table left behind by a
-  rolled-back multi-target write (`iceberg_control_plane.rs`'s held-tx create comment:
-  "a bare empty table is the only artifact if the held tx later rolls back" —
-  `write_steps` creates each target before its own transaction opens, and that
-  transaction's stream refusal can roll the transaction back without undoing the
-  pre-tx create), and a table that diverged before the mode claim existed (#623).
+  rolled-back multi-target write, and a table that diverged before the mode claim existed
+  (#623). The bare-table case has **two distinct producers**, not one shared mechanism:
+  `write_steps` (`iceberg_landing.rs:535`) creates every target pre-transaction but refuses
+  stream targets *inside* the transaction, so there the refusal itself strands the bare
+  table; `IcebergTx::commit` deliberately places its refusal *before* `ensure_iceberg_table`
+  "so a refused commit creates no bare Iceberg table" (`iceberg_control_plane.rs:142`), so
+  its own "a bare empty table is the only artifact if the held tx later rolls back" comment
+  is about any *other* post-create failure on the held tx — never the stream refusal.
   `assert_physical_schema_agrees` (`iceberg_landing.rs:730`) closes this: it compares the
   loaded Iceberg schema's field names, in order, against the write's column view. Every
   Parquet path derives that field-id-bearing arrow schema AND runs the check through one
@@ -136,19 +139,31 @@ validated before any row is written:
   - correspondingly, a table an additive land has evolved is left with its physical
     Iceberg schema permanently behind the mirror's tracked columns (`land_additive`'s own
     doc comment: "the real Iceberg metadata schema is intentionally not evolved", the
-    accepted `iss-iceberg-inline-visibility` gap) — a later plain land that resubmits that
-    wider column view now hits `assert_physical_schema_agrees` and is refused before any
-    Parquet is written, where the old code wrote the Parquet first and only then failed at
-    commit, via `reconcile_and_project`'s own `classify_schema_change` call, with
-    `schema evolution unsupported: column "c" was dropped` — so the "stable, matchable"
-    marker (`iceberg_schema_evolution.rs:18`) a caller matched on now reads
-    `physical schema disagrees:` instead; same `Validation` variant, same status, strictly
-    earlier, no orphan Parquet.
+    accepted `iss-iceberg-inline-visibility` gap) — and **any** subsequent Parquet write
+    resubmitting that wider column view is now refused by `assert_physical_schema_agrees`
+    before a byte is written, not just a later plain land: the CDC flush
+    (`iceberg_flush.rs:185`), the COW overwrite (`engine-serving/src/action_writer.rs:165`)
+    and the consolidate fold (`engine-serving/src/consolidate.rs:658`) all load-then-coerce
+    through `append_parquet_snapshot` too. This is a **status change, not merely an earlier
+    one**: the old path wrote the orphan Parquet first and only then failed at commit, where
+    `reconcile_and_project`'s `schema evolution unsupported: column "c" was dropped` was
+    flattened to a bare string (`iceberg_sql_catalog/commit_mirror.rs:465`), re-boxed as
+    `ControlPlaneError::Backend` (`iceberg_landing.rs:352`) and surfaced by ingest's
+    `other => ApiError::internal` fallthrough as an **opaque 500**. The new refusal is a
+    `Validation` carrying both field lists — a **400** that names the divergence. A caller
+    matching the old "stable, matchable" marker (`iceberg_schema_evolution.rs:18`) will not
+    see it on this path any more; it now reads `physical schema disagrees:`.
 - **A direct batch land at a CDC table's changelog target is now refused (#624) — a
   behaviour change.** `land_parquet`'s batch branch now calls `pg_refuse_stream_target`
-  (`iceberg_landing.rs:1052`), completing the set of write paths that already take this
-  guard (`write_steps`, `IcebergTx::commit`, `overwrite_with_cap`); it was the one write
-  path that never did. A plain batch land addressed directly at `<base>__changelog` —
+  (`iceberg_landing.rs:1062`), joining the other **Parquet** write paths that already take
+  this guard (`write_steps`, `IcebergTx::commit`, `overwrite_with_cap`); it was the last
+  *Parquet* path without it. That does **not** complete the set of write paths: the
+  **inline** tier carries no equivalent refusal (`iceberg_inline.rs` never calls
+  `pg_refuse_stream_target`), and `land_cdc` routes any write at or under
+  `inline_byte_limit` there rather than here (`iceberg_landing.rs:189-203`), so a
+  sufficiently *small* direct POST at `<base>__changelog` still reaches unguarded inline
+  storage. That door is tracked separately (see #NNN).
+  A plain batch land addressed directly at `<base>__changelog` —
   which `land_cdc` creates WITH framing — previously took the batch branch and **wrote
   into framed storage**; it is now refused with `stream-table target refused:`. The guard
   is a pre-flight read on a pooled connection, the same shape `overwrite_with_cap` already
