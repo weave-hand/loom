@@ -159,22 +159,23 @@ single-node PVC.
   cadence. The migrations are **baked into every binary** at compile time
   (`sqlx::migrate!` — no migrations on disk to mount), so any loom image,
   including the standalone `loom` binary, can act as the one-shot migrator via
-  `LOOM_MIGRATE=apply`. **Under GitOps
-  (ArgoCD), use `onBoot`, not the default `job`:** the migrate hook Job becomes an
-  ArgoCD PostSync hook that only fires once the Application is Healthy, but the
-  service pods cannot become Healthy without the schema — a deadlock. `onBoot`
-  migrates at pod startup and sidesteps it (the advisory lock still serialises
-  replicas).
+  `LOOM_MIGRATE=apply`. **Under GitOps (ArgoCD), use `onBoot`, not the default
+  `job`:** the migrate hook Job becomes an ArgoCD PostSync hook that only fires
+  once the Application is Healthy, but the service pods cannot become Healthy
+  without the schema — a deadlock. `onBoot` migrates at pod startup and
+  sidesteps it (the advisory lock still serialises replicas).
 - **Object store — local PVC (default) or S3/MinIO.** By default the services use a
   `LocalFileSystem` warehouse at `LOOM_DATA_PATH`, backed by one PVC that ingest
-  writes and the other pods read; with the default `ReadWriteOnce` the chart
-  co-schedules both query-api and the worker onto ingest's node (a default
-  `podAffinity` on each) so every pod can mount it. For multi-node spread either
-  supply an RWX `objectStore.storageClassName` and override `queryApi.affinity` /
-  `worker.affinity`, or set `objectStore.s3.enabled=true` to point the warehouse
-  at S3/MinIO — that drops the PVC and the co-scheduling affinity, sets the S3
-  config env on all five containers, and opens a NetworkPolicy egress to the
-  endpoint (`objectStore.s3.port`). Credentials come from a referenced secret
+  writes, that the worker also writes (compaction and transform output), and
+  that every pod reads — no mount is `readOnly`. With the default
+  `ReadWriteOnce` the chart co-schedules both query-api and the worker onto
+  ingest's node (a default `podAffinity` on each) so every pod can mount it. For
+  multi-node spread either supply an RWX `objectStore.storageClassName` and
+  override `queryApi.affinity` / `worker.affinity`, or set
+  `objectStore.s3.enabled=true` to point the warehouse at S3/MinIO — that drops
+  the PVC and the co-scheduling affinity, sets the S3 config env on all five
+  containers, and opens a NetworkPolicy egress to the endpoint
+  (`objectStore.s3.port`). Credentials come from a referenced secret
   (`objectStore.s3.credentialsSecret`).
 
 ### Security posture (defaults)
@@ -331,11 +332,11 @@ underlying error onto the wire.
 
 **Upgrading the chart ahead of the images is asymmetric.** These probe paths
 exist only in images at or after #694, so an operator who `helm upgrade`s to
-this chart while pinning `ingest.image.tag` /
-`queryApi.image.tag` to an older release gets two different failures from the
-same mistake. **ingest** has no fallback route, so `/livez` is a hard 404 —
-but since #715 that 404 hits the **startup probe** first, on the same path,
-and the kubelet suspends liveness until it succeeds. The 404 is retried for
+this chart while pinning `ingest.image.tag` / `queryApi.image.tag` to an older
+release gets two different failures from the same mistake. **ingest** has no
+fallback route, so `/livez` is a hard 404 — but since #715 that 404 hits the
+**startup probe** first, on the same path, and the kubelet suspends liveness
+until it succeeds (see *Startup probe* below). The 404 is therefore retried for
 the whole boot budget (`5s × startupProbe.failureThreshold`, ~5 minutes by
 default) before the first restart, not Kubernetes' default liveness
 `failureThreshold` of 3 at ~55 s — slower to detect, but that delay is the
@@ -366,9 +367,9 @@ up at deploy time — that is expected, not an incident.
 
 **The worker and the engine sidecar do now have probes**, on their admin
 listeners — see *The worker (#449)* above for why that listener is the only
-thing the kubelet can reach in either container (the worker exposes no port of
-its own, and the engine serves Arrow Flight plus the control plane only on the
-unix socket). What is new alongside the probe paths here: query-api's own
+thing the kubelet can reach in either container (the worker serves no API port
+of its own, and the engine serves Arrow Flight plus the control plane only on
+the unix socket). What is new alongside the probe paths here: query-api's own
 `/readyz` *additionally* round-trips its engine sidecar over the Flight
 handshake described above, so the query-api pod reads Ready only once its
 sidecar answers — on top of the sidecar's own admin probes, not instead of them.
@@ -389,16 +390,18 @@ Kubernetes' default `failureThreshold` of 3 — and the kubelet restarted the
 container **mid-migration**.
 
 The budget is `periodSeconds: 5 × startupProbe.failureThreshold` (default
-`60`) = a **5-minute** boot by default, polled with the same
-`timeoutSeconds: 3` the liveness probe it guards uses. Raise it for a large
-schema or a slow database rather than letting it lapse: past the budget the
-kubelet kills the container mid-migration again — #715 recurring on every
-attempt, since each restart hands back the same budget. That is recoverable
-(every loom migration is transactional, so the dropped connection rolls the
-in-flight one back and releases the advisory lock) but it never gets further,
-so the threshold is the knob, not the restart. Anything below `1`, numeric or
-not, fails `helm template` outright rather than being rejected by the API
-server at apply time.
+`60`) = a **5-minute** boot by default, polled with `timeoutSeconds: 3` —
+matching ingest's and query-api's liveness probes, and deliberately more
+generous than the worker's and the engine sidecars' (which set none and take
+the kubelet's 1 s default). Raise it for a large schema or a slow database
+rather than letting it lapse: past the budget the kubelet kills the container
+mid-migration again — #715 recurring on every attempt, since each restart hands
+back the same budget. That is recoverable (every loom migration is
+transactional, so the dropped connection rolls the in-flight one back and
+releases the advisory lock) but it never gets further, so the threshold is the
+knob, not the restart. Anything that is not a whole number `1` or above — a
+non-numeric value, `0`, a negative, a float, a bool — fails `helm template`
+outright rather than being rejected by the API server at apply time.
 
 **Two outer deadlines bound that budget, and neither is the chart's to set.**
 `progressDeadlineSeconds` is unset on all three Deployments, so Kubernetes'

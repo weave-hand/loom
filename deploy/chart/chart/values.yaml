@@ -196,10 +196,12 @@ migrations:
 # references). The storage *class* is deliberately the deployer's choice — loom
 # does not pick one ("" = the cluster's default StorageClass).
 #
-# ingest writes and query-api reads the SAME data. With the default
-# ReadWriteOnce, query-api is co-scheduled onto ingest's node (see
-# templates/query-api.yaml) so both can mount the volume; for multi-node spread
-# supply an RWX storageClassName and override queryApi.affinity.
+# Every pod shares the SAME data: ingest writes it, the worker also writes it
+# (compaction and transform output — no mount is readOnly), and all of them read
+# it. With the default ReadWriteOnce, query-api AND the worker are co-scheduled
+# onto ingest's node (see templates/query-api.yaml and templates/worker.yaml) so
+# every pod can mount the volume; for multi-node spread supply an RWX
+# storageClassName and override queryApi.affinity / worker.affinity.
 objectStore:
   storageClassName: ""
   accessModes:

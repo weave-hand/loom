@@ -338,13 +338,20 @@ SPOUT="$(helm template loom "$CHART" --set startupProbe.failureThreshold=3)"
 
 echo "== startupProbe.failureThreshold=<invalid>: render fails loudly =="
 # Same contract as migrations.mode above: the chart rejects a bad value at render
-# time rather than letting the API server reject it at apply. `int "abc"` is 0 in
-# sprig, so the `>= 1` guard covers the non-numeric case along with 0 and
-# negatives.
-for bad in abc 0 -1; do
+# time rather than letting the API server reject it at apply. `true` and `2.5`
+# are the cases a bare `lt (int …) 1` guard MISSES — sprig's `int true` is 1 and
+# `int 2.5` is 2, so the guard passes while the value is emitted verbatim — hence
+# the regex half of the guard in loom.startupProbe.
+for bad in abc 0 -1 true 2.5; do
   if helm template loom "$CHART" --set "startupProbe.failureThreshold=$bad" >/dev/null 2>&1; then
     fail "an invalid startupProbe.failureThreshold ($bad) should fail rendering"
   fi
+done
+# …and the guard must not reject VALID budgets: the default, and the ~110 ceiling
+# the progressDeadlineSeconds caveat in docs/deploy.md names.
+for ok in 60 110; do
+  [ "$(helm template loom "$CHART" --set "startupProbe.failureThreshold=$ok" | grep -c "failureThreshold: $ok\$")" = "5" ] \
+    || fail "a valid startupProbe.failureThreshold ($ok) must render on all five containers"
 done
 
 echo "== observability: metrics OFF by default (no OTLP env, no egress hole) =="
