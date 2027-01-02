@@ -5,6 +5,11 @@
 //! this reuses `handler::run_wire_job`'s parse-then-RPC shape rather than
 //! introducing a new per-job ctx: the wire client is the whole dependency,
 //! exactly like `handle_flush`/`handle_gc`/`handle_build_vector_index`.
+//!
+//! `run_wire_job` now classifies the RPC's `ControlPlaneError` (#704), so
+//! `stream_consolidate` inherits that same Abandon-vs-Retry split. On this RPC
+//! specifically only the classes `engine-serving` itself raises survive to reach
+//! here (see Spec delta 4) — nothing else about this file changes.
 
 use control_plane_core::{Job, JobFailure, StreamConsolidateJob};
 use engine_wire::client::GrpcQueueClient;
