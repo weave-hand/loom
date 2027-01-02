@@ -34,9 +34,7 @@ use gc_test_support::live_tid;
 use iceberg::table::Table;
 use iceberg::{Catalog, ErrorKind, NamespaceIdent, TableIdent};
 use loom_test_seed::create_iceberg_table;
-use stream_race_support::{
-    columns, harness, ice_batch, live_files_by_name, seed_land,
-};
+use stream_race_support::{columns, harness, ice_batch, live_files_by_name, seed_land};
 
 fn table_ref() -> TableRef {
     TableRef {
