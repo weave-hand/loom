@@ -559,6 +559,45 @@ pub async fn pg_refuse_stream_target(
     Ok(())
 }
 
+/// Refuse `table` if it IS a CDC table's durable changelog — the inline landing
+/// tier's sibling to [`pg_refuse_stream_target`]. This is deliberately NOT that
+/// function: `pg_refuse_stream_target`'s `table_id = $1 OR changelog_table_id =
+/// $1` predicate also refuses every declared stream/CDC BASE, which is wrong
+/// here — the inline tier's two writers legitimately append to a stream/CDC
+/// base table every write; only the changelog itself (`changelog_table_id = $1`,
+/// no `table_id = $1` arm) must be refused, because the inline tier cannot stamp
+/// CDC framing and an unframed append there wedges the base table's flush.
+///
+/// Takes an already-resolved `table_id` — both call sites have one in hand — so,
+/// unlike `pg_refuse_stream_target`, this does not itself look up
+/// `live_table_id`; a table with no live mirror row never reaches this function.
+/// Returns `ControlPlaneError::Validation` with the stable prefix
+/// `stream-table target refused:`. `AssertSqlSafe`: static query, sqlx regen
+/// unavailable in-env (initdb as root); convert to `query!` when regenerating
+/// locally.
+pub async fn pg_refuse_changelog_target(
+    conn: &mut sqlx::PgConnection,
+    table_id: i64,
+    table: &TableRef,
+) -> Result<()> {
+    let hit: Option<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(
+        "select table_id from stream.stream_table where changelog_table_id = $1 limit 1",
+    ))
+    .bind(table_id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(backend)?;
+    if hit.is_some() {
+        return Err(ControlPlaneError::Validation(format!(
+            "stream-table target refused: {}.{} is a CDC table's durable changelog; \
+             the inline tier cannot stamp CDC framing, and an unframed append there \
+             wedges the base table's flush",
+            table.schema, table.name
+        )));
+    }
+    Ok(())
+}
+
 /// Refuse a micro-batch MV registration whose SOURCE is a declared CDC table —
 /// `define_transform`'s half of the CDC/MV mutual exclusion.
 ///
