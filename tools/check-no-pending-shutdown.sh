@@ -11,7 +11,10 @@
 # Service's endpoints are still being withdrawn (ingest, query-api — see
 # #709). The two resolve identically when the delay is zero, which is the
 # binary default, so the distinction only matters for those two
-# chart-configured services.
+# chart-configured services. A component that already takes a
+# `CancellationToken` rather than a future wants `.token()` instead — e.g.
+# the worker's dispatch loop — so a binary can legitimately use `.signalled()`
+# for one consumer (its admin listener) and `.token()` for another.
 #
 # `service_runtime::serve()` legitimately uses it (it is the explicit "serve until
 # the process is killed" helper, used only by test support), so the check is scoped
@@ -36,7 +39,8 @@ for f in "$@"; do
         echo "error: $f calls pending() — a shutdown source that never resolves."
         echo "       use service_runtime::Shutdown::install(...) instead. .signalled()"
         echo "       suits a binary with no routing lag to wait out; .draining() suits"
-        echo "       an HTTP listener with a pre-drain delay (see #587, #709)."
+        echo "       an HTTP listener with a pre-drain delay; .token() suits a"
+        echo "       component that already takes a CancellationToken (see #587, #709)."
         grep -nE "$pat" "$f" | sed 's/^/         /'
         status=1
     fi
