@@ -270,11 +270,17 @@ is load-bearing, not cosmetic.
 
 `append_batches_with_extras` and `append_batches_on_tx` default the witness from
 the `&Table` they are handed — `.or_else`, so a caller that already pinned one is
-never clobbered — which covers every ordinary commit. `land_parquet_stream` cannot
-rely on that default: it owns its own attempt loop and reloads the table each
-retry, so it pins `metadata_uuid` from a binding taken *before* the loop starts, and
-passes `mirror_table_id` explicitly once its first attempt has allocated an offset
-run. There is **no drop-side change**: `mark_dropped`'s deliberate MV-floor bypass
+never clobbered — which covers every commit that goes through those writer
+primitives, and therefore `land`. `land_parquet_stream` cannot rely on that
+default: it owns its own attempt loop and reloads the table each retry, so it
+pins `metadata_uuid` from a binding taken *before* the loop starts, and passes
+`mirror_table_id` explicitly once its first attempt has allocated an offset run.
+The bare `Catalog::update_table` seam (`SqlCatalog::update_table` calling
+`do_update_table(commit, CommitExtras::default())`) bypasses that default
+entirely and carries no witness at all — harmless today because its only
+callers are the fixture harness and tests, not production code, but a trap for
+a future caller that reaches it directly instead of through the writer
+primitives. There is **no drop-side change**: `mark_dropped`'s deliberate MV-floor bypass
 (`EndCapIntent::Destroying`, logged as `"catalog drop"`) is untouched — an operator
 drop still end-caps the mirror unconditionally, whether or not a racing write is
 in flight; the witness is what makes that race a clean refusal instead of silent
@@ -780,21 +786,7 @@ lives entirely in the service layer.
 - `#fut-multi-tenancy` — tenant_id partitioning
 - `#fut-wider-tx-composition` — wider `Tx` composition
 - `#fut-metrics-crate` — metrics counters and histograms
-- `#fut-mirror-only-commit-witness` — the mirror-only commit paths
-  (`land_additive`, `write_steps`, `IcebergTx::commit` for `CommitTransform`/
-  compaction, `overwrite_truncate`) carry no pointer CAS and no `TableWitness`;
-  they need a mirror-row generation lock of their own, a prerequisite of a
-  future drop-dataset feature.
-- `#fut-drop-no-recreate-window` — the witness only catches a drop-then-*recreate*
-  under the same name. A land that resolved its `table_id` before a drop with
-  **no** recreate can still write rows under an end-capped id — inferred from the
-  commit shape, not traced with a reproducing test.
-- `#fut-inline-only-table-drop` — a table with a mirror row but no Iceberg pointer
-  (inline-only) cannot be dropped at all; `#701`'s fix is pointer-keyed and has
-  nothing to say about that case.
-- `#fut-flush-witness-attempt-zero` — the flush loop (`iceberg_flush.rs`,
-  untouched here — a sibling worker owns it on #703) reloads its tables inside
-  its own retry loop, so the uuid half of the witness re-pins every attempt and
-  only guards attempt 0; `append_batches_on_tx`'s default sets
-  `mirror_table_id: None`, so the mirror half is a no-op for flush regardless of
-  attempt.
+- `#fut-mirror-only-commit-witness` — `land_additive`/`write_steps`/`IcebergTx::commit` (`CommitTransform`, compaction)/`overwrite_truncate` carry no pointer CAS and no `TableWitness`; need a mirror-row generation lock, a prerequisite of a future drop-dataset feature.
+- `#fut-drop-no-recreate-window` — the witness only catches drop-then-*recreate*; a land that resolved its `table_id` before a drop with no recreate can still write rows under an end-capped id (inferred, not traced with a reproducing test).
+- `#fut-inline-only-table-drop` — a table with a mirror row but no Iceberg pointer (inline-only) cannot be dropped at all; the witness is pointer-keyed and has nothing to say about that case.
+- `#fut-flush-witness-attempt-zero` — the flush loop (`iceberg_flush.rs`, untouched — owned by #703) reloads its tables inside its own retry loop, so the uuid half re-pins per attempt and only guards attempt 0, while `append_batches_on_tx`'s default `mirror_table_id: None` makes the mirror half a no-op for flush; the bare `Catalog::update_table` seam carries no witness at all (fixture-seeder only, no production caller).

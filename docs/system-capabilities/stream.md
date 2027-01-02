@@ -1157,10 +1157,14 @@ from the continuous-query slice.
     never calls `pg_notify_changelog`. The shared `assign_row_framing` primitive is shaped so
     a future changelog dual-write for the bulk tier can be added once, in one place, without
     forking the bucket-assignment logic again.
-- **#701** — `SqlCatalog::drop_table` takes no lock against an in-flight land, and the
-  landing commit re-resolves its target by name (`commit_mirror.rs:212` calls
-  `ensure_table`, not `ensure_table_witnessed`), so a land that began before a drop can
-  have its files projected under a later, possibly stream-declared, `table_id`.
+- **#701 — closed.** `SqlCatalog::drop_table` still takes no lock against an in-flight
+  land, and the landing commit still re-resolves its target by name, so a land that
+  began before a drop could have its files projected under a later, possibly
+  stream-declared, `table_id`. Closed not by locking but by a `TableWitness` pinned
+  outside every retry loop (`CommitExtras::expect_table`) that refuses such a commit
+  with a terminal `Conflict` instead of silently projecting under the wrong
+  incarnation — see [control-plane.md](control-plane.md) → *Catalog and the Iceberg
+  mirror*.
 
 Two residuals noted during review, not yet tracked as separate register
 items: `consolidate_stream`'s pre-lock metadata reads (`stream_meta`,
