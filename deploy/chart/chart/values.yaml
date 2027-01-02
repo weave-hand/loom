@@ -159,8 +159,18 @@ ui:
 # its startupProbe succeeds, so failureThreshold x 5s (periodSeconds, fixed in
 # loom.startupProbe) is the whole boot budget for a slow boot — e.g.
 # migrations.mode=onBoot running the control-plane migrations before any
-# listener binds (#715). Past this budget the kubelet gives up and restarts the
-# container as genuinely wedged.
+# listener binds (#715). Past this budget the kubelet kills the container
+# MID-MIGRATION again — the #715 failure recurring — so raise this rather than
+# relying on the restart. Must be >= 1; the chart fails the render otherwise.
+#
+# Two outer deadlines bound it, neither of them set here: the Deployments leave
+# progressDeadlineSeconds unset (Kubernetes default 600s), so a threshold much
+# above ~110 has `kubectl rollout status`/ArgoCD call the rollout Failed before
+# the budget is spent; and the default 60 x 5s = 300s is EXACTLY Helm's default
+# --wait timeout, so `helm upgrade --wait --atomic` can roll back mid-migration.
+# Raising this past ~110 means also setting progressDeadlineSeconds on the
+# Deployments and passing a longer `helm --wait --timeout`. See docs/deploy.md ->
+# "Startup probe".
 startupProbe:
   failureThreshold: 60
 

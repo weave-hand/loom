@@ -157,9 +157,9 @@ single-node PVC.
   service containers' migration window is covered by the `startupProbe` boot
   budget described in *Health probes* below, not by the steady-state liveness
   cadence. The migrations are **baked into every binary** at compile time
-  (`sqlx::migrate!` — no migrations
-  on disk to mount), so any loom image, including the standalone `loom` binary,
-  can act as the one-shot migrator via `LOOM_MIGRATE=apply`. **Under GitOps
+  (`sqlx::migrate!` — no migrations on disk to mount), so any loom image,
+  including the standalone `loom` binary, can act as the one-shot migrator via
+  `LOOM_MIGRATE=apply`. **Under GitOps
   (ArgoCD), use `onBoot`, not the default `job`:** the migrate hook Job becomes an
   ArgoCD PostSync hook that only fires once the Application is Healthy, but the
   service pods cannot become Healthy without the schema — a deadlock. `onBoot`
@@ -167,12 +167,13 @@ single-node PVC.
   replicas).
 - **Object store — local PVC (default) or S3/MinIO.** By default the services use a
   `LocalFileSystem` warehouse at `LOOM_DATA_PATH`, backed by one PVC that ingest
-  writes and query-api reads; with the default `ReadWriteOnce` the chart
-  co-schedules query-api onto ingest's node (a default `podAffinity`) so both can
-  mount it. For multi-node spread either supply an RWX `objectStore.storageClassName`
-  and override `queryApi.affinity`, or set `objectStore.s3.enabled=true` to point
-  the warehouse at S3/MinIO — that drops the PVC and the co-scheduling affinity, sets
-  the S3 config env on all three containers, and opens a NetworkPolicy egress to the
+  writes and the other pods read; with the default `ReadWriteOnce` the chart
+  co-schedules both query-api and the worker onto ingest's node (a default
+  `podAffinity` on each) so every pod can mount it. For multi-node spread either
+  supply an RWX `objectStore.storageClassName` and override `queryApi.affinity` /
+  `worker.affinity`, or set `objectStore.s3.enabled=true` to point the warehouse
+  at S3/MinIO — that drops the PVC and the co-scheduling affinity, sets the S3
+  config env on all five containers, and opens a NetworkPolicy egress to the
   endpoint (`objectStore.s3.port`). Credentials come from a referenced secret
   (`objectStore.s3.credentialsSecret`).
 
@@ -205,7 +206,7 @@ the full set; the notable knobs:
 | `gateway.parentRef.name` | `""` | Existing Gateway to route through. |
 | `ui.enabled` | `true` | Serve the bundled web UI from query-api (`LOOM_UI_DIR`). |
 | `ui.apiBase` | `""` | config.js override: API prefix when served behind a rewriting route. |
-| `startupProbe.failureThreshold` | `60` | Boot budget before the kubelet gives up: `5s × this` (see *Health probes*). |
+| `startupProbe.failureThreshold` | `60` | Boot budget before the kubelet gives up: `5s × this` (see *Startup probe*). |
 
 ## Configuration model
 
@@ -328,37 +329,6 @@ database user, host, or socket path) goes to the log at WARN, where an operator
 with cluster access can read it. Do not "improve" the probe by echoing the
 underlying error onto the wire.
 
-### Startup probe (#715)
-
-All five probed containers — ingest, query-api, query-api's engine sidecar,
-the worker, and the worker's engine sidecar — also carry a `startupProbe`, on
-the **same** path and port as that container's own liveness probe. Until it
-succeeds the kubelet suspends **both** liveness and readiness, so the
-steady-state `initialDelaySeconds: 15` no longer races a slow boot.
-
-It exists because, with `migrations.mode=onBoot`, migrations run inside
-`bootstrap` → `build_pool_managed`
-(`src/services/runtime/src/lib.rs`) **before** the main and admin listeners
-are bound. Nothing listened, so liveness failed by connection-refused at
-roughly 15 s, 35 s and 55 s — Kubernetes' default `failureThreshold` of 3 —
-and the kubelet restarted the container **mid-migration**.
-
-The budget is `periodSeconds: 5 × startupProbe.failureThreshold` (default
-`60`) = a **5-minute** boot by default. Raise it for a large schema or a slow
-database; once it is exhausted the container is restarted, which is the
-intended last resort.
-
-It is rendered **unconditionally**, regardless of `migrations.mode` —
-harmless when the schema is already applied (the probe passes on its first
-poll), and it keeps the templates uniform rather than conditional. Be
-accurate per container, though: **the worker container never migrates** —
-the `worker` container in `templates/worker.yaml` gets no
-`loom.migrateOnBootEnv` and no `LOOM_DB_*`; only its `engine` sidecar does,
-and the engine owns Postgres — and it binds its admin listener before the job
-loop runs, so its own boot is fast. Its startup probe is uniformity, not
-necessity; the migration window belongs to ingest, query-api, and the two
-engine sidecars.
-
 **Upgrading the chart ahead of the images is asymmetric.** These probe paths
 exist only in images at or after #694, so an operator who `helm upgrade`s to
 this chart while pinning `ingest.image.tag` /
@@ -394,14 +364,64 @@ serving `index.html`); since #710 it records 404 (405 for a non-GET/HEAD
 method) instead. A dashboard or alert keyed on query-api's 4xx rate will step
 up at deploy time — that is expected, not an incident.
 
-**The worker and the engine sidecar are probed on the admin port**, not the
-main one — both gained an `LOOM_ADMIN_ADDR` listener serving `GET /healthz` +
-`GET /readyz` and nothing else (the worker (#449) section above covers why:
-both images are binary-only, so an exec probe has nothing to run, #356).
-query-api's own `/readyz` *additionally* round-trips its engine sidecar over
-the Flight handshake described above, so the query-api pod reads Ready only
-once its sidecar answers — on top of, not instead of, the sidecar's own admin
-probes.
+**The worker and the engine sidecar do now have probes**, on their admin
+listeners — see *The worker (#449)* above for why that listener is the only
+thing the kubelet can reach in either container (the worker exposes no port of
+its own, and the engine serves Arrow Flight plus the control plane only on the
+unix socket). What is new alongside the probe paths here: query-api's own
+`/readyz` *additionally* round-trips its engine sidecar over the Flight
+handshake described above, so the query-api pod reads Ready only once its
+sidecar answers — on top of the sidecar's own admin probes, not instead of them.
+
+### Startup probe (#715)
+
+All five probed containers — ingest, query-api, query-api's engine sidecar,
+the worker, and the worker's engine sidecar — also carry a `startupProbe`, on
+the **same** path and port as that container's own liveness probe. Until it
+succeeds the kubelet suspends **both** liveness and readiness, so the
+steady-state `initialDelaySeconds: 15` no longer races a slow boot.
+
+It exists because, with `migrations.mode=onBoot`, migrations run inside
+`bootstrap` → `build_pool_managed` (`src/services/runtime/src/lib.rs`)
+**before** the main and admin listeners are bound. Nothing listened, so
+liveness failed by connection-refused at roughly 15 s, 35 s and 55 s —
+Kubernetes' default `failureThreshold` of 3 — and the kubelet restarted the
+container **mid-migration**.
+
+The budget is `periodSeconds: 5 × startupProbe.failureThreshold` (default
+`60`) = a **5-minute** boot by default, polled with the same
+`timeoutSeconds: 3` the liveness probe it guards uses. Raise it for a large
+schema or a slow database rather than letting it lapse: past the budget the
+kubelet kills the container mid-migration again — #715 recurring on every
+attempt, since each restart hands back the same budget. That is recoverable
+(every loom migration is transactional, so the dropped connection rolls the
+in-flight one back and releases the advisory lock) but it never gets further,
+so the threshold is the knob, not the restart. Anything below `1`, numeric or
+not, fails `helm template` outright rather than being rejected by the API
+server at apply time.
+
+**Two outer deadlines bound that budget, and neither is the chart's to set.**
+`progressDeadlineSeconds` is unset on all three Deployments, so Kubernetes'
+default of **600 s** applies: a `failureThreshold` much above ~110 has
+`kubectl rollout status` — and ArgoCD with it — call the rollout Failed before
+the budget is even spent. And the default 300 s budget is *exactly* Helm's
+default `--wait` timeout of 5m0s, so an operator running
+`helm upgrade --wait --atomic` can have Helm roll the release back while
+migrations are still running. Raising the threshold past ~110 therefore also
+means setting `progressDeadlineSeconds` on the Deployments and passing a
+longer `helm --wait --timeout`.
+
+It is rendered **unconditionally**, regardless of `migrations.mode` —
+harmless when the schema is already applied (the probe passes as soon as the
+listener binds, typically within one 5 s period), and it keeps the templates
+uniform rather than conditional. Be accurate per container, though: **the
+worker container never migrates.** The `worker` container in
+`templates/worker.yaml` gets no `loom.migrateOnBootEnv` and no `LOOM_DB_*`;
+only its `engine` sidecar does, because the engine owns Postgres. The worker
+container binds its admin listener before the job loop runs, so the worker's
+own boot is fast and its startup probe is uniformity rather than necessity —
+the migration window belongs to ingest, query-api, and the two engine
+sidecars.
 
 ## Release pipeline (`buildbuddy.yaml` + `.github/workflows/release.yml`)
 
