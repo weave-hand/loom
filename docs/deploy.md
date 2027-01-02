@@ -351,12 +351,13 @@ intended last resort.
 It is rendered **unconditionally**, regardless of `migrations.mode` —
 harmless when the schema is already applied (the probe passes on its first
 poll), and it keeps the templates uniform rather than conditional. Be
-accurate per container, though: **the worker container never migrates**
-(`templates/worker.yaml` includes no `loom.migrateOnBootEnv` and carries no
-`LOOM_DB_*` — the engine sidecar owns Postgres), and it binds its admin
-listener before the job loop runs, so its own boot is fast. Its startup probe
-is uniformity, not necessity; the migration window belongs to ingest,
-query-api, and the two engine sidecars.
+accurate per container, though: **the worker container never migrates** —
+the `worker` container in `templates/worker.yaml` gets no
+`loom.migrateOnBootEnv` and no `LOOM_DB_*`; only its `engine` sidecar does,
+and the engine owns Postgres — and it binds its admin listener before the job
+loop runs, so its own boot is fast. Its startup probe is uniformity, not
+necessity; the migration window belongs to ingest, query-api, and the two
+engine sidecars.
 
 **Upgrading the chart ahead of the images is asymmetric.** These probe paths
 exist only in images at or after #694, so an operator who `helm upgrade`s to
