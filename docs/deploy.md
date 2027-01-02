@@ -299,6 +299,29 @@ database user, host, or socket path) goes to the log at WARN, where an operator
 with cluster access can read it. Do not "improve" the probe by echoing the
 underlying error onto the wire.
 
+**Upgrading the chart ahead of the images is asymmetric — and one half is
+silent.** These paths exist only in images at or after #694, so an operator who
+`helm upgrade`s to this chart while pinning `ingest.image.tag` /
+`queryApi.image.tag` to an older release gets two different failures from the
+same mistake. **ingest** has no fallback route, so `/livez` is a hard 404: the
+liveness probe fails, hits `failureThreshold: 3`, and every replica
+CrashLoopBackOffs — loud and immediate. **query-api** is the dangerous one:
+`ui.enabled` defaults to `true`, which sets `LOOM_UI_DIR`, and
+`web_static::with_static` then installs a `fallback_service` that answers **200
+with `index.html` for any unknown path**. Both probes therefore pass
+**vacuously** — the pod reports Ready with Postgres down and serves traffic it
+cannot fulfil, with nothing in the events to suggest why. Upgrade the images and
+the chart together, or pin neither.
+
+**Also new on upgrade: with `ui.enabled`, a Postgres blip now pulls the pod out
+of the Service's endpoints**, so the statically-served UI bundle goes unreachable
+along with the API. Under the previous `tcpSocket` readiness probe the socket
+stayed bound through a database outage and the UI kept being served (showing its
+own API errors). Gating the UI on control-plane health is the requested
+semantics — a Ready pod should mean a usable pod — but it is a user-visible
+behaviour change: a brief database blip now takes the console offline rather than
+degrading it.
+
 **The worker and the engine sidecar keep no probes**, and that is not an
 oversight. Both images are binary-only (no shell, no coreutils), so an exec
 probe has nothing to run (#356); neither serves HTTP, so there is nothing for
