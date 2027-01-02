@@ -344,11 +344,11 @@ impl Auth for FaultAuth {
 }
 
 fn fault_auth_state() -> AuthState {
-    AuthState {
-        auth: Arc::new(FaultAuth),
-        session_ttl: Duration::from_secs(3600),
-        lockout: LockoutPolicy::default(),
-    }
+    AuthState::new(
+        Arc::new(FaultAuth),
+        Duration::from_secs(3600),
+        LockoutPolicy::default(),
+    )
 }
 
 /// `require_auth` is the gate every authenticated request passes. Under a
