@@ -19,7 +19,8 @@ use std::sync::Arc;
 use arrow::array::{Int64Array, RecordBatch};
 use arrow::datatypes::{DataType, Field, Schema};
 use control_plane_core::{
-    ColumnSpec, EventType, LineageEvent, MergeEngine, RunId, SnapshotId, StreamTables, TableRef,
+    ColumnSpec, EventType, LineageEvent, MergeEngine, ObjectType, Ontology, RunId, SnapshotId,
+    StreamTables, TableRef,
 };
 use control_plane_postgres::PgControlPlane;
 use control_plane_postgres::fixture::PgFixture;
@@ -27,13 +28,14 @@ use control_plane_postgres::iceberg_catalog::IcebergCatalog;
 use control_plane_postgres::iceberg_inline::{
     current_inline_version, inline_append, write_inline_delta,
 };
+use control_plane_postgres::iceberg_landing::{InlineLimits, land_cdc};
 use control_plane_postgres::iceberg_mirror::{
     arm_consolidate_trigger, bump_consolidate_trigger, ensure_table, next_snapshot,
 };
 use control_plane_postgres::iceberg_sql_catalog::SqlCatalog;
 use control_plane_postgres::read_files_as_batches;
 use loom_test_seed::local_sql_catalog;
-use sqlx::PgPool;
+use sqlx::{AssertSqlSafe, PgPool};
 
 fn tref(schema: &str, name: &str) -> TableRef {
     TableRef {
@@ -418,5 +420,155 @@ async fn inline_only_all_tombstoned_fold_truncates() {
     assert!(
         live.is_none(),
         "the truncate end-capped the folded inline rows, got {live:?}"
+    );
+}
+
+/// THE FIX (#700): a bulk Parquet land must hash the CDC identity into the SAME
+/// bucket its inline history already lives in, not round-robin by row index —
+/// otherwise the two tiers disagree on which bucket a key's events live in, and
+/// the per-identity `order by loom_offset` fold (no bucket key —
+/// `consolidate.rs:316`, `serving.rs:429-431`/`:487-492`) can rank a stale
+/// inline row above the new bulk-landed one. This proves the wrong answer is
+/// gone on BOTH the served merge-on-read and the post-`consolidate_table`
+/// physical base.
+///
+/// The deterministic skew: seed `+I id val=100` (offset 0, in the key's hashed
+/// bucket `h`), then two CDC `update`s — each writes a `-U`/`+U` PAIR
+/// (`emit_cdc_delta`), so the inline tier's offsets for the key run `0, 1, 2,
+/// 3, 4` (max **4**, not 2). A bulk land of a newer image for the key, forced
+/// through the Parquet route by a zero inline byte limit, with `stream_buckets:
+/// None, cdc: None` (no redeclare — `claim_stream_mode` returns the
+/// already-recorded 2 buckets), then lands: pre-fix at round-robin bucket `0`,
+/// offset `0`; post-fix hashed into `h`, offset `5`. Two premises are asserted
+/// against the REAL readback before either answer is checked, or the test can
+/// pass vacuously: `h != 0` (else the bulk row lands in the key's own bucket
+/// and wins even unfixed), and the inline tier's max offset for the key is `>
+/// 0` (else trimming the two `update`s later would leave a genuine offset-0 tie
+/// broken by scan order — flaky both pre- and post-fix).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bulk_landed_cdc_row_wins_over_a_skewed_inline_history() {
+    let fx = PgFixture::shared();
+    let (cp, pool, catalog, _wh) = setup(fx).await;
+    let table = tref("cdc", "skew");
+
+    let tid = declare_cdc_table(&cp, &pool, &table).await;
+
+    // id = 1 hashes to a non-zero bucket under this fixture's 2-bucket CDC
+    // declare (verified below against the real readback, not assumed).
+    let id: i64 = 1;
+    inline_append(&pool, &table, &cols(), &row(id, 100), lin(), None, None)
+        .await
+        .expect("seed inline append");
+
+    // Premise 1: the key's hashed bucket must NOT be bucket 0 — a lone bulk row
+    // lands at round-robin bucket `0 % 2 == 0`, so if the key also hashed to 0
+    // it would win even on unfixed code and the test would prove nothing.
+    let hashed_bucket: i32 = sqlx::query_scalar(AssertSqlSafe(format!(
+        "select loom_bucket from iceberg_mirror.inline_{tid} where \"id\" = $1 limit 1"
+    )))
+    .bind(id)
+    .fetch_one(&pool)
+    .await
+    .expect("read back id's hashed bucket");
+    assert_ne!(
+        hashed_bucket, 0,
+        "premise: id {id} must hash to a bucket other than 0, or the bulk row's \
+         round-robin bucket 0 would coincide with it and the skew would not take"
+    );
+
+    // Two CDC updates: each writes a -U/+U pair, so the inline tier's offsets
+    // for `id` run 0 (the seed +I), 1,2 (first update), 3,4 (second update).
+    update(&pool, &table, id, 100, 200).await;
+    update(&pool, &table, id, 200, 300).await;
+
+    // Premise 2: the inline tier's max offset for `id` must be > 0 (here, 4) —
+    // otherwise a later trim of the two updates would leave a genuine rank-1
+    // tie at offset 0 between the seed +I and the bulk row, broken by scan
+    // order rather than by the fix.
+    let max_inline_offset: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+        "select max(loom_offset) from iceberg_mirror.inline_{tid} where \"id\" = $1"
+    )))
+    .bind(id)
+    .fetch_one(&pool)
+    .await
+    .expect("read back id's max inline offset");
+    assert_eq!(
+        max_inline_offset, 4,
+        "premise: two CDC updates (each a -U/+U pair) after the seed +I must \
+         leave the inline tier's max offset at 4 for id {id}"
+    );
+
+    // Identity on `id` so `build_merge_view` takes `Precedence::Offset` — it
+    // requires BOTH an ontology identity AND kind='cdc'.
+    cp.define_type(
+        ObjectType::build("Type_cdc_skew", ("cdc", "skew"))
+            .prop_req("id", "Long")
+            .prop_req("val", "Long")
+            .identity("id")
+            .done(),
+    )
+    .await
+    .expect("define_type");
+
+    // Bulk-land a newer image for `id` — forced through the Parquet route by a
+    // zero inline byte limit — with no redeclare (`stream_buckets: None, cdc:
+    // None`): `claim_stream_mode` returns the already-recorded 2 buckets, so
+    // this still routes through `land_parquet_stream`, not a CDC redeclare.
+    land_cdc(
+        &pool,
+        &catalog,
+        &table,
+        &cols(),
+        arrow_cols(),
+        vec![row(id, 999)],
+        InlineLimits {
+            inline_byte_limit: 0,
+            flush_byte_threshold: i64::MAX,
+        },
+        lin(),
+        None,
+        None,
+        &[],
+    )
+    .await
+    .expect("bulk land a newer image for id");
+
+    // Assert 1: the SERVED read (merge-on-read, no consolidate) returns the
+    // newer bulk-landed row, not the stale inline history.
+    let ice = IcebergCatalog::new(pool.clone());
+    let served = engine_serving::execute_query(
+        &ice,
+        "SELECT \"id\", \"val\" FROM \"cdc\".\"skew\" ORDER BY \"id\"",
+        None,
+    )
+    .await
+    .expect("execute_query");
+    assert_eq!(
+        rows_sorted(&served),
+        vec![(id, 999)],
+        "the served read must return the bulk-landed current row, not a stale inline image"
+    );
+
+    // Assert 2: after `consolidate_table` makes the fold durable, the
+    // POST-CONSOLIDATE base holds the same current row.
+    let snap = engine_serving::consolidate_table(&cp, &catalog, &pool, &table)
+        .await
+        .expect("consolidate after the bulk land");
+    assert!(
+        snap > 0,
+        "the fold committed a real new snapshot, got {snap}"
+    );
+    let files = ice
+        .files_with_stats(&table, SnapshotId(snap))
+        .await
+        .expect("files_with_stats");
+    let paths: Vec<String> = files.into_iter().map(|f| f.path).collect();
+    let (_schema, batches) = read_files_as_batches(&catalog, &table, &paths)
+        .await
+        .expect("read the post-consolidate base");
+    assert_eq!(
+        rows_sorted(&batches),
+        vec![(id, 999)],
+        "the post-consolidate base must hold the bulk-landed current row, not a stale inline image"
     );
 }
