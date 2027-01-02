@@ -982,7 +982,21 @@ impl TableProvider for IcebergMirrorTableProvider {
         limit: Option<usize>,
     ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
         let kept = prune_files(&self.schema, filters, &self.files);
-        let source = Arc::new(ParquetSource::new(self.schema.clone()));
+        let mut source = ParquetSource::new(self.schema.clone());
+        // Use the full mirror schema for pruning, before projecting columns.
+        // Keep the residual filter above the scan for evolved files and any
+        // predicates the statistics cannot resolve.
+        if let Some(predicate) =
+            datafusion::logical_expr::utils::conjunction(filters.iter().cloned())
+            && let Ok(physical) = create_physical_expr(
+                &predicate,
+                &DFSchema::try_from(self.schema.clone())?,
+                &ExecutionProps::new(),
+            )
+        {
+            source = source.with_predicate(physical);
+        }
+        let source = Arc::new(source);
         let store_url = match kept.first() {
             Some(f) => object_store_url_for(&f.path)?,
             None => ObjectStoreUrl::local_filesystem(),

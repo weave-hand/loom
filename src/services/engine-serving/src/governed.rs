@@ -3,7 +3,7 @@
 //! directly in the query plan, matching `query-api::sql::filter_sql`'s SQL semantics.
 //! See git history: 2026-06-24-engine-serving-execution-wire-design.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -20,7 +20,7 @@ use datafusion::execution::context::{ExecutionProps, SQLOptions, SessionConfig, 
 use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
 use datafusion::execution::memory_pool::GreedyMemoryPool;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-use datafusion::logical_expr::{TableProviderFilterPushDown, TableType, not};
+use datafusion::logical_expr::{Operator, TableProviderFilterPushDown, TableType, not};
 use datafusion::physical_expr::{
     PhysicalExpr, create_physical_expr,
     expressions::{Column, lit as phys_lit},
@@ -171,12 +171,9 @@ pub fn policy_for(catalog: &GovernedCatalog, table: &TableRef) -> TablePolicy {
 /// denied columns, masked columns) to an inner serving provider. No code path returns
 /// a denied column, an unmasked masked value, or a filter-excluded row.
 ///
-/// Enforcement is *by construction*, not by trusting the client SQL: `scan` always
-/// scans the inner provider over its FULL schema and all rows (ignoring the client
-/// projection/filter/limit for the inner read), applies the policy row filters over
-/// that full schema (so a filter may reference a denied column), THEN drops denied
-/// columns and replaces masked columns with the `'***'` literal. The client's SQL
-/// only ever sees the governed output.
+/// The inner scan receives only required columns, trusted policy predicates
+/// and safe client predicates. Recheck the policy before projecting the
+/// governed schema. An inexact provider may return every row.
 #[derive(Debug)]
 pub struct GovernedTableProvider {
     inner: Arc<dyn TableProvider>,
@@ -212,6 +209,42 @@ impl GovernedTableProvider {
             governed_schema,
         })
     }
+
+    /// A visible name alone is insufficient. Evaluating a fallible cast, UDF
+    /// or arithmetic expression before the policy could expose excluded rows
+    /// through errors. Only forward simple comparisons and null tests.
+    fn safe_client_filter(&self, expr: &Expr) -> bool {
+        let visible = |e: &Expr| {
+            matches!(e, Expr::Column(c)
+            if c.relation.is_none()
+            && self.governed_schema.index_of(&c.name).is_ok()
+            && !self.policy.masked.contains(&c.name))
+        };
+        match expr {
+            Expr::BinaryExpr(b) => match b.op {
+                Operator::And | Operator::Or => {
+                    self.safe_client_filter(&b.left) && self.safe_client_filter(&b.right)
+                }
+                Operator::Eq
+                | Operator::NotEq
+                | Operator::Lt
+                | Operator::LtEq
+                | Operator::Gt
+                | Operator::GtEq => {
+                    (visible(&b.left) && matches!(b.right.as_ref(), Expr::Literal(..)))
+                        || (visible(&b.right) && matches!(b.left.as_ref(), Expr::Literal(..)))
+                }
+                _ => false,
+            },
+            Expr::IsNull(e) | Expr::IsNotNull(e) => visible(e),
+            Expr::Between(b) => {
+                visible(&b.expr)
+                    && matches!(b.low.as_ref(), Expr::Literal(..))
+                    && matches!(b.high.as_ref(), Expr::Literal(..))
+            }
+            _ => false,
+        }
+    }
 }
 
 #[async_trait]
@@ -234,38 +267,56 @@ impl TableProvider for GovernedTableProvider {
         &self,
         state: &dyn Session,
         projection: Option<&Vec<usize>>,
-        _filters: &[Expr],
+        filters: &[Expr],
         limit: Option<usize>,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
-        // 1. Inner scan over the FULL schema, all rows — governance must see every
-        //    column (a row filter may reference a denied one) and every row (before
-        //    any client predicate). The client projection/filter/limit are NOT pushed
-        //    into the inner scan; correctness over the pushdown optimization.
-        let inner_schema = self.inner.schema();
-        let mut plan = self.inner.scan(state, None, &[], None).await?;
+        let requested = match projection {
+            Some(indices) => Arc::new(self.governed_schema.project(indices)?),
+            None => self.governed_schema.clone(),
+        };
+        let policy = row_filters_conjunction(&self.policy.row_filters)
+            .map_err(|e| DataFusionError::Plan(e.to_string()))?;
+        let schema = self.inner.schema();
+        let mut needed = BTreeSet::new();
+        for field in requested.fields() {
+            if !self.policy.masked.contains(field.name()) {
+                needed.insert(schema.index_of(field.name())?);
+            }
+        }
+        // Only the policy may require a denied or masked source column.
+        if let Some(expr) = &policy {
+            for column in expr.column_refs() {
+                needed.insert(schema.index_of(&column.name)?);
+            }
+        }
+        let projection = needed.into_iter().collect();
+        let candidates: Vec<_> = policy
+            .iter()
+            .chain(filters.iter().filter(|f| self.safe_client_filter(f)))
+            .collect();
+        let support = self.inner.supports_filters_pushdown(&candidates)?;
+        let pushed: Vec<_> = candidates
+            .into_iter()
+            .zip(support)
+            .filter(|(_, mode)| *mode != TableProviderFilterPushDown::Unsupported)
+            .map(|(filter, _)| filter.clone())
+            .collect();
+        let mut plan = self
+            .inner
+            .scan(state, Some(&projection), &pushed, None)
+            .await?;
 
-        // 2. Row-filter FilterExec over the inner schema (may reference denied cols).
-        //    Building the physical predicate can fail closed → surface as a plan error.
-        if let Some(expr) = row_filters_conjunction(&self.policy.row_filters)
-            .map_err(|e| DataFusionError::Plan(e.to_string()))?
-        {
+        // Never trust pushdown for enforcement. Resolve names on the actual
+        // scan schema since the projection changes physical column indices.
+        let inner_schema = plan.schema();
+        if let Some(expr) = policy {
             let df_schema = DFSchema::try_from(inner_schema.clone())?;
             let phys = create_physical_expr(&expr, &df_schema, &ExecutionProps::new())?;
             plan = Arc::new(FilterExec::try_new(phys, plan)?);
         }
 
-        // 3. Governed projection: denied columns dropped, masked columns replaced with
-        //    the `'***'` literal, honoring the client projection (over GOVERNED field
-        //    indices). Each output column resolves against the FILTERED inner plan by
-        //    name (masked → literal, else the inner column at its by-name index).
-        let governed = self.governed_schema.clone();
-        let indices: Vec<usize> = match projection {
-            Some(p) => p.clone(),
-            None => (0..governed.fields().len()).collect(),
-        };
-        let mut proj: Vec<ProjectionExpr> = Vec::with_capacity(indices.len());
-        for gi in indices {
-            let field = governed.field(gi);
+        let mut proj = Vec::with_capacity(requested.fields().len());
+        for field in requested.fields() {
             let name = field.name().to_string();
             let expr: Arc<dyn PhysicalExpr> = if self.policy.masked.contains(&name) {
                 phys_lit(DfScalar::Utf8(Some(MASK_MARKER.to_string())))
@@ -279,7 +330,7 @@ impl TableProvider for GovernedTableProvider {
         }
         plan = Arc::new(ProjectionExec::try_new(proj, plan)?);
 
-        // 4. Client limit (the only client hint we honor, applied AFTER governance).
+        // A limit below the policy could discard eligible rows.
         if let Some(n) = limit {
             plan = Arc::new(GlobalLimitExec::new(plan, 0, Some(n)));
         }

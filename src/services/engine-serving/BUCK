@@ -505,3 +505,22 @@ loom_fixture_test(
         "//third-party:uuid",
     ],
 )
+
+rust_test(
+    name = "pushdown",
+    crate = "pushdown",
+    srcs = ["tests/pushdown.rs"],
+    crate_root = "tests/pushdown.rs",
+    edition = "2024",
+    deps = [
+        ":engine-serving",
+        "//src/control-plane/core:core",
+        "//src/control-plane/postgres:postgres",
+        "//third-party:arrow",
+        "//third-party:async-trait",
+        "//third-party:datafusion",
+        "//third-party:parquet",
+        "//third-party:tempfile",
+        "//third-party:tokio",
+    ],
+)
