@@ -24,6 +24,15 @@ fn the_lost_identity_refusal_classifies_as_a_conflict() {
                 "got: {m}"
             );
             assert!(m.contains("s.t"), "the message must name the table: {m}");
+            assert!(
+                m.starts_with(TABLE_IDENTITY_LOST_PREFIX),
+                "the Conflict message must START at the prefix — ingest echoes it \
+                 verbatim to HTTP clients: {m}"
+            );
+            assert!(
+                !m.contains("PreconditionFailed"),
+                "the vendored crate's ErrorKind name must not reach an API client: {m}"
+            );
         }
         other => panic!("expected Conflict, got {other:?}"),
     }

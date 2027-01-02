@@ -93,11 +93,16 @@ pub const TABLE_IDENTITY_LOST_PREFIX: &str = "table identity lost:";
 /// Map a commit error out of the catalog: the lost-identity refusal becomes a typed
 /// `Conflict` (which ingest renders as a 400 with this message); everything else
 /// keeps today's `Backend` boxing, because the retry loops key on the iceberg kind.
+/// The `Conflict` message is normalized to START at [`TABLE_IDENTITY_LOST_PREFIX`] —
+/// `iceberg::Error`'s `Display` prefixes the message with its `ErrorKind` (e.g.
+/// `"PreconditionFailed => "`), and `ingest`'s HTTP layer echoes a `Conflict` message
+/// verbatim to the client, so that vendored-crate internal name must never ride along.
 pub fn commit_error(e: Error) -> control_plane_core::ControlPlaneError {
-    if e.to_string().contains(TABLE_IDENTITY_LOST_PREFIX) {
-        control_plane_core::ControlPlaneError::Conflict(e.to_string())
-    } else {
-        crate::backend(e)
+    match e.to_string().split_once(TABLE_IDENTITY_LOST_PREFIX) {
+        Some((_, tail)) => control_plane_core::ControlPlaneError::Conflict(format!(
+            "{TABLE_IDENTITY_LOST_PREFIX}{tail}"
+        )),
+        None => crate::backend(e),
     }
 }
 
