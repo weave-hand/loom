@@ -90,6 +90,17 @@ pub struct TableWitness {
 /// `backend` wraps it back, so only the `Display` string survives.
 pub const TABLE_IDENTITY_LOST_PREFIX: &str = "table identity lost:";
 
+/// Map a commit error out of the catalog: the lost-identity refusal becomes a typed
+/// `Conflict` (which ingest renders as a 400 with this message); everything else
+/// keeps today's `Backend` boxing, because the retry loops key on the iceberg kind.
+pub fn commit_error(e: Error) -> control_plane_core::ControlPlaneError {
+    if e.to_string().contains(TABLE_IDENTITY_LOST_PREFIX) {
+        control_plane_core::ControlPlaneError::Conflict(e.to_string())
+    } else {
+        crate::backend(e)
+    }
+}
+
 /// Build the terminal lost-identity refusal for `ident`, explaining `detail`.
 ///
 /// Deliberately NOT `.with_retryable(true)`: every retry loop above this point
@@ -420,7 +431,9 @@ impl SqlCatalog {
     ///
     /// On a lost CAS (`rows_affected() == 0`) returns a retryable
     /// `CatalogCommitConflicts` error WITHOUT touching `tx` — the caller decides
-    /// whether to roll back.
+    /// whether to roll back. Any OTHER error (e.g. the lost-table-identity refusal,
+    /// which fires after `write_mirror` has already projected rows) may leave staged
+    /// rows on `tx`; the caller must roll it back regardless of which error it sees.
     pub(crate) async fn do_update_table_in_tx(
         &self,
         tx: &mut sqlx::Transaction<'_, Postgres>,
@@ -451,7 +464,10 @@ impl SqlCatalog {
     ///
     /// On a lost CAS (`rows_affected() == 0`) returns a retryable
     /// `CatalogCommitConflicts` error WITHOUT touching `tx` — the caller decides
-    /// whether to roll back.
+    /// whether to roll back. Any OTHER error (e.g. the lost-table-identity refusal
+    /// below, which fires AFTER `write_mirror` has already projected rows onto `tx`)
+    /// may leave staged rows on `tx`; the caller must roll it back regardless of
+    /// which error it sees.
     #[expect(
         clippy::too_many_arguments,
         reason = "one cohesive PG-only commit tail: the tx + the staged table and its two \

@@ -184,6 +184,15 @@ rust_test(
 )
 
 rust_test(
+    name = "table-witness-classify",
+    crate = "table_witness_classify",
+    srcs = ["tests/table_witness_classify.rs"],
+    crate_root = "tests/table_witness_classify.rs",
+    edition = "2024",
+    deps = [":postgres", "//src/control-plane/core:core", "//third-party:iceberg"],
+)
+
+rust_test(
     name = "iceberg-schema-evolution",
     crate = "iceberg_schema_evolution",
     srcs = ["tests/iceberg_schema_evolution.rs"],

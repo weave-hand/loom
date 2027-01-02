@@ -32,7 +32,7 @@ use crate::iceberg_mirror::{
     reconcile_and_project, stamp_schema_version,
 };
 use crate::iceberg_schema_evolution::{SchemaPlan, classify_schema_change};
-use crate::iceberg_sql_catalog::{CommitExtras, InlineEndCap, SqlCatalog};
+use crate::iceberg_sql_catalog::{CommitExtras, InlineEndCap, SqlCatalog, commit_error};
 use crate::iceberg_type::{iceberg_physical_type, mirror_column_type};
 use crate::iceberg_writer::append_batches_with_extras;
 use crate::mv_floor::EndCapIntent;
@@ -349,7 +349,7 @@ pub(crate) async fn append_parquet_snapshot(
 
     append_batches_with_extras(catalog, &ice_table, batches, extras)
         .await
-        .map_err(backend)?;
+        .map_err(commit_error)?;
 
     Ok(IcebergCatalog::new(pool.clone())
         .current_snapshot(table)
@@ -1231,7 +1231,7 @@ async fn land_parquet_stream(
             }
             Err(e) => {
                 drop(tx.rollback().await);
-                return Err(backend(e));
+                return Err(commit_error(e));
             }
         }
     }
