@@ -400,8 +400,8 @@ async fn pg_first_declare(
 ///
 /// One consequence this does NOT fix: dropping a CDC base and redeclaring it CDC again will
 /// find ITS OWN old changelog still sitting there (a drop does not cascade to the changelog)
-/// and refuse the redeclare. Cascading the drop is a follow-up, not this guard's job — this
-/// guard only tells genuinely pre-existing data apart from a normal first declare.
+/// and refuse the redeclare. Cascading the drop is a follow-up (#726), not this guard's job —
+/// this guard only tells genuinely pre-existing data apart from a normal first declare.
 ///
 /// `Validation`, never `Backend`/`Conflict`, naming `{clog.schema}.{clog.name}`.
 async fn pg_refuse_changelog_adoption(
@@ -421,9 +421,9 @@ async fn pg_refuse_changelog_adoption(
     pg_refuse_declare_over_data(&mut *conn, clog_tid)
         .await
         .map_err(|err| match err {
-            ControlPlaneError::Validation(_) => ControlPlaneError::Validation(format!(
+            ControlPlaneError::Validation(detail) => ControlPlaneError::Validation(format!(
                 "cannot declare a CDC table whose changelog name {}.{} already names a table \
-                 with data (no silent adoption of a pre-existing table as a changelog)",
+                 with data (no silent adoption of a pre-existing table as a changelog): {detail}",
                 clog.schema, clog.name
             )),
             other => other,

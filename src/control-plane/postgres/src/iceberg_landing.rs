@@ -1050,9 +1050,9 @@ async fn land_parquet(
     //
     // Every other PARQUET write path already takes this guard (`write_steps`,
     // `IcebergTx::commit`, `overwrite_with_cap`); `land_parquet`'s batch branch was the last
-    // Parquet path without it. The set of write paths is NOT complete: the inline tier
-    // (`iceberg_inline`) carries no equivalent refusal, and `land_cdc` routes a small enough
-    // write there instead of here — tracked separately (see #703).
+    // Parquet path without it. The inline tier carries its own equivalent refusal,
+    // `crate::stream::pg_refuse_changelog_target`, called inside the write's own transaction
+    // in `iceberg_inline::inline_append_decl` and `::write_inline_delta`.
     //
     // The legitimate changelog writer is `iceberg_flush::flush_locked_cdc`, which commits both
     // the base and changelog tables through `append_batches_on_tx` directly and never through

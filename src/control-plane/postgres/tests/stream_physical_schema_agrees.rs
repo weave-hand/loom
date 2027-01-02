@@ -218,9 +218,9 @@ async fn a_batch_land_into_a_framed_table_is_refused() {
 /// never called `pg_refuse_stream_target` (`write_steps`, `IcebergTx::commit`, and
 /// `overwrite_with_cap` all do), so this landed straight into framed storage. Must be
 /// refused with the registry's `stream-table target refused:` prefix, not silently
-/// accepted (Task 4's `physical schema disagrees:` guard would otherwise have been the
-/// only thing standing between this write and a panic/silent-drop in
-/// `coerce_batch_to_ice`).
+/// accepted (`assert_physical_schema_agrees`'s `physical schema disagrees:` guard would
+/// otherwise have been the only thing standing between this write and a panic/silent-drop
+/// in `coerce_batch_to_ice`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_batch_land_direct_at_a_cdc_changelog_table_is_refused() {
     let fx = PgFixture::shared();
@@ -256,10 +256,11 @@ async fn a_batch_land_direct_at_a_cdc_changelog_table_is_refused() {
 
 /// CDC FLUSH path, too FEW fields on the CHANGELOG. `flush_locked_cdc` loads BOTH the base
 /// and the `<base>__changelog` Iceberg tables and coerces a batch against each, against the
-/// same framed `full_columns` view — so it carries Task 4's exposure twice over, at a site
-/// neither Parquet landing guard covers.
+/// same framed `full_columns` view — so it carries `assert_physical_schema_agrees`'s
+/// exposure twice over, at a site neither Parquet landing guard covers.
 ///
-/// The arrangement is the generic one Task 4's guard exists for, applied to the changelog:
+/// The arrangement is the generic one `assert_physical_schema_agrees` exists for, applied
+/// to the changelog:
 /// `ensure_iceberg_table` is create-if-absent and no-ops on an EXISTING table, and the
 /// changelog's name is COMPUTED (`changelog_table_ref`), not reserved — so a CDC declaration
 /// adopts whatever already sits under that name, framed or not. This test plants an unframed
@@ -427,6 +428,34 @@ async fn a_small_inline_land_at_a_cdc_changelog_is_refused() {
         "the base table's flush must still succeed after the refused changelog write — the \
          wedge must be gone, not merely reported; got {flush_res:?}"
     );
+
+    // A SECOND flush, after the first has populated the changelog's mirror with the real
+    // framed column set. `refuse_unframed_changelog`'s name comparison short-circuits on
+    // `clog_live.is_empty()`, which is exactly the state every OTHER CDC test leaves the
+    // changelog in after a single flush — so only a second flush against a now-populated
+    // changelog's mirror actually runs the comparison for real. Without this, a future
+    // reordering of the user-then-framing column order in either `full_columns` or the
+    // changelog's committed projection would wedge every CDC table after its first flush,
+    // and the whole suite would stay green.
+    let (_schema, more_batches) = body(3);
+    inline_append(
+        &pool,
+        &table,
+        &columns(),
+        &more_batches[0],
+        lineage(),
+        None,
+        None,
+    )
+    .await
+    .expect("seed more base inline rows");
+    let second_flush_res = flush_table(&catalog, &pool, &table, RunId(uuid::Uuid::new_v4())).await;
+    assert!(
+        second_flush_res.is_ok(),
+        "a second flush, against the now-populated changelog mirror, must also succeed — \
+         this is the only path that exercises refuse_unframed_changelog's name comparison \
+         against a non-empty changelog; got {second_flush_res:?}"
+    );
 }
 
 /// A direct `inline_append` addressed at a CDC table's durable changelog (#703) — the
@@ -553,8 +582,13 @@ async fn a_cdc_declare_over_a_pre_existing_changelog_named_table_is_refused() {
     );
 
     // The refused first-declare must not have stamped the changelog pointer on `s.t`'s
-    // registry row. The whole first-declare transaction may roll back on refusal, in which
-    // case there is no row at all rather than a row with a NULL pointer — accept either.
+    // registry row. The refusal propagates via `?` out of `pg_first_declare`, which runs
+    // inside the whole first-declare transaction, so the rejection rolls the entire attempt
+    // back — including `pg_declare_cdc`'s own insert — leaving no row at all, not a row with
+    // a NULL pointer. `assert!(clog_ptr.is_none())` is the stronger pin than accepting
+    // `Some(None)` too: a `kind='cdc'` row with a NULL `changelog_table_id` is a
+    // half-declared state the feed path cannot serve, and this assertion would catch the
+    // refusal ever failing to roll the transaction back.
     let clog_ptr: Option<Option<i64>> = sqlx::query_scalar(sqlx::AssertSqlSafe(
         "select st.changelog_table_id from stream.stream_table st \
          join iceberg_mirror.table t on t.table_id = st.table_id \
@@ -566,9 +600,9 @@ async fn a_cdc_declare_over_a_pre_existing_changelog_named_table_is_refused() {
     .await
     .expect("query s.t's stream_table row");
     assert!(
-        clog_ptr.is_none() || clog_ptr == Some(None),
-        "a refused CDC declare must not have stamped s.t's changelog_table_id pointer; got \
-         {clog_ptr:?}"
+        clog_ptr.is_none(),
+        "a refused CDC declare must not leave s.t's stream_table row at all (the whole \
+         first-declare transaction must roll back); got {clog_ptr:?}"
     );
 }
 
@@ -624,12 +658,13 @@ async fn a_repeated_cdc_declare_does_not_trip_the_adoption_guard() {
     .expect("land cdc");
 }
 
-/// Diagnosis for an ALREADY-poisoned deployment (#703 Task 5): the CDC flush must NAME an
+/// Diagnosis for an ALREADY-poisoned deployment (#703): the CDC flush must NAME an
 /// already-unframed changelog mirror, not fail opaquely with the iceberg-evolution error.
-/// Tasks 1-4 close the doors that let a changelog's mirror go unframed in the first place —
-/// this test re-creates the pre-fix POISONED state directly (the inline door those tasks
-/// closed can no longer be reached), by planting a bare `[id]` mirror projection on the
-/// changelog's own `iceberg_mirror.column` rows, bypassing every write-path guard.
+/// The inline and declare guards close the doors that let a changelog's mirror go unframed
+/// in the first place — this test re-creates the pre-fix POISONED state directly (the
+/// inline door those guards closed can no longer be reached), by planting a bare `[id]`
+/// mirror projection on the changelog's own `iceberg_mirror.column` rows, bypassing every
+/// write-path guard.
 ///
 /// Ordering is load-bearing: the poisoned column row is projected at `at0` — the SAME
 /// snapshot `ensure_table` allocates for both the base and the changelog mirror rows, and
