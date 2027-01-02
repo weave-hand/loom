@@ -62,3 +62,15 @@ fn documents_exactly_the_expected_routes() {
     let doc = ingest::build_openapi();
     assert_eq!(documented(&doc), expected());
 }
+
+#[test]
+fn health_routes_are_not_documented() {
+    let doc = ingest::build_openapi();
+    let paths = documented(&doc);
+    for p in ["/livez", "/readyz"] {
+        assert!(
+            !paths.iter().any(|(_, path)| path.as_str() == p),
+            "{p} is an infrastructure probe and must stay out of the OpenAPI catalog"
+        );
+    }
+}
