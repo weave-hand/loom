@@ -32,11 +32,11 @@ use tower::ServiceExt;
 fn protected(state: AppState, pg: Arc<PgControlPlane>) -> Router {
     protect(
         router(state),
-        AuthState {
-            auth: pg,
-            session_ttl: Duration::from_secs(3600),
-            lockout: service_runtime::LockoutPolicy::default(),
-        },
+        AuthState::new(
+            pg,
+            Duration::from_secs(3600),
+            service_runtime::LockoutPolicy::default(),
+        ),
     )
 }
 

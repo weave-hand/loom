@@ -30,10 +30,44 @@ pub struct Subject(pub SubjectId);
 
 /// Shared state for the auth routes + middleware.
 #[derive(Clone)]
+#[expect(
+    clippy::partial_pub_fields,
+    reason = "clock is deliberately the one private field, so AuthState::new is the only way \
+              to install a Clock; auth/session_ttl/lockout stay pub for external readers"
+)]
 pub struct AuthState {
     pub auth: Arc<dyn Auth + Send + Sync>,
     pub session_ttl: Duration,
     pub lockout: LockoutPolicy,
+    /// Time source for every auth-surface deadline check. `SystemClock` unless a
+    /// test swaps it via [`AuthState::with_clock`]; private so `new` is the only
+    /// way to build an `AuthState`, and the only thing that installs a clock.
+    clock: Arc<dyn crate::Clock + Send + Sync>,
+}
+
+impl AuthState {
+    /// Build the auth state for a service's routers, on the system clock.
+    #[must_use]
+    pub fn new(
+        auth: Arc<dyn Auth + Send + Sync>,
+        session_ttl: Duration,
+        lockout: LockoutPolicy,
+    ) -> Self {
+        Self {
+            auth,
+            session_ttl,
+            lockout,
+            clock: Arc::new(crate::SystemClock),
+        }
+    }
+
+    /// Replace the time source. Tests only — production never moves off
+    /// `SystemClock`.
+    #[must_use]
+    pub fn with_clock(mut self, clock: Arc<dyn crate::Clock + Send + Sync>) -> Self {
+        self.clock = clock;
+        self
+    }
 }
 
 /// Map a control-plane error to an HTTP status. Centralised so the reserved
@@ -121,7 +155,7 @@ pub async fn require_auth(State(st): State<AuthState>, mut req: Request, next: N
         return unauthorized();
     };
     let hash = token_sha256(&token);
-    match resolve_bearer(st.auth.as_ref(), &hash, OffsetDateTime::now_utc()).await {
+    match resolve_bearer(st.auth.as_ref(), &hash, st.clock.now()).await {
         Ok(Some(sid)) => {
             req.extensions_mut().insert(Subject(sid));
             next.run(req).await
@@ -166,7 +200,7 @@ struct LoginResp {
     tag = "auth",
 )]
 async fn login(State(st): State<AuthState>, axum::Json(req): axum::Json<LoginReq>) -> Response {
-    let now = OffsetDateTime::now_utc();
+    let now = st.clock.now();
     let cred = match st.auth.find_password_credential(&req.username).await {
         Ok(Some(c)) => c,
         // Unknown or disabled user: burn comparable time, then the same 401.
@@ -341,6 +375,7 @@ struct ServiceAccountState {
     auth: Arc<dyn Auth + Send + Sync>,
     cp: Arc<dyn ControlPlane>,
     max_ttl: Duration,
+    clock: Arc<dyn crate::Clock + Send + Sync>,
 }
 
 /// 403 unless the verified subject holds the reserved `admin` role. Matches the
@@ -508,7 +543,7 @@ async fn mint_token(
     let Ok(ttl_time) = time::Duration::try_from(ttl) else {
         return (StatusCode::BAD_REQUEST, "ttl_secs too large").into_response();
     };
-    let expires = OffsetDateTime::now_utc() + ttl_time;
+    let expires = st.clock.now() + ttl_time;
     let token = crate::generate_session_token();
     let hash = token_sha256(&token);
     match st
@@ -627,6 +662,7 @@ pub fn service_account_routes(
         auth: auth.auth.clone(),
         cp,
         max_ttl,
+        clock: auth.clock.clone(),
     };
     protect(
         Router::new()

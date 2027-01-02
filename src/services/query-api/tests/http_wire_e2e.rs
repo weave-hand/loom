@@ -143,11 +143,11 @@ async fn run_wire_vertical(backend: WireBackend) {
     let intruder_token = session_token(&backend.cp, "intruder").await;
 
     // Wrap the query router with the auth gate (mirrors the binary's main.rs).
-    let auth = AuthState {
-        auth: backend.cp.clone(),
-        session_ttl: std::time::Duration::from_secs(3600),
-        lockout: service_runtime::LockoutPolicy::default(),
-    };
+    let auth = AuthState::new(
+        backend.cp.clone(),
+        std::time::Duration::from_secs(3600),
+        service_runtime::LockoutPolicy::default(),
+    );
     let protected_query = protect(backend.query, auth);
 
     let (ingest_url, _ig) = spawn_http(backend.ingest).await;

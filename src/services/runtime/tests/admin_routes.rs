@@ -25,11 +25,11 @@ fn states(cp: Arc<MemoryControlPlane>) -> (AdminState, AuthState) {
             auth: cp.clone(),
             cp: cp.clone(),
         },
-        AuthState {
-            auth: cp,
-            session_ttl: Duration::from_secs(3600),
-            lockout: service_runtime::LockoutPolicy::default(),
-        },
+        AuthState::new(
+            cp,
+            Duration::from_secs(3600),
+            service_runtime::LockoutPolicy::default(),
+        ),
     )
 }
 

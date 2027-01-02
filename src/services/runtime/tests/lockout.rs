@@ -9,15 +9,17 @@ use axum::body::Body;
 use axum::extract::Request;
 use control_plane_core::{Auth, LockoutPolicy, NewUser, Redacted, SubjectId};
 use control_plane_memory::MemoryControlPlane;
-use service_runtime::{AuthState, hash_password, login_routes};
+use service_runtime::{AuthState, TestClock, hash_password, login_routes};
+use time::OffsetDateTime;
 use tower::ServiceExt;
 
 fn state(cp: Arc<MemoryControlPlane>, lockout: LockoutPolicy) -> AuthState {
-    AuthState {
-        auth: cp,
-        session_ttl: Duration::from_secs(3600),
-        lockout,
-    }
+    AuthState::new(cp, Duration::from_secs(3600), lockout)
+}
+
+/// The same state, but on a clock the test drives.
+fn state_at(cp: Arc<MemoryControlPlane>, lockout: LockoutPolicy, clock: &TestClock) -> AuthState {
+    state(cp, lockout).with_clock(Arc::new(clock.clone()))
 }
 
 async fn seed(cp: &MemoryControlPlane, user: &str, pw: &str) {
@@ -95,6 +97,9 @@ async fn success_before_threshold_resets_counter() {
     );
 }
 
+/// The lock expires once the configured duration has passed — asserted on an
+/// injected clock, so no real time elapses and the argon2id verify latency that
+/// used to blow the 200 ms budget under `-j 8` is irrelevant (#675).
 #[tokio::test]
 async fn lock_auto_expires_after_duration() {
     let cp = Arc::new(MemoryControlPlane::new(Duration::from_millis(300)));
@@ -102,21 +107,46 @@ async fn lock_auto_expires_after_duration() {
     let policy = LockoutPolicy {
         threshold: 2,
         window: time::Duration::minutes(10),
-        lockout_duration: time::Duration::milliseconds(200),
+        lockout_duration: time::Duration::minutes(5),
     };
+    let clock = TestClock::new(OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap());
+
+    // Two failures at t0 → locked until t0 + 5m.
     for _ in 0..2 {
-        login(login_routes(state(cp.clone(), policy)), "al", "wrong").await;
+        assert_eq!(
+            login(
+                login_routes(state_at(cp.clone(), policy, &clock)),
+                "al",
+                "wrong"
+            )
+            .await,
+            axum::http::StatusCode::UNAUTHORIZED
+        );
     }
-    // locked now
+    // Still t0: the correct password is rejected because the account is locked.
     assert_eq!(
-        login(login_routes(state(cp.clone(), policy)), "al", "right").await,
-        axum::http::StatusCode::UNAUTHORIZED
+        login(
+            login_routes(state_at(cp.clone(), policy, &clock)),
+            "al",
+            "right"
+        )
+        .await,
+        axum::http::StatusCode::UNAUTHORIZED,
+        "locked at t0"
     );
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    // lock expired → correct password logs in
+
+    clock.advance(time::Duration::minutes(5) + time::Duration::milliseconds(1));
+
+    // The lock deadline has passed on the injected clock → the correct password works.
     assert_eq!(
-        login(login_routes(state(cp.clone(), policy)), "al", "right").await,
-        axum::http::StatusCode::OK
+        login(
+            login_routes(state_at(cp.clone(), policy, &clock)),
+            "al",
+            "right"
+        )
+        .await,
+        axum::http::StatusCode::OK,
+        "lock expired on the injected clock, with no real time elapsed"
     );
 }
 

@@ -36,11 +36,11 @@ fn app(cp: Arc<PgControlPlane>) -> axum::Router {
         auth: cp.clone() as Arc<dyn Auth + Send + Sync>,
         cp: cp.clone() as Arc<dyn ControlPlane>,
     };
-    let auth = AuthState {
-        auth: cp as Arc<dyn Auth + Send + Sync>,
-        session_ttl: Duration::from_secs(3600),
-        lockout: service_runtime::LockoutPolicy::default(),
-    };
+    let auth = AuthState::new(
+        cp,
+        Duration::from_secs(3600),
+        service_runtime::LockoutPolicy::default(),
+    );
     admin_routes(admin, auth)
 }
 
@@ -54,11 +54,11 @@ fn full_app(
         auth: cp.clone() as Arc<dyn Auth + Send + Sync>,
         cp: cp.clone() as Arc<dyn ControlPlane>,
     };
-    let auth = AuthState {
-        auth: cp.clone() as Arc<dyn Auth + Send + Sync>,
-        session_ttl: Duration::from_secs(3600),
-        lockout: service_runtime::LockoutPolicy::default(),
-    };
+    let auth = AuthState::new(
+        cp.clone(),
+        Duration::from_secs(3600),
+        service_runtime::LockoutPolicy::default(),
+    );
     let qapi = protect(
         router(AppState {
             cp: cp as Arc<dyn ControlPlane>,

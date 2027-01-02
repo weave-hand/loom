@@ -19,11 +19,24 @@ async fn whoami(subject: Subject) -> String {
 fn app(cp: Arc<MemoryControlPlane>) -> Router {
     protect(
         Router::new().route("/whoami", get(whoami)),
-        AuthState {
-            auth: cp,
-            session_ttl: Duration::from_secs(3600),
-            lockout: service_runtime::LockoutPolicy::default(),
-        },
+        AuthState::new(
+            cp,
+            Duration::from_secs(3600),
+            service_runtime::LockoutPolicy::default(),
+        ),
+    )
+}
+
+/// The same protected app, but on a clock the test drives.
+fn app_at(cp: Arc<MemoryControlPlane>, clock: &service_runtime::TestClock) -> Router {
+    protect(
+        Router::new().route("/whoami", get(whoami)),
+        AuthState::new(
+            cp,
+            Duration::from_secs(3600),
+            service_runtime::LockoutPolicy::default(),
+        )
+        .with_clock(Arc::new(clock.clone())),
     )
 }
 
@@ -79,6 +92,37 @@ async fn expired_token_is_401() {
     .await
     .unwrap();
     assert_eq!(bearer(app(cp), Some(token)).await, StatusCode::UNAUTHORIZED);
+}
+
+/// `require_auth` resolves the bearer against the injected clock, not wall time:
+/// a session that is live right now is rejected once the clock is moved past its
+/// expiry, with no real time elapsed.
+#[tokio::test]
+async fn require_auth_reads_the_injected_clock() {
+    let cp = Arc::new(MemoryControlPlane::new(Duration::from_millis(300)));
+    let token = "clockwork";
+    let t0 = OffsetDateTime::now_utc();
+    cp.create_session(
+        &SubjectId("alice".into()),
+        &token_sha256(token),
+        t0 + time::Duration::hours(1),
+    )
+    .await
+    .unwrap();
+
+    let clock = service_runtime::TestClock::new(t0);
+    assert_eq!(
+        bearer(app_at(cp.clone(), &clock), Some(token)).await,
+        StatusCode::OK,
+        "live at t0"
+    );
+
+    clock.advance(time::Duration::hours(2));
+    assert_eq!(
+        bearer(app_at(cp, &clock), Some(token)).await,
+        StatusCode::UNAUTHORIZED,
+        "the session expired on the injected clock, so require_auth must reject it"
+    );
 }
 
 async fn seed_service_token(

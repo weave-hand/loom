@@ -326,11 +326,11 @@ pub async fn get_with_retention(
             gc_retention,
             naming: query_api::lineage_filter::local_naming(),
         }),
-        AuthState {
-            auth: cp.clone(),
-            session_ttl: std::time::Duration::from_secs(3600),
-            lockout: service_runtime::LockoutPolicy::default(),
-        },
+        AuthState::new(
+            cp.clone(),
+            std::time::Duration::from_secs(3600),
+            service_runtime::LockoutPolicy::default(),
+        ),
     );
     let res = app
         .oneshot(
@@ -375,11 +375,11 @@ pub async fn get_ndjson(
             gc_retention: TEST_GC_RETENTION,
             naming: query_api::lineage_filter::local_naming(),
         }),
-        AuthState {
-            auth: cp.clone(),
-            session_ttl: std::time::Duration::from_secs(3600),
-            lockout: service_runtime::LockoutPolicy::default(),
-        },
+        AuthState::new(
+            cp.clone(),
+            std::time::Duration::from_secs(3600),
+            service_runtime::LockoutPolicy::default(),
+        ),
     );
     let res = app
         .oneshot(
@@ -472,11 +472,11 @@ pub async fn get_unauth(
             gc_retention: TEST_GC_RETENTION,
             naming: query_api::lineage_filter::local_naming(),
         }),
-        AuthState {
-            auth: cp.clone(),
-            session_ttl: std::time::Duration::from_secs(3600),
-            lockout: service_runtime::LockoutPolicy::default(),
-        },
+        AuthState::new(
+            cp.clone(),
+            std::time::Duration::from_secs(3600),
+            service_runtime::LockoutPolicy::default(),
+        ),
     );
     let res = app
         .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
@@ -1461,11 +1461,11 @@ pub async fn post_search(
             gc_retention: TEST_GC_RETENTION,
             naming: query_api::lineage_filter::local_naming(),
         }),
-        AuthState {
-            auth: cp.clone(),
-            session_ttl: std::time::Duration::from_secs(3600),
-            lockout: service_runtime::LockoutPolicy::default(),
-        },
+        AuthState::new(
+            cp.clone(),
+            std::time::Duration::from_secs(3600),
+            service_runtime::LockoutPolicy::default(),
+        ),
     );
     let res = app
         .oneshot(
@@ -1512,11 +1512,11 @@ pub async fn post_action_raw(
             gc_retention: TEST_GC_RETENTION,
             naming: query_api::lineage_filter::local_naming(),
         }),
-        AuthState {
-            auth: cp.clone(),
-            session_ttl: std::time::Duration::from_secs(3600),
-            lockout: service_runtime::LockoutPolicy::default(),
-        },
+        AuthState::new(
+            cp.clone(),
+            std::time::Duration::from_secs(3600),
+            service_runtime::LockoutPolicy::default(),
+        ),
     );
     let res = app
         .oneshot(
@@ -1565,11 +1565,11 @@ pub async fn post_action_text(
             gc_retention: TEST_GC_RETENTION,
             naming: query_api::lineage_filter::local_naming(),
         }),
-        AuthState {
-            auth: cp.clone(),
-            session_ttl: std::time::Duration::from_secs(3600),
-            lockout: service_runtime::LockoutPolicy::default(),
-        },
+        AuthState::new(
+            cp.clone(),
+            std::time::Duration::from_secs(3600),
+            service_runtime::LockoutPolicy::default(),
+        ),
     );
     let res = app
         .oneshot(
