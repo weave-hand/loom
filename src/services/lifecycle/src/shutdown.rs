@@ -261,7 +261,15 @@ where
         biased;
         res = work => res,
         () = sd.drain_deadline() => {
+            // `drain_deadline` fires at signal + delay + bound, so the true
+            // give-up time is `delay_ms + timeout_ms`, not `timeout_ms` alone
+            // — reporting `bound()` on its own under-reports by the delay on
+            // exactly the path an operator most needs the real number (work
+            // was severed). Named separately rather than pre-summed so the
+            // line stays diagnosable: a non-zero `delay_ms` on a surprising
+            // timeout points straight at `LOOM_SHUTDOWN_DELAY_MS`.
             tracing::error!(
+                delay_ms = u64::try_from(sd.delay().as_millis()).unwrap_or(u64::MAX),
                 timeout_ms = u64::try_from(sd.bound().as_millis()).unwrap_or(u64::MAX),
                 "graceful shutdown timed out; exiting with work still in flight"
             );

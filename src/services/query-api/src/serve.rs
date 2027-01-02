@@ -16,10 +16,13 @@ pub async fn serve(
     direct: Arc<dyn ControlPlane>,
     auth: service_runtime::AuthState,
     engine_socket: String,
-    // The already-built Postgres readiness check rather than a `PgPool`:
-    // query-api deliberately carries no `//third-party:sqlx` dependency, so the
-    // caller (which already holds the pool) builds it.
-    pg_ready: Arc<dyn service_runtime::ReadyCheck>,
+    // Already-built readiness checks rather than a `PgPool`: query-api
+    // deliberately carries no `//third-party:sqlx` dependency, so the
+    // Postgres check is built by the caller (which already holds the pool).
+    // Generalised from a single `pg_ready` check to the caller's full list so
+    // `main` can also hand in the shutdown check — checks the caller owns, in
+    // registration order.
+    checks: Vec<Arc<dyn service_runtime::ReadyCheck>>,
     listener: tokio::net::TcpListener,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), BoxErr> {
@@ -94,10 +97,12 @@ pub async fn serve(
     // `composite_e2e.rs`'s `assert_probes_are_ungated`, and the fallback masking
     // it by `loom_ui_e2e::assert_unknown_path_404` (`//src/ui/e2e:login`, the real
     // composition with the bundle mounted).
-    .merge(service_runtime::health_routes(vec![
-        pg_ready,
-        crate::health::engine_ready_check(health_flight),
-    ]));
+    .merge(service_runtime::health_routes(
+        checks
+            .into_iter()
+            .chain([crate::health::engine_ready_check(health_flight)])
+            .collect(),
+    ));
 
     let app = with_web_layers(app, &env, direct);
 

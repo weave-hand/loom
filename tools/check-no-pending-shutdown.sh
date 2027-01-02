@@ -3,7 +3,9 @@
 # That is a future which never resolves, so the graceful-shutdown plumbing behind
 # it can never fire and the process is SIGKILLed at the end of its container
 # termination grace period — the defect fixed in #587. Binaries must use
-# `Shutdown::install(...)` + `.signalled()` from `loom_lifecycle` instead.
+# `Shutdown::install(...)` from `loom_lifecycle`, then hand `.signalled()` to
+# the readiness flip / admin listener and `.draining()` (signal + any
+# pre-drain delay) to the serve future — never `pending()` for either.
 #
 # `service_runtime::serve()` legitimately uses it (it is the explicit "serve until
 # the process is killed" helper, used only by test support), so the check is scoped
@@ -26,7 +28,8 @@ for f in "$@"; do
     esac
     if grep -nE "$pat" "$f" >/dev/null; then
         echo "error: $f calls pending() — a shutdown source that never resolves."
-        echo "       use service_runtime::Shutdown::install(...) + .signalled() (see #587)."
+        echo "       use service_runtime::Shutdown::install(...), then .signalled() for"
+        echo "       readiness/admin and .draining() for the serve future (see #587, #709)."
         grep -nE "$pat" "$f" | sed 's/^/         /'
         status=1
     fi

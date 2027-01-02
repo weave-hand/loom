@@ -20,7 +20,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // killing the process outright. SIGTERM is what container runtimes send;
     // SIGINT covers an interactive `^C`. `run_bounded` (below) later stops a
     // wedged request from holding the process past the grace period.
-    let shutdown = service_runtime::Shutdown::install(service_runtime::shutdown_timeout(&env)?);
+    //
+    // `with_delay` wires in `LOOM_SHUTDOWN_DELAY_MS`: readiness flips to 503 at
+    // `shutdown.signalled()` — the signal itself — while the HTTP listener stays
+    // open and serving until `shutdown.draining()`, signal + delay, so kube-proxy
+    // and the gateway have that window to stop routing here before the listener
+    // closes. `run_bounded`'s own give-up deadline now spans signal + delay + the
+    // drain bound, so the pre-drain wait does not eat into the drain budget.
+    let shutdown = service_runtime::Shutdown::install(service_runtime::shutdown_timeout(&env)?)
+        .with_delay(service_runtime::shutdown_delay(&env)?);
 
     let ctx = match service_runtime::bootstrap(&env).await? {
         service_runtime::Boot::Migrated => return Ok(()),
@@ -50,8 +58,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             cp,
             ctx.auth.clone(),
             ctx.max_ttl,
+            vec![service_runtime::shutdown_ready_check(&shutdown)],
             listener,
-            shutdown.signalled(),
+            // `draining()`, not `signalled()`: the listener must stay open
+            // through the pre-drain delay, or axum drops it the instant the
+            // signal fires and the delay is pointless (#709).
+            shutdown.draining(),
         )),
     )
     .await

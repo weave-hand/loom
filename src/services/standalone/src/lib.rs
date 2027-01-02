@@ -204,10 +204,24 @@ fn spawn_ingest(
     let auth = http.auth.clone();
     let pool = http.pool.clone();
     let max_ttl = http.max_ttl;
+    // No extra checks and `shutdown` passed through untouched: the composite's
+    // drain is deliberately unbounded, and its fan-out already fires on the
+    // first task to exit (see `serve_composite`), so there is no routing lag
+    // for a pre-drain delay to wait out here.
     tasks.spawn(async move {
         (
             "ingest",
-            ingest::serve(&cfg, pool, cp, auth, max_ttl, listener, shutdown).await,
+            ingest::serve(
+                &cfg,
+                pool,
+                cp,
+                auth,
+                max_ttl,
+                Vec::new(),
+                listener,
+                shutdown,
+            )
+            .await,
         )
     });
 }
@@ -225,12 +239,16 @@ fn spawn_query_api(
     let cp = http.cp.clone();
     let auth = http.auth.clone();
     // query-api carries no sqlx dependency, so its `/readyz` Postgres check is
-    // built here from the shared pool (a `PgPool` is an Arc'd handle).
-    let pg_ready = service_runtime::pg_ready_check(http.pool.clone());
+    // built here from the shared pool (a `PgPool` is an Arc'd handle). No
+    // shutdown check and `shutdown` passed through untouched: the composite's
+    // drain is deliberately unbounded, and its fan-out already fires on the
+    // first task to exit (see `serve_composite`), so there is no routing lag
+    // for a pre-drain delay to wait out here.
+    let checks = vec![service_runtime::pg_ready_check(http.pool.clone())];
     tasks.spawn(async move {
         (
             "query-api",
-            query_api::serve(&cfg, cp, auth, socket, pg_ready, listener, shutdown).await,
+            query_api::serve(&cfg, cp, auth, socket, checks, listener, shutdown).await,
         )
     });
 }
