@@ -2,13 +2,16 @@
 //! pick the small ones, stream them via Flight, rewrite coalesced to object store,
 //! and commit the swap over CompactTable. Zero Postgres — the engine owns it.
 //!
-//! A CDC table's `__changelog` is framed (`loom_bucket`/`loom_offset`), so an
-//! undivided rewrite would merge rows from different buckets into one file —
-//! the per-bucket `loom_offset` sequence the changelog feed's resume cursor
-//! depends on assumes one bucket per file. [`write_set`] splits the fetched
-//! batches by bucket group (Task 1's `bucket_group::partition_by_bucket`) so
-//! each output file stays single-bucket; an unframed table's batches are
-//! written undivided, as before.
+//! A CDC table's `__changelog` is framed (`loom_bucket`/`loom_offset`).
+//! [`write_set`] splits the fetched batches by bucket group
+//! (`bucket_group::partition_by_bucket`) so each output file stays
+//! single-bucket, keeping every output file's `loom_bucket`/`loom_offset`
+//! min/max bound tight — which can only tighten (never loosen) the
+//! `PruningPredicate` a DataFusion scan over the changelog table builds from
+//! per-file stats. That is a scan-efficiency and forward-safety property, not
+//! a feed-correctness requirement: the feed's resume cursor filters above the
+//! provider's full-table scan and never consults per-file stats. An unframed
+//! table's batches are written undivided, as before.
 use std::sync::Arc;
 
 use arrow::array::RecordBatch;
@@ -74,12 +77,11 @@ pub async fn handle_compact(ctx: &CompactCtx, job: Job) -> std::result::Result<(
     };
     let arrow_schema = first.schema();
 
-    let writes = write_set(&batches).map_err(|e| {
-        JobFailure::retry(
-            ctx.worker_tuning.backoff(attempts),
-            format!("partition by bucket: {e}"),
-        )
-    })?;
+    // A missing/mistyped `loom_bucket` column, or one absent from a later
+    // batch, is a malformed delta — deterministic, so Abandon (a retry
+    // cannot succeed).
+    let writes = write_set(&batches)
+        .map_err(|e| JobFailure::abandon(format!("partition by bucket: {e}")))?;
 
     let new_files = write_groups(ctx, &schema, &name, &arrow_schema, writes, attempts).await?;
 
@@ -99,10 +101,9 @@ pub async fn handle_compact(ctx: &CompactCtx, job: Job) -> std::result::Result<(
 /// per [`bucket_group::BucketGroup`](crate::bucket_group::BucketGroup) when the
 /// fetched batches carry `loom_bucket` framing, or one entry covering all of
 /// `batches` undivided for an unframed table, exactly as before. Each entry's
-/// dir segment is built from its own fresh `uuid::Uuid::new_v4()` — one fresh
-/// run id per group, so no group's output directory can be a prefix of
-/// another's — `write_dataset` discovers its outputs by listing its own
-/// `dir_prefix`.
+/// dir segment is built from its own fresh `uuid::Uuid::new_v4()`, so each
+/// group writes into its own directory; `write_dataset` then lists that
+/// directory to discover its own outputs.
 fn write_set(batches: &[RecordBatch]) -> Result<Vec<(String, Vec<RecordBatch>)>, ArrowError> {
     match partition_by_bucket(batches)? {
         Some(groups) => Ok(groups

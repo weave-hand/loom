@@ -624,6 +624,10 @@ async fn changelog_table_now_eligible() {
 /// `land_parquet_stream` (never the batch `land_parquet` arm
 /// `pg_refuse_stream_target` guards), so the trigger IS evaluated on the
 /// base's own commit tail each time.
+///
+/// This is a regression pin, not a prover: it is GREEN BEFORE AND AFTER
+/// #480's predicate change, since the base's own `table_id` disjunct was
+/// never touched by that change.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cdc_base_still_skips() {
     let fx = PgFixture::shared();

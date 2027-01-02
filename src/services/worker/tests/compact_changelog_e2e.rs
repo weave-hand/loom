@@ -1,8 +1,12 @@
 //! A CDC table's `__changelog` Iceberg table under small-file compaction (#480):
-//! the changelog is framed (`loom_bucket`/`loom_offset`/`loom_change_kind`), and a
-//! naive undivided coalesce would merge rows from different buckets into one output
-//! file — corrupting the per-bucket `loom_offset` ordering the feed's resume cursor
-//! depends on. `handle_compact` must instead write one coalesced file PER bucket.
+//! the changelog is framed (`loom_bucket`/`loom_offset`/`loom_change_kind`), and
+//! `handle_compact` writes one coalesced file PER bucket. That split is a
+//! scan-efficiency and forward-safety property — it keeps each output file's
+//! `loom_bucket`/`loom_offset` min/max bound tight, which can only tighten
+//! (never loosen) the `PruningPredicate` a DataFusion scan over the changelog
+//! table builds from per-file stats — not a feed-correctness requirement: the
+//! feed's resume cursor filters above the provider's full-table scan and
+//! never consults per-file stats.
 //!
 //! `changelog_small_files_coalesce_one_file_per_bucket` proves the per-bucket split
 //! itself: single-bucket outputs, one file per distinct bucket, and row-set identity
@@ -11,11 +15,12 @@
 //! `changelog_feed_cursor_spans_compaction` is a GUARD, not a prover: it stays green
 //! even under an undivided single-file coalesce, because one file still carries
 //! every row at the right `(bucket, offset)` and the feed's ordered read does not
-//! care how many physical files back a bucket. Its value is catching a READ
-//! regression on the rewritten files (the feed reads through
-//! `IcebergMirrorTableProvider`, name-based with no field-id remap) — not proving
-//! the per-bucket split exists. See Step 5b's sabotage for what does discriminate
-//! it: dropping a bucket's output file from the commit.
+//! care how many physical files back a bucket — consistent with the split being a
+//! scan-efficiency/forward-safety property rather than a feed-correctness one. Its
+//! value is catching a READ regression on the rewritten files (the feed reads
+//! through `IcebergMirrorTableProvider`, name-based with no field-id remap) — not
+//! proving the per-bucket split exists. See Step 5b's sabotage for what does
+//! discriminate it: dropping a bucket's output file from the commit.
 //!
 //! Narrowing: the spec asks for a `GET /objects/{type}/changes` cursor; this
 //! exercises the gRPC `changelog_feed` RPC underneath it. query-api's HTTP cursor

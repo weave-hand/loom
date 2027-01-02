@@ -71,6 +71,19 @@ fn one_batch_spanning_two_buckets_splits_row_wise() {
 }
 
 #[test]
+fn a_single_shared_bucket_yields_one_group_with_all_rows() {
+    let batches = [framed(&[1, 2, 3], &[Some(0), Some(0), Some(0)])];
+    let groups = partition_by_bucket(&batches)
+        .expect("no error")
+        .expect("framed schema yields groups");
+
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].bucket, Some(0));
+    let ids: Vec<i64> = groups[0].batches.iter().flat_map(ids_of).collect();
+    assert_eq!(ids, vec![1, 2, 3]);
+}
+
+#[test]
 fn groups_merge_across_batches_in_batch_order() {
     let batches = [
         framed(&[1, 2], &[Some(0), Some(1)]),
