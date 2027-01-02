@@ -9,19 +9,22 @@ use axum::Router;
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
 use axum::http::{HeaderValue, Method};
 use tower_http::cors::CorsLayer;
-use tower_http::services::{ServeDir, ServeFile};
+use tower_http::services::ServeDir;
 
-/// Attach a `ServeDir` SPA fallback rooted at `ui_dir` (serving `index.html` for
-/// unmatched routes). When `ui_dir` is `None`, the router is returned unchanged so
-/// the pure-API deploy is unaffected. Real routes on `router` take precedence —
-/// the static service is only the *fallback*.
+/// Attach a `ServeDir` rooted at `ui_dir` as the router's fallback service. `ServeDir`
+/// serves `/` as `index.html` and any other real file under the directory; any other
+/// path is an empty-body 404, exactly like the API-only deploy — so a missing route
+/// fails loudly instead of returning a cheerful 200 that would make probe regressions
+/// (e.g. `/livez`/`/readyz`) pass vacuously. The UI needs no path fallback: it routes
+/// entirely in the URL fragment, which never reaches the server. (The one difference
+/// from the API-only deploy is the non-GET case: `ServeDir` answers 405 for an
+/// unmatched method where a fallback-less router answers 404.) When `ui_dir` is
+/// `None`, the router is returned unchanged so the pure-API deploy is unaffected.
+/// Real routes on `router` take precedence — the static service is only the
+/// *fallback*.
 pub fn with_static(router: Router, ui_dir: Option<PathBuf>) -> Router {
     match ui_dir {
-        Some(dir) => {
-            let index = dir.join("index.html");
-            let serve = ServeDir::new(dir).fallback(ServeFile::new(index));
-            router.fallback_service(serve)
-        }
+        Some(dir) => router.fallback_service(ServeDir::new(dir)),
         None => router,
     }
 }
