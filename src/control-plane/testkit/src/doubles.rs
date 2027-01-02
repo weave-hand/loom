@@ -159,6 +159,46 @@ impl ControlPlane for DelegatingControlPlane {
     }
 }
 
+/// Generates a whole `#[async_trait] impl $trait for $ty<F>` from a declarative
+/// list of method signatures, each followed by `;` instead of a body. Every
+/// generated method's body is the single faulting expression
+/// `Err((self.fault)())` — the shared behavior of every method on both
+/// [`FaultAcl`] and [`FaultAuth`].
+///
+/// This is the "whole-item" `macro_rules!` shape, not the "single-method-inside
+/// a hand-written impl" shape: `macro_rules!` expands this invocation to a
+/// complete, ordinary `impl` item *before* `#[async_trait]` ever runs, so the
+/// attribute proc-macro sees a ordinary impl it can process normally. (The
+/// other shape — invoking a `macro_rules!` for just one method's body inside a
+/// hand-written `#[async_trait] impl { ... }` — does not work: the attribute
+/// macro runs first and sees unexpanded macro-call tokens instead of methods.)
+///
+/// Every method signature is still listed explicitly, in trait-declaration
+/// order, so the set of implemented methods is as visible here as it was
+/// written out longhand — only the repeated `{ Err((self.fault)()) }` body and
+/// `async fn` ceremony is collapsed.
+macro_rules! faulting_impl {
+    (
+        impl $trait:ident for $ty:ident<F> {
+            $(
+                async fn $method:ident(&self $(, $arg:ident : $argty:ty)* $(,)?) -> $ret:ty;
+            )*
+        }
+    ) => {
+        #[async_trait]
+        impl<F> $trait for $ty<F>
+        where
+            F: Fn() -> ControlPlaneError + Send + Sync + 'static,
+        {
+            $(
+                async fn $method(&self, $($arg: $argty),*) -> $ret {
+                    Err((self.fault)())
+                }
+            )*
+        }
+    };
+}
+
 /// A faulting [`Acl`] double: every method returns `Err((self.fault)())`. The
 /// factory is re-invoked on every call (not cached), since `ControlPlaneError`
 /// is not `Clone`.
@@ -176,86 +216,48 @@ where
     }
 }
 
-#[async_trait]
-impl<F> Acl for FaultAcl<F>
-where
-    F: Fn() -> ControlPlaneError + Send + Sync + 'static,
-{
-    async fn define_subject(&self, _id: &SubjectId) -> Result<()> {
-        Err((self.fault)())
-    }
-    async fn define_role(&self, _id: &RoleId) -> Result<()> {
-        Err((self.fault)())
-    }
-    async fn assign_role(&self, _subject: &SubjectId, _role: &RoleId) -> Result<()> {
-        Err((self.fault)())
-    }
-    async fn has_role(&self, _subject: &SubjectId, _role: &RoleId) -> Result<bool> {
-        Err((self.fault)())
-    }
-    async fn list_roles(&self) -> Result<Vec<RoleId>> {
-        Err((self.fault)())
-    }
-    async fn unassign_role(&self, _subject: &SubjectId, _role: &RoleId) -> Result<()> {
-        Err((self.fault)())
-    }
-    async fn add_role_inheritance(&self, _role: &RoleId, _inherits: &RoleId) -> Result<()> {
-        Err((self.fault)())
-    }
-    async fn remove_role_inheritance(&self, _role: &RoleId, _inherits: &RoleId) -> Result<()> {
-        Err((self.fault)())
-    }
-    async fn grant(
-        &self,
-        _role: &RoleId,
-        _action: Action,
-        _target: PolicyTarget,
-        _effect: Effect,
-    ) -> Result<()> {
-        Err((self.fault)())
-    }
-    async fn revoke(&self, _role: &RoleId, _action: Action, _target: &PolicyTarget) -> Result<()> {
-        Err((self.fault)())
-    }
-    async fn list_grants(&self, _role: &RoleId, _page: PageReq) -> Result<Page<Grant>> {
-        Err((self.fault)())
-    }
-    async fn roles_of(&self, _subject: &SubjectId, _page: PageReq) -> Result<Page<RoleId>> {
-        Err((self.fault)())
-    }
-    async fn delete_role(&self, _role: &RoleId) -> Result<()> {
-        Err((self.fault)())
-    }
-    async fn set_policy(&self, _role: &RoleId, _action: Action, _policy: Policy) -> Result<()> {
-        Err((self.fault)())
-    }
-    async fn clear_policy(
-        &self,
-        _role: &RoleId,
-        _action: Action,
-        _target: &PolicyTarget,
-    ) -> Result<()> {
-        Err((self.fault)())
-    }
-    async fn list_policies(&self, _role: &RoleId, _page: PageReq) -> Result<Page<RolePolicy>> {
-        Err((self.fault)())
-    }
-    async fn check(
-        &self,
-        _subject: &SubjectId,
-        _action: Action,
-        _target: &PolicyTarget,
-    ) -> Result<Decision> {
-        Err((self.fault)())
-    }
-    async fn policies_for(
-        &self,
-        _subject: &SubjectId,
-        _action: Action,
-        _target: &PolicyTarget,
-        _page: PageReq,
-    ) -> Result<Page<Policy>> {
-        Err((self.fault)())
+faulting_impl! {
+    impl Acl for FaultAcl<F> {
+        async fn define_subject(&self, _id: &SubjectId) -> Result<()>;
+        async fn define_role(&self, _id: &RoleId) -> Result<()>;
+        async fn assign_role(&self, _subject: &SubjectId, _role: &RoleId) -> Result<()>;
+        async fn has_role(&self, _subject: &SubjectId, _role: &RoleId) -> Result<bool>;
+        async fn list_roles(&self) -> Result<Vec<RoleId>>;
+        async fn unassign_role(&self, _subject: &SubjectId, _role: &RoleId) -> Result<()>;
+        async fn add_role_inheritance(&self, _role: &RoleId, _inherits: &RoleId) -> Result<()>;
+        async fn remove_role_inheritance(&self, _role: &RoleId, _inherits: &RoleId) -> Result<()>;
+        async fn grant(
+            &self,
+            _role: &RoleId,
+            _action: Action,
+            _target: PolicyTarget,
+            _effect: Effect,
+        ) -> Result<()>;
+        async fn revoke(&self, _role: &RoleId, _action: Action, _target: &PolicyTarget) -> Result<()>;
+        async fn list_grants(&self, _role: &RoleId, _page: PageReq) -> Result<Page<Grant>>;
+        async fn roles_of(&self, _subject: &SubjectId, _page: PageReq) -> Result<Page<RoleId>>;
+        async fn delete_role(&self, _role: &RoleId) -> Result<()>;
+        async fn set_policy(&self, _role: &RoleId, _action: Action, _policy: Policy) -> Result<()>;
+        async fn clear_policy(
+            &self,
+            _role: &RoleId,
+            _action: Action,
+            _target: &PolicyTarget,
+        ) -> Result<()>;
+        async fn list_policies(&self, _role: &RoleId, _page: PageReq) -> Result<Page<RolePolicy>>;
+        async fn check(
+            &self,
+            _subject: &SubjectId,
+            _action: Action,
+            _target: &PolicyTarget,
+        ) -> Result<Decision>;
+        async fn policies_for(
+            &self,
+            _subject: &SubjectId,
+            _action: Action,
+            _target: &PolicyTarget,
+            _page: PageReq,
+        ) -> Result<Page<Policy>>;
     }
 }
 
@@ -276,114 +278,70 @@ where
     }
 }
 
-#[async_trait]
-impl<F> Auth for FaultAuth<F>
-where
-    F: Fn() -> ControlPlaneError + Send + Sync + 'static,
-{
-    async fn create_user(&self, _user: &NewUser) -> Result<()> {
-        Err((self.fault)())
-    }
-    async fn find_password_credential(
-        &self,
-        _username: &str,
-    ) -> Result<Option<PasswordCredential>> {
-        Err((self.fault)())
-    }
-    async fn create_session(
-        &self,
-        _subject: &SubjectId,
-        _token_sha256: &[u8; 32],
-        _expires_at: time::OffsetDateTime,
-    ) -> Result<()> {
-        Err((self.fault)())
-    }
-    async fn resolve_session(
-        &self,
-        _token_sha256: &[u8; 32],
-        _now: time::OffsetDateTime,
-    ) -> Result<Option<SubjectId>> {
-        Err((self.fault)())
-    }
-    async fn revoke_session(&self, _token_sha256: &[u8; 32]) -> Result<()> {
-        Err((self.fault)())
-    }
-    async fn has_any_user(&self) -> Result<bool> {
-        Err((self.fault)())
-    }
-    async fn is_bootstrap_sealed(&self) -> Result<bool> {
-        Err((self.fault)())
-    }
-    async fn seal_bootstrap(&self) -> Result<()> {
-        Err((self.fault)())
-    }
-    async fn list_users(&self, _page: PageReq) -> Result<Page<UserSummary>> {
-        Err((self.fault)())
-    }
-    async fn set_user_disabled(&self, _username: &str, _disabled: bool) -> Result<()> {
-        Err((self.fault)())
-    }
-    async fn update_password(
-        &self,
-        _subject: &SubjectId,
-        _new_phc: &Redacted<String>,
-    ) -> Result<()> {
-        Err((self.fault)())
-    }
-    async fn password_phc_for_subject(
-        &self,
-        _subject: &SubjectId,
-    ) -> Result<Option<Redacted<String>>> {
-        Err((self.fault)())
-    }
-    async fn revoke_subject_sessions(
-        &self,
-        _subject: &SubjectId,
-        _keep: Option<&[u8; 32]>,
-    ) -> Result<()> {
-        Err((self.fault)())
-    }
-    async fn record_failed_login(
-        &self,
-        _username: &str,
-        _now: time::OffsetDateTime,
-        _policy: LockoutPolicy,
-    ) -> Result<()> {
-        Err((self.fault)())
-    }
-    async fn reset_failed_logins(&self, _username: &str) -> Result<()> {
-        Err((self.fault)())
-    }
-    async fn create_service_account(&self, _account: &NewServiceAccount) -> Result<()> {
-        Err((self.fault)())
-    }
-    async fn create_service_token(
-        &self,
-        _subject: &SubjectId,
-        _token_sha256: &[u8; 32],
-        _label: &str,
-        _expires_at: time::OffsetDateTime,
-    ) -> Result<()> {
-        Err((self.fault)())
-    }
-    async fn resolve_service_token(
-        &self,
-        _token_sha256: &[u8; 32],
-        _now: time::OffsetDateTime,
-    ) -> Result<Option<SubjectId>> {
-        Err((self.fault)())
-    }
-    async fn revoke_service_token(&self, _token_sha256: &[u8; 32]) -> Result<()> {
-        Err((self.fault)())
-    }
-    async fn list_service_tokens(
-        &self,
-        _subject: &SubjectId,
-        _page: PageReq,
-    ) -> Result<Page<ServiceToken>> {
-        Err((self.fault)())
-    }
-    async fn list_service_accounts(&self, _page: PageReq) -> Result<Page<ServiceAccount>> {
-        Err((self.fault)())
+faulting_impl! {
+    impl Auth for FaultAuth<F> {
+        async fn create_user(&self, _user: &NewUser) -> Result<()>;
+        async fn find_password_credential(
+            &self,
+            _username: &str,
+        ) -> Result<Option<PasswordCredential>>;
+        async fn create_session(
+            &self,
+            _subject: &SubjectId,
+            _token_sha256: &[u8; 32],
+            _expires_at: time::OffsetDateTime,
+        ) -> Result<()>;
+        async fn resolve_session(
+            &self,
+            _token_sha256: &[u8; 32],
+            _now: time::OffsetDateTime,
+        ) -> Result<Option<SubjectId>>;
+        async fn revoke_session(&self, _token_sha256: &[u8; 32]) -> Result<()>;
+        async fn has_any_user(&self) -> Result<bool>;
+        async fn is_bootstrap_sealed(&self) -> Result<bool>;
+        async fn seal_bootstrap(&self) -> Result<()>;
+        async fn list_users(&self, _page: PageReq) -> Result<Page<UserSummary>>;
+        async fn set_user_disabled(&self, _username: &str, _disabled: bool) -> Result<()>;
+        async fn update_password(
+            &self,
+            _subject: &SubjectId,
+            _new_phc: &Redacted<String>,
+        ) -> Result<()>;
+        async fn password_phc_for_subject(
+            &self,
+            _subject: &SubjectId,
+        ) -> Result<Option<Redacted<String>>>;
+        async fn revoke_subject_sessions(
+            &self,
+            _subject: &SubjectId,
+            _keep: Option<&[u8; 32]>,
+        ) -> Result<()>;
+        async fn record_failed_login(
+            &self,
+            _username: &str,
+            _now: time::OffsetDateTime,
+            _policy: LockoutPolicy,
+        ) -> Result<()>;
+        async fn reset_failed_logins(&self, _username: &str) -> Result<()>;
+        async fn create_service_account(&self, _account: &NewServiceAccount) -> Result<()>;
+        async fn create_service_token(
+            &self,
+            _subject: &SubjectId,
+            _token_sha256: &[u8; 32],
+            _label: &str,
+            _expires_at: time::OffsetDateTime,
+        ) -> Result<()>;
+        async fn resolve_service_token(
+            &self,
+            _token_sha256: &[u8; 32],
+            _now: time::OffsetDateTime,
+        ) -> Result<Option<SubjectId>>;
+        async fn revoke_service_token(&self, _token_sha256: &[u8; 32]) -> Result<()>;
+        async fn list_service_tokens(
+            &self,
+            _subject: &SubjectId,
+            _page: PageReq,
+        ) -> Result<Page<ServiceToken>>;
+        async fn list_service_accounts(&self, _page: PageReq) -> Result<Page<ServiceAccount>>;
     }
 }
