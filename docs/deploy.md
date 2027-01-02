@@ -189,13 +189,14 @@ single-node PVC.
 - **Transport security: TLS terminates at the edge (#673).** loom's binaries
   serve **plain HTTP** — no listener in any binary terminates TLS, and there is
   no server-side TLS configuration anywhere in the tree. (rustls *is* linked
-  into every image, but only as the S3/MinIO **client** stack that
-  `object_store`'s `aws` feature pulls in; nothing serves with it.) Terminate at
-  the Gateway, or at any reverse proxy in front of it: the listener holding the
-  certificate lives on the parent `Gateway` object, outside this chart — the
-  same split as `gatewayClassName`. This is the **decided** posture, not a gap.
-  There is no in-cluster loom-to-loom TCP hop to protect either: the engine is a
-  unix-socket sidecar in both the query-api pod and the worker pod
+  into every image, but only as an S3/MinIO **client** stack — `tonic` is built
+  with no TLS feature at all, so the serving side cannot be configured for it
+  even by accident.) Terminate at the Gateway, or at any reverse proxy in front
+  of it: the listener holding the certificate lives on the parent `Gateway`
+  object, outside this chart — the same split as `gatewayClassName`. This is
+  the **decided** posture, not a gap. There is no in-cluster loom-to-loom TCP
+  hop to protect either: the engine is a unix-socket sidecar in both the
+  query-api pod and the worker pod
   (`templates/query-api.yaml` and `templates/worker.yaml` wire
   `LOOM_ENGINE_SOCKET`), so every loom-to-loom call is a pod-local socket.
   Internal mTLS becomes a question only if #576 moves the engine onto TCP, and
@@ -205,16 +206,17 @@ single-node PVC.
   service mesh if that is not acceptable in your cluster.
 - **The Gateway does not front every plaintext listener.** `LOOM_ADMIN_ADDR`
   renders as `0.0.0.0:<adminPort>` on all five containers — ingest, query-api
-  and its engine sidecar, the worker and its engine sidecar — and the worker and
-  engine pods are never fronted by a Gateway at all, so their admin port is
-  protected by the default-deny NetworkPolicy and nothing else. It serves only
-  `/healthz` + `/readyz`, so the exposure is small, but terminating TLS in front
-  of the two HTTP ports has not covered it. Two further query-api listeners are
-  plaintext when enabled, and the chart exposes neither (no value, no
-  containerPort — the operator sets the raw env var): the governed Arrow Flight
-  export (`LOOM_FLIGHT_BIND_ADDR`, whose TLS story is tracked separately by
-  #505) and the external Flight SQL wire (`LOOM_SQL_WIRE_BIND_ADDR`). Put a
-  terminator in front of those too.
+  and its engine sidecar, the worker and its engine sidecar. The route admits
+  exactly one component on exactly one port, so **none** of those five admin
+  ports is behind it: every one of them is protected by the default-deny
+  NetworkPolicy and nothing else. They serve only `/healthz` + `/readyz`, so
+  the exposure is small, but terminating TLS in front of the routed service
+  port has not covered them. Two further query-api listeners are plaintext when
+  enabled, and the chart exposes neither (no value, no containerPort — the
+  operator sets the raw env var): the governed Arrow Flight export
+  (`LOOM_FLIGHT_BIND_ADDR`, whose TLS story is tracked separately by #505) and
+  the external Flight SQL wire (`LOOM_SQL_WIRE_BIND_ADDR`). Put a terminator in
+  front of those too.
 - **Metrics egress is plaintext as well.** When `observability.otlpEndpoint` is
   set, the push is **plaintext gRPC** to the collector port the `allow-otlp`
   NetworkPolicy opens (off by default — see *Observability* above); loom's
@@ -595,9 +597,12 @@ clean shutdown, serve-task error, or startup failure (#278).
 binary directly on an untrusted network is unsupported** — put a
 TLS-terminating reverse proxy in front of `LOOM_QUERY_API_BIND_ADDR` and
 `LOOM_INGEST_BIND_ADDR`, the same terminate-at-the-edge posture the chart takes
-(#673; see *Security posture (defaults)* above). Clients are not the
-limitation: the Python SDK is httpx-based and takes a base URL, so it speaks
-`https://` to that proxy with certificate verification on by default.
+(#673; see *Security posture (defaults)* above). The same goes for every
+optional listener it can bind — `LOOM_ADMIN_ADDR` and the two Flight wires in
+the table below are plaintext here exactly as they are under the chart.
+Clients are not the limitation: the Python SDK is httpx-based and takes a base
+URL, so it speaks `https://` to that proxy with certificate verification on by
+default.
 
 The binary is built the same way as the lean service images:
 
@@ -685,8 +690,8 @@ nor the `LOOM_DB_*` vars — config defaults them to the embedded socket, so
 | Variable | Required | Default | Purpose |
 | --- | --- | --- | --- |
 | `LOOM_DATA_PATH` | yes | — | Root for Parquet/Iceberg data **and** the embedded-Postgres cache (`<path>/cache/pg-<version>/`). |
-| `LOOM_ENGINE_SOCKET` | yes | — | Path to the Unix-domain socket the engine listens on and the other two services connect to. |
-| `LOOM_BIND_ADDR` | yes | — | Required by config parsing but **unused by `loom`** (the composite binds the two dedicated addrs below); set any value. |
+| `LOOM_ENGINE_SOCKET` | yes | — | Path to the Unix-domain socket the engine listens on and that query-api and the worker connect to (ingest has no engine dependency). |
+| `LOOM_BIND_ADDR` | yes | — | Required by config parsing but **unused by `loom`** (the composite binds the two dedicated HTTP addrs below); set any value. |
 | `LOOM_PG_MODE` | no | `external` | Set to `embedded` to start the bundled Postgres automatically. |
 | `LOOM_QUERY_API_BIND_ADDR` | no | `0.0.0.0:8080` | TCP address for the query-api HTTP listener. |
 | `LOOM_INGEST_BIND_ADDR` | no | `0.0.0.0:8081` | TCP address for the ingest HTTP listener. |
