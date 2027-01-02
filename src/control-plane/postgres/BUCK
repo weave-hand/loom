@@ -2070,7 +2070,6 @@ loom_fixture_test(
         ":postgres",
         "//src/control-plane/core:core",
         "//src/testing:seed",
-        "//third-party:iceberg",
         "//third-party:parquet",
         "//third-party:sqlx",
         "//third-party:tokio",
