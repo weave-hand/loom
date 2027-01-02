@@ -29,12 +29,21 @@ pub fn hash_password(password: &str) -> Result<String, AuthError> {
 
 /// Verify a plaintext password against a stored PHC string. `false` on any
 /// parse or verification failure (never panics, never errors).
+///
+/// A *parse* failure is not a wrong password — it is a corrupted stored
+/// verifier, which locks that account out permanently with no way for the user
+/// to tell. It is logged for operators (the error alone; never the PHC, never
+/// the password), while the return value — and so every caller's response —
+/// stays exactly `false` (#599).
 pub fn verify_password(password: &str, phc: &str) -> bool {
     match PasswordHash::new(phc) {
         Ok(parsed) => Argon2::default()
             .verify_password(password.as_bytes(), &parsed)
             .is_ok(),
-        Err(_) => false,
+        Err(e) => {
+            tracing::error!(error = %e, "stored password verifier does not parse");
+            false
+        }
     }
 }
 

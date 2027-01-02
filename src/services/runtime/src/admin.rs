@@ -97,8 +97,14 @@ struct CreateUserResp {
     tag = "admin",
 )]
 async fn create_user(State(st): State<AdminState>, Json(req): Json<CreateUserReq>) -> Response {
-    let Ok(phc) = hash_password(&req.password) else {
-        return (StatusCode::INTERNAL_SERVER_ERROR, "password hashing failed").into_response();
+    let phc = match hash_password(&req.password) {
+        Ok(p) => p,
+        Err(e) => {
+            // Same status + body as before; the discarded `AuthError` detail now
+            // reaches the operator (#599).
+            tracing::error!(error = %e, "password hashing fault");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "password hashing failed").into_response();
+        }
     };
     let subject = SubjectId(req.username.clone());
     let created = match st
@@ -255,8 +261,14 @@ async fn reset_password(
     Path(username): Path<String>,
     Json(req): Json<ResetPasswordReq>,
 ) -> Response {
-    let Ok(new_phc) = hash_password(&req.new) else {
-        return (StatusCode::INTERNAL_SERVER_ERROR, "password hashing failed").into_response();
+    let new_phc = match hash_password(&req.new) {
+        Ok(p) => p,
+        Err(e) => {
+            // Same status + body as before; the discarded `AuthError` detail now
+            // reaches the operator (#599).
+            tracing::error!(error = %e, "password hashing fault");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "password hashing failed").into_response();
+        }
     };
     let subject = SubjectId(username);
     if let Err(e) = st

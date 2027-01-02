@@ -87,6 +87,26 @@ pub(crate) fn unauthorized() -> Response {
     (status_for(&e), e.to_string()).into_response()
 }
 
+/// Render `e` as a **bare status** (no body), logging the backend detail when it
+/// is a server fault. Wire-identical to `status_for(e).into_response()` —
+/// `StatusCode::into_response` is bodyless and both branches return the same
+/// response — so this is log-only: client errors keep their exact bare-status
+/// behaviour and a 4xx is never logged as an operator fault.
+///
+/// Every arm in this module that used to render a raw `status_for(&e)` goes
+/// through here, so a backend outage on `require_auth` (the gate every
+/// authenticated request passes) or on the login path is visible to operators
+/// instead of a silent, bodyless 500 (#599). Routes that DO carry a client
+/// error's message use [`error_response`] instead; this is the bodyless
+/// counterpart, and the two emit the same `control-plane fault` message.
+fn bare_status(e: &ControlPlaneError) -> Response {
+    let status = status_for(e);
+    if status.is_server_error() {
+        tracing::error!(error = %e, "control-plane fault");
+    }
+    status.into_response()
+}
+
 /// Map a control-plane error to an HTTP response, carrying the message for
 /// client-error variants. `Validation`/`NotFound`/`Conflict`/`Unauthorized`
 /// deliver `{"error": <message>}` — these are admin-facing and hold no secrets,
@@ -162,7 +182,7 @@ pub async fn require_auth(State(st): State<AuthState>, mut req: Request, next: N
             next.run(req).await
         }
         Ok(None) => unauthorized(),
-        Err(e) => status_for(&e).into_response(),
+        Err(e) => bare_status(&e),
     }
 }
 
@@ -209,7 +229,7 @@ async fn login(State(st): State<AuthState>, axum::Json(req): axum::Json<LoginReq
             drop(crate::hash_password(&req.password));
             return unauthorized();
         }
-        Err(e) => return status_for(&e).into_response(),
+        Err(e) => return bare_status(&e),
     };
 
     // Locked: reject with the same generic 401 (burn a dummy hash so a locked
@@ -221,7 +241,7 @@ async fn login(State(st): State<AuthState>, axum::Json(req): axum::Json<LoginReq
 
     if crate::verify_password(&req.password, cred.password_phc.expose()) {
         if let Err(e) = st.auth.reset_failed_logins(&req.username).await {
-            return status_for(&e).into_response();
+            return bare_status(&e);
         }
         let token = crate::generate_session_token();
         let hash = token_sha256(&token);
@@ -237,7 +257,7 @@ async fn login(State(st): State<AuthState>, axum::Json(req): axum::Json<LoginReq
             .await
         {
             Ok(()) => (StatusCode::OK, axum::Json(LoginResp { token })).into_response(),
-            Err(e) => status_for(&e).into_response(),
+            Err(e) => bare_status(&e),
         }
     } else {
         if let Err(e) = st
@@ -245,7 +265,7 @@ async fn login(State(st): State<AuthState>, axum::Json(req): axum::Json<LoginReq
             .record_failed_login(&req.username, now, st.lockout)
             .await
         {
-            return status_for(&e).into_response();
+            return bare_status(&e);
         }
         unauthorized()
     }
@@ -266,7 +286,7 @@ async fn logout(
     if let Some(token) = bearer_token(&headers) {
         let hash = token_sha256(&token);
         if let Err(e) = st.auth.revoke_session(&hash).await {
-            return status_for(&e).into_response();
+            return bare_status(&e);
         }
     }
     StatusCode::OK.into_response()
@@ -302,20 +322,26 @@ async fn change_password(
         Ok(Some(p)) => p,
         // An authenticated subject with no credential should not happen; fail closed.
         Ok(None) => return unauthorized(),
-        Err(e) => return status_for(&e).into_response(),
+        Err(e) => return bare_status(&e),
     };
     if !crate::verify_password(&req.current, phc.expose()) {
         return (StatusCode::FORBIDDEN, "current password is incorrect").into_response();
     }
-    let Ok(new_phc) = crate::hash_password(&req.new) else {
-        return (StatusCode::INTERNAL_SERVER_ERROR, "password hashing failed").into_response();
+    let new_phc = match crate::hash_password(&req.new) {
+        Ok(p) => p,
+        Err(e) => {
+            // Same status + body as before; the discarded `AuthError` detail now
+            // reaches the operator (#599).
+            tracing::error!(error = %e, "password hashing fault");
+            return (StatusCode::INTERNAL_SERVER_ERROR, "password hashing failed").into_response();
+        }
     };
     if let Err(e) = st
         .auth
         .update_password(&subject.0, &Redacted::new(new_phc))
         .await
     {
-        return status_for(&e).into_response();
+        return bare_status(&e);
     }
     // Keep the current session, revoke the rest.
     let keep = bearer_token(&headers).map(|t| token_sha256(&t));
@@ -324,7 +350,7 @@ async fn change_password(
         .revoke_subject_sessions(&subject.0, keep.as_ref())
         .await
     {
-        return status_for(&e).into_response();
+        return bare_status(&e);
     }
     StatusCode::OK.into_response()
 }
@@ -380,7 +406,10 @@ struct ServiceAccountState {
 }
 
 /// 403 unless the verified subject holds the reserved `admin` role. Matches the
-/// `/admin/*` gate (`crate::admin::require_admin`); a lookup error fails closed.
+/// `/admin/*` gate (`crate::admin::require_admin`); a lookup error fails closed,
+/// and — like that gate — logs the swallowed fault server-side. The three arms
+/// return the identical 403 + body, so the log is the only difference from the
+/// previous catch-all `_ =>` (#599).
 async fn ensure_admin(subject: &Subject, st: &ServiceAccountState) -> Result<(), Response> {
     match st
         .cp
@@ -389,12 +418,22 @@ async fn ensure_admin(subject: &Subject, st: &ServiceAccountState) -> Result<(),
         .await
     {
         Ok(true) => Ok(()),
-        _ => Err((
-            StatusCode::FORBIDDEN,
-            "service-account management is admin-only",
-        )
-            .into_response()),
+        Ok(false) => Err(service_account_forbidden()),
+        Err(e) => {
+            tracing::error!(error = %e, "service-account admin role lookup fault");
+            Err(service_account_forbidden())
+        }
     }
+}
+
+/// The single 403 body [`ensure_admin`] denies with, shared by its non-admin and
+/// its fail-closed arms so the two are byte-identical by construction.
+fn service_account_forbidden() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        "service-account management is admin-only",
+    )
+        .into_response()
 }
 
 #[derive(serde::Deserialize, utoipa::ToSchema)]
@@ -469,7 +508,7 @@ async fn create_account(
             }),
         )
             .into_response(),
-        Err(e) => status_for(&e).into_response(),
+        Err(e) => bare_status(&e),
     }
 }
 
@@ -503,7 +542,7 @@ async fn list_accounts(subject: Subject, State(st): State<ServiceAccountState>) 
             )
                 .into_response()
         }
-        Err(e) => status_for(&e).into_response(),
+        Err(e) => bare_status(&e),
     }
 }
 
@@ -562,7 +601,7 @@ async fn mint_token(
             }),
         )
             .into_response(),
-        Err(e) => status_for(&e).into_response(),
+        Err(e) => bare_status(&e),
     }
 }
 
@@ -608,7 +647,7 @@ async fn list_tokens(
             )
                 .into_response()
         }
-        Err(e) => status_for(&e).into_response(),
+        Err(e) => bare_status(&e),
     }
 }
 
@@ -647,7 +686,7 @@ async fn revoke_token(
     };
     match st.auth.revoke_service_token(&hash).await {
         Ok(()) => StatusCode::OK.into_response(),
-        Err(e) => status_for(&e).into_response(),
+        Err(e) => bare_status(&e),
     }
 }
 

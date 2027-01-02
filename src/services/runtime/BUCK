@@ -182,6 +182,7 @@ rust_test(
         "//third-party:async-trait",
         "//third-party:axum",
         "//third-party:http-body-util",
+        "//third-party:time",
         "//third-party:tokio",
         "//third-party:tower",
         "//third-party:tracing",

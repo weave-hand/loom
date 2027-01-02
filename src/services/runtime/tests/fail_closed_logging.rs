@@ -1,5 +1,7 @@
-//! The two fail-closed paths in `service_runtime` must log the backend fault
-//! they swallow. Status and body bytes are unchanged — only the log is new.
+//! The fail-closed paths in `service_runtime` must log the backend fault they
+//! swallow — `error_response`'s bodyless 500, the `/admin/*` gate's 403, and
+//! `auth.rs`'s own bare-status 500 arms (`require_auth`, the login path, and
+//! the rest). Status and body bytes are unchanged — only the log is new.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,12 +14,14 @@ use axum::routing::get;
 use axum::{Router, middleware};
 use control_plane_core::{
     Acl, Action, Auth, Catalog, ControlPlane, ControlPlaneError, Decision, Effect, Grant, Lineage,
-    Ontology, Page, PageReq, Policy, PolicyTarget, Queue, Result as CpResult, RoleId, RolePolicy,
-    SubjectId, Transforms, Tx,
+    LockoutPolicy, NewServiceAccount, NewUser, Ontology, Page, PageReq, PasswordCredential, Policy,
+    PolicyTarget, Queue, Redacted, Result as CpResult, RoleId, RolePolicy, ServiceAccount,
+    ServiceToken, SubjectId, Transforms, Tx, UserSummary,
 };
 use control_plane_memory::MemoryControlPlane;
 use http_body_util::BodyExt;
-use service_runtime::{AdminState, Subject, require_admin};
+use service_runtime::{AdminState, AuthState, Subject, login_routes, protect, require_admin};
+use time::OffsetDateTime;
 use tower::ServiceExt;
 use tracing_test::traced_test;
 
@@ -215,4 +219,183 @@ async fn admin_gate_logs_a_lookup_fault_and_still_403s() {
         logs_contain("admin role lookup fault"),
         "the message identifies which fail-closed arm fired"
     );
+}
+
+// ---------------------------------------------------------------------------
+// auth.rs's own bare-status arms
+// ---------------------------------------------------------------------------
+
+fn auth_boom() -> ControlPlaneError {
+    ControlPlaneError::Backend("auth-backend-down-boom".into())
+}
+
+/// Every `Auth` method faults. The paths under test touch only
+/// `resolve_session` and `find_password_credential`, but the full surface is
+/// stubbed so `FaultAuth` satisfies the trait.
+struct FaultAuth;
+
+#[async_trait]
+impl Auth for FaultAuth {
+    async fn create_user(&self, _user: &NewUser) -> CpResult<()> {
+        Err(auth_boom())
+    }
+    async fn find_password_credential(
+        &self,
+        _username: &str,
+    ) -> CpResult<Option<PasswordCredential>> {
+        Err(auth_boom())
+    }
+    async fn create_session(
+        &self,
+        _subject: &SubjectId,
+        _token_sha256: &[u8; 32],
+        _expires_at: OffsetDateTime,
+    ) -> CpResult<()> {
+        Err(auth_boom())
+    }
+    async fn resolve_session(
+        &self,
+        _token_sha256: &[u8; 32],
+        _now: OffsetDateTime,
+    ) -> CpResult<Option<SubjectId>> {
+        Err(auth_boom())
+    }
+    async fn revoke_session(&self, _token_sha256: &[u8; 32]) -> CpResult<()> {
+        Err(auth_boom())
+    }
+    async fn has_any_user(&self) -> CpResult<bool> {
+        Err(auth_boom())
+    }
+    async fn is_bootstrap_sealed(&self) -> CpResult<bool> {
+        Err(auth_boom())
+    }
+    async fn seal_bootstrap(&self) -> CpResult<()> {
+        Err(auth_boom())
+    }
+    async fn list_users(&self, _page: PageReq) -> CpResult<Page<UserSummary>> {
+        Err(auth_boom())
+    }
+    async fn set_user_disabled(&self, _username: &str, _disabled: bool) -> CpResult<()> {
+        Err(auth_boom())
+    }
+    async fn update_password(
+        &self,
+        _subject: &SubjectId,
+        _new_phc: &Redacted<String>,
+    ) -> CpResult<()> {
+        Err(auth_boom())
+    }
+    async fn password_phc_for_subject(
+        &self,
+        _subject: &SubjectId,
+    ) -> CpResult<Option<Redacted<String>>> {
+        Err(auth_boom())
+    }
+    async fn revoke_subject_sessions(
+        &self,
+        _subject: &SubjectId,
+        _keep: Option<&[u8; 32]>,
+    ) -> CpResult<()> {
+        Err(auth_boom())
+    }
+    async fn record_failed_login(
+        &self,
+        _username: &str,
+        _now: OffsetDateTime,
+        _policy: LockoutPolicy,
+    ) -> CpResult<()> {
+        Err(auth_boom())
+    }
+    async fn reset_failed_logins(&self, _username: &str) -> CpResult<()> {
+        Err(auth_boom())
+    }
+    async fn create_service_account(&self, _account: &NewServiceAccount) -> CpResult<()> {
+        Err(auth_boom())
+    }
+    async fn create_service_token(
+        &self,
+        _subject: &SubjectId,
+        _token_sha256: &[u8; 32],
+        _label: &str,
+        _expires_at: OffsetDateTime,
+    ) -> CpResult<()> {
+        Err(auth_boom())
+    }
+    async fn resolve_service_token(
+        &self,
+        _token_sha256: &[u8; 32],
+        _now: OffsetDateTime,
+    ) -> CpResult<Option<SubjectId>> {
+        Err(auth_boom())
+    }
+    async fn revoke_service_token(&self, _token_sha256: &[u8; 32]) -> CpResult<()> {
+        Err(auth_boom())
+    }
+    async fn list_service_tokens(
+        &self,
+        _subject: &SubjectId,
+        _page: PageReq,
+    ) -> CpResult<Page<ServiceToken>> {
+        Err(auth_boom())
+    }
+    async fn list_service_accounts(&self, _page: PageReq) -> CpResult<Page<ServiceAccount>> {
+        Err(auth_boom())
+    }
+}
+
+fn fault_auth_state() -> AuthState {
+    AuthState {
+        auth: Arc::new(FaultAuth),
+        session_ttl: Duration::from_secs(3600),
+        lockout: LockoutPolicy::default(),
+    }
+}
+
+/// `require_auth` is the gate every authenticated request passes. Under a
+/// backend outage it returned a silent, bodyless 500 — the fault now reaches
+/// the operator, with the wire response byte-identical.
+#[tokio::test]
+#[traced_test]
+async fn require_auth_logs_a_resolve_fault_and_stays_bodyless() {
+    let app = protect(
+        Router::new().route("/ping", get(|| async { "pong" })),
+        fault_auth_state(),
+    );
+    let req = Request::builder()
+        .uri("/ping")
+        .header("authorization", "Bearer some-token")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    assert!(body.is_empty(), "the bare-status 500 stays bodyless");
+    assert!(
+        logs_contain("auth-backend-down-boom"),
+        "the swallowed fault must reach the operator"
+    );
+    assert!(logs_contain("control-plane fault"));
+}
+
+/// The login path's credential lookup is the other load-bearing arm: a Postgres
+/// outage made every login a silent bodyless 500.
+#[tokio::test]
+#[traced_test]
+async fn login_logs_a_credential_lookup_fault_and_stays_bodyless() {
+    let app = login_routes(fault_auth_state());
+    let req = Request::builder()
+        .method("POST")
+        .uri("/auth/login")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"username":"alice","password":"hunter2"}"#))
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    assert!(body.is_empty(), "the bare-status 500 stays bodyless");
+    assert!(
+        logs_contain("auth-backend-down-boom"),
+        "the swallowed fault must reach the operator"
+    );
+    assert!(logs_contain("control-plane fault"));
 }
