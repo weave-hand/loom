@@ -32,14 +32,17 @@ pub struct CompactTriggerCfg {
 /// Evaluate the compaction auto-trigger for `table` inside the caller's commit
 /// transaction, after the new files it just committed are already projected into
 /// `iceberg_mirror.data_file`. Resolves the live `table_id` (a never-written
-/// table is `Ok(None)`), skips declared stream tables, changelog tables, and
+/// table is `Ok(None)`), skips declared stream/CDC BASE tables and
 /// shadow-flagged tables (their own consolidation/flush triggers own that data —
 /// see the design spec's guard rationale), then counts live files strictly
-/// under `cfg.small_file_bytes`. At/above `cfg.min_small_files`, enqueues a
-/// deduped `compact_table` job (`pg_insert_if_absent` — the same payload shape
-/// the operator endpoint builds, so the two producers dedup against each
-/// other's pending job). Pure Postgres: no object-store I/O, so this is safe to
-/// call from inside a commit tx (`iss-iceberg-tx-objectstore`).
+/// under `cfg.small_file_bytes`. #480: a CDC base's `__changelog` table is no
+/// longer excluded by this check — the worker's compaction coalesces one file
+/// set per `loom_bucket` group, so a changelog crossing the threshold is
+/// eligible the same as any other table. At/above `cfg.min_small_files`,
+/// enqueues a deduped `compact_table` job (`pg_insert_if_absent` — the same
+/// payload shape the operator endpoint builds, so the two producers dedup
+/// against each other's pending job). Pure Postgres: no object-store I/O, so
+/// this is safe to call from inside a commit tx (`iss-iceberg-tx-objectstore`).
 pub async fn maybe_enqueue_compact(
     conn: &mut sqlx::PgConnection,
     table: &TableRef,
@@ -49,11 +52,11 @@ pub async fn maybe_enqueue_compact(
     else {
         return Ok(None);
     };
-    // One round trip: eligibility (stream / changelog / shadow) + live small count.
+    // One round trip: eligibility (stream base / shadow) + live small count.
     let row = sqlx::query!(
         "select \
            exists(select 1 from stream.stream_table s \
-                  where s.table_id = $1 or s.changelog_table_id = $1) as \"is_stream!\", \
+                  where s.table_id = $1) as \"is_stream_base!\", \
            exists(select 1 from iceberg_mirror.shadow_flag f \
                   where f.table_id = $1) as \"has_shadow!\", \
            (select count(*) from iceberg_mirror.data_file d \
@@ -65,7 +68,7 @@ pub async fn maybe_enqueue_compact(
     .fetch_one(&mut *conn)
     .await
     .map_err(backend)?;
-    if row.is_stream || row.has_shadow || row.small_count < cfg.min_small_files {
+    if row.is_stream_base || row.has_shadow || row.small_count < cfg.min_small_files {
         return Ok(None);
     }
     let payload = serde_json::to_value(control_plane_core::CompactJob {

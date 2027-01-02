@@ -298,9 +298,12 @@ overwrite, stream direct write), `land_additive`, and `IcebergTx::commit` (per
 written table). The **loop guard is structural**: compaction's own commit goes
 through `register_files(WriteMode::Compact)` / `staged_compacts`, a distinct
 path that never reaches the helper, so even a compaction emitting small outputs
-cannot re-enqueue from its own commit. Declared stream, changelog, and
-shadow-flagged tables are skipped (compacting under live inline deltas could
-resurrect tombstoned rows). The enqueue is atomic with the write — the
+cannot re-enqueue from its own commit. A declared log/CDC **base** table and
+any **shadow-flagged** table are skipped (compacting under live inline deltas
+could resurrect tombstoned rows); a CDC table's `__changelog` is no longer
+excluded (#480) — the worker coalesces one file set per `loom_bucket` group,
+so a changelog crossing the threshold compacts the same as any other table,
+with every output file staying single-bucket. The enqueue is atomic with the write — the
 `pg_notify` is buffered inside `pg_insert_if_absent`'s CTE, so a rolled-back
 commit leaks no job — and builds the identical `CompactJob { schema, name }`
 payload the operator endpoint uses, so at most one `available` job per table

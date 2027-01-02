@@ -21,6 +21,7 @@ use engine_wire::flight::{FlightTableClient, MvEnrichTicket};
 use engine_wire::pb;
 use loom_config::WorkerTuning;
 
+use crate::bucket_group::BUCKET_COLUMN;
 use crate::transform::{mark_running_if_tracked, report_run_failure};
 
 #[derive(Clone)]
@@ -280,8 +281,10 @@ fn framing_bounds(
     let mut bounds: BTreeMap<i32, (i64, i64)> = BTreeMap::new();
     for batch in batches {
         let schema = batch.schema();
-        let bucket_idx = schema.index_of("loom_bucket").map_err(|e| {
-            JobFailure::abandon(format!("malformed delta: missing loom_bucket column: {e}"))
+        let bucket_idx = schema.index_of(BUCKET_COLUMN).map_err(|e| {
+            JobFailure::abandon(format!(
+                "malformed delta: missing {BUCKET_COLUMN} column: {e}"
+            ))
         })?;
         let offset_idx = schema.index_of("loom_offset").map_err(|e| {
             JobFailure::abandon(format!("malformed delta: missing loom_offset column: {e}"))

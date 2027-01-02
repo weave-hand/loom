@@ -59,6 +59,26 @@ pub fn id_batch(v: i64) -> RecordBatch {
     RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vec![v]))]).expect("id batch")
 }
 
+/// A multi-row `(id: Int64, val: Int64)` Arrow batch, in row order — the
+/// `full_row_batch` shape generalized to N rows for callers that need several
+/// rows in one write (e.g. one inline-append round landing two CDC identities).
+pub fn rows_batch(rows: &[(i64, i64)]) -> RecordBatch {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("val", DataType::Int64, false),
+    ]));
+    let ids: Vec<i64> = rows.iter().map(|(id, _)| *id).collect();
+    let vals: Vec<i64> = rows.iter().map(|(_, v)| *v).collect();
+    RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from(ids)),
+            Arc::new(Int64Array::from(vals)),
+        ],
+    )
+    .expect("rows batch")
+}
+
 /// A minimal Complete lineage event with no inputs/outputs, tagged with `source`
 /// so each test's payload still identifies which test wrote it.
 pub fn lin(source: &str) -> LineageEvent {

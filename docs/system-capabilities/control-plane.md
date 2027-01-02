@@ -161,6 +161,50 @@ request/response. A raced compaction gets `Conflict`, a bounded worker retry,
 and converges to a clean no-op; compacted files get fresh row-ids (a recorded
 assumption to revisit if row-level deletes land).
 
+A CDC table's `__changelog` is itself eligible for this job (#480): the
+auto-trigger's guard still skips a declared log/CDC **base** table and any
+**shadow-flagged** table (their own consolidation/flush triggers own that
+data), but no longer excludes the changelog's own table id. Compacting one
+writes one coalesced file set **per `loom_bucket` group** — the worker
+partitions the fetched batches by bucket before writing, so every output file
+stays single-bucket — and unions all groups' files into the caller's single
+`compact_table` commit, so the whole compaction lands at one snapshot. That
+commit is `register_files(WriteMode::Compact)` → `EndCapIntent::Reframing`:
+rows return to the live set at the same `(loom_bucket, loom_offset)`, in the
+same transaction and at the same snapshot, so nothing leaves the live set and
+the MV read-position floor is bypassed deliberately rather than consulted
+(`guard_end_cap`'s `Reframing` arm returns immediately). The subscribe/tail
+feed and any other reader resolve changelog rows purely by
+`(loom_bucket, loom_offset)`, so a resumable cursor spans the rewrite
+untouched. Single-bucket outputs also keep each file's `loom_bucket`/
+`loom_offset` min/max bound exact, tighter than a flushed file's — flush does
+not partition by bucket, so a flushed file's bound is a looser, cross-bucket
+one — which tightens (never loosens) the `PruningPredicate` a DataFusion scan
+over the changelog table builds from per-file stats. That is a scan-efficiency
+and forward-safety property, not a GC or MV-bootstrap precision requirement:
+`mv_floor` and `mv_bootstrap` key their readers on `stream_table.table_id`,
+which a changelog's own table id never populates — only `changelog_table_id`
+on its **base**'s row does — so neither can reach a changelog table at all.
+
+Changelog eligibility surfaces two consequences worth recording rather than
+assuming. First, small-file amplification: a changelog with *B* live buckets
+compacts down to *B* small files (one per bucket group), so the very next
+flush's commit sees *B*+1 live small files; once *B* is at or above
+`LOOM_COMPACT_TRIGGER_FILES` − 1, every subsequent flush re-enqueues a full
+changelog rewrite. Compaction's own commit cannot re-enqueue itself — it goes
+through the `register_files(WriteMode::Compact)` / `staged_compacts` path,
+which the trigger's `maybe_enqueue_compact` never reaches — so this is a
+standing per-flush cost at a high bucket count, not a loop; #478 (incremental/
+watermarked compaction output) is the deferred mitigation. Second, a newly
+reachable eligibility combination: `write_inline_delta` sets `has_shadow` on
+the CDC **base** on every update, while the changelog's own table id is never
+shadow-flagged — so a changelog can now be eligible for compaction at the same
+time its base has a pending consolidation. That combination is sound
+(`consolidate_table`'s CDC arm never touches the changelog — it is the
+append-only log, retained by `gc_table`, not consolidation — and the
+changelog is itself append-only), but it is a new concurrent-job shape that
+did not previously exist.
+
 Two correctness items round the area out. `SqlCatalog::execute`'s auto-commit
 branch used to discard its commit `Result`, returning success for a write that
 may not have persisted; it now commits only after a successful statement and

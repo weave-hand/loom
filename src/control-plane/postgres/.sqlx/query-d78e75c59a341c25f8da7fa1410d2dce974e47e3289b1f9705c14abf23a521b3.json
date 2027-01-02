@@ -1,11 +1,11 @@
 {
   "db_name": "PostgreSQL",
-  "query": "select exists(select 1 from stream.stream_table s where s.table_id = $1 or s.changelog_table_id = $1) as \"is_stream!\", exists(select 1 from iceberg_mirror.shadow_flag f where f.table_id = $1) as \"has_shadow!\", (select count(*) from iceberg_mirror.data_file d where d.table_id = $1 and d.end_snapshot is null and d.file_size_bytes < $2) as \"small_count!\"",
+  "query": "select exists(select 1 from stream.stream_table s where s.table_id = $1) as \"is_stream_base!\", exists(select 1 from iceberg_mirror.shadow_flag f where f.table_id = $1) as \"has_shadow!\", (select count(*) from iceberg_mirror.data_file d where d.table_id = $1 and d.end_snapshot is null and d.file_size_bytes < $2) as \"small_count!\"",
   "describe": {
     "columns": [
       {
         "ordinal": 0,
-        "name": "is_stream!",
+        "name": "is_stream_base!",
         "type_info": "Bool",
         "origin": "Expression"
       },
@@ -34,5 +34,5 @@
       null
     ]
   },
-  "hash": "065612427774e533b46d428bdcdf2891c9cdeb7968f7e4a369f6c11d5426fb9b"
+  "hash": "d78e75c59a341c25f8da7fa1410d2dce974e47e3289b1f9705c14abf23a521b3"
 }

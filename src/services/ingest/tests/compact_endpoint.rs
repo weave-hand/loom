@@ -330,9 +330,9 @@ async fn declared_stream_table_is_refused() {
     assert_eq!(available_jobs(&pool).await, 0);
 }
 
-/// Eligibility: a CDC table's changelog table is refused.
+/// Eligibility: a CDC table's changelog table enqueues a compaction job.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn changelog_table_is_refused() {
+async fn changelog_table_enqueues_job() {
     let fx = PgFixture::shared();
     let (_seed, db) = fx.fresh_db().await;
     let (pg, pool, catalog, _wh, state) = harness(fx, &db).await;
@@ -377,9 +377,9 @@ async fn changelog_table_is_refused() {
     )
     .await;
 
-    assert_eq!(status, StatusCode::OK);
-    assert!(body["job_id"].is_null());
-    assert_eq!(available_jobs(&pool).await, 0);
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert!(body["job_id"].is_string());
+    assert_eq!(available_jobs(&pool).await, 1);
 }
 
 /// Eligibility: a shadow-flagged table is refused (COW merge-on-read takes the

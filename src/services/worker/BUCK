@@ -80,6 +80,18 @@ rust_test(
     ],
 )
 
+# Pure-logic test for the per-bucket row-partitioning primitive: splits a
+# compaction's fetched batches row-wise by loom_bucket so each coalesced
+# output file ends up single-bucket (Task 2 of #480 wires in the caller).
+rust_test(
+    name = "bucket-group",
+    crate = "bucket_group",
+    srcs = ["tests/bucket_group.rs"],
+    crate_root = "tests/bucket_group.rs",
+    edition = "2024",
+    deps = [":worker", "//third-party:arrow"],
+)
+
 # End-to-end test: needs engine + postgres fixture to stand up the server,
 # but the worker-bin target above must NOT pull in postgres.
 loom_fixture_test(
@@ -418,6 +430,48 @@ loom_fixture_test(
         "//third-party:iceberg",
         "//third-party:object_store",
         "//third-party:serde_json",
+        "//third-party:tempfile",
+        "//third-party:time",
+        "//third-party:tokio",
+        "//third-party:tokio-stream",
+        "//third-party:tonic",
+        "//third-party:uuid",
+    ],
+)
+
+# CDC changelog compaction e2e (#480): land a declared CDC table's __changelog
+# with 3 small framed files across 2 buckets, run the compact handler over the
+# wire, and assert the rewrite produces one coalesced file PER loom_bucket
+# group (not one undivided file spanning buckets), preserving the row set and
+# the feed's per-bucket offset ordering across the rewrite.
+loom_fixture_test(
+    name = "compact-changelog-e2e",
+    crate = "compact_changelog_e2e",
+    srcs = ["tests/compact_changelog_e2e.rs"],
+    crate_root = "tests/compact_changelog_e2e.rs",
+    edition = "2024",
+    deps = [
+        "//src/testing:seed",
+        "//src/testing:flight",
+        ":worker",
+        ":fixture-support",
+        "//src/control-plane/core:core",
+        "//src/control-plane/postgres:postgres",
+        "//src/control-plane/worker:worker",
+        "//src/loom-config:loom-config",
+        "//src/services/datafusion-io:datafusion-io",
+        "//src/services/engine:engine",
+        "//src/services/engine-serving:engine-serving",
+        "//src/services/engine-wire:engine-wire",
+        "//src/services/store-config:store-config",
+        "//third-party:arrow-array",
+        "//third-party:arrow-flight",
+        "//third-party:arrow-ipc",
+        "//third-party:arrow-schema",
+        "//third-party:iceberg",
+        "//third-party:object_store",
+        "//third-party:serde_json",
+        "//third-party:sqlx",
         "//third-party:tempfile",
         "//third-party:time",
         "//third-party:tokio",

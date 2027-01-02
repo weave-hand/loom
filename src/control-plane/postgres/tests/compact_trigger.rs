@@ -17,7 +17,7 @@ use control_plane_postgres::fixture::PgFixture;
 use control_plane_postgres::iceberg_compact::{CompactTriggerCfg, compact_table};
 use control_plane_postgres::iceberg_control_plane::IcebergControlPlane;
 use control_plane_postgres::iceberg_inline::set_has_shadow;
-use control_plane_postgres::iceberg_landing::{InlineLimits, land};
+use control_plane_postgres::iceberg_landing::{CdcDecl, InlineLimits, land, land_cdc};
 use control_plane_postgres::iceberg_mirror::{ensure_table, live_table_id, next_snapshot};
 use control_plane_postgres::iceberg_sql_catalog::{CommitExtras, SqlCatalog};
 use control_plane_postgres::iceberg_writer::append_batches_with_extras;
@@ -40,6 +40,43 @@ fn ipc_body(id: i64) -> (Arc<Schema>, Vec<RecordBatch>) {
     let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
     let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vec![id]))])
         .expect("batch");
+    (schema, vec![batch])
+}
+
+/// A two-column `(id long, val long)` spec for landing directly against a CDC
+/// BASE table (not its changelog) — a declared CDC base's schema is the same
+/// shape the caller declares, so a plain single-column spec works just as well
+/// here, but the second column makes each row distinguishable in case a future
+/// reader wants to inspect content rather than just file count.
+fn cdc_cols() -> Vec<control_plane_core::ColumnSpec> {
+    vec![
+        control_plane_core::ColumnSpec {
+            name: "id".into(),
+            ty: "long".into(),
+            nullable: false,
+        },
+        control_plane_core::ColumnSpec {
+            name: "val".into(),
+            ty: "long".into(),
+            nullable: false,
+        },
+    ]
+}
+
+/// A schema + single-row batch matching [`cdc_cols`] (`id: long, val: long`).
+fn cdc_body(id: i64, val: i64) -> (Arc<Schema>, Vec<RecordBatch>) {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("val", DataType::Int64, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int64Array::from(vec![id])),
+            Arc::new(Int64Array::from(vec![val])),
+        ],
+    )
+    .expect("batch");
     (schema, vec![batch])
 }
 
@@ -457,9 +494,11 @@ async fn shadow_flagged_table_skips() {
     assert_eq!(available_jobs(&pool).await, 0, "shadow-flagged tables skip");
 }
 
-/// A table a CDC base's `changelog_table_id` points at is skipped by the trigger
-/// (`maybe_enqueue_compact`'s `s.changelog_table_id = $1` arm) — the durable
-/// change feed's own flush owns that data.
+/// #480: a table a CDC base's `changelog_table_id` points at is now ELIGIBLE for
+/// the auto-trigger — `maybe_enqueue_compact`'s predicate dropped its
+/// `s.changelog_table_id = $1` disjunct (the worker's compaction now coalesces
+/// per-`loom_bucket` file sets, so a changelog's own small files are safe to
+/// compact the same as any other table's).
 ///
 /// The subject's files can no longer be seeded with `land_n_small`: since #624 a
 /// direct batch `land` addressed at a CDC table's changelog is REFUSED
@@ -469,15 +508,15 @@ async fn shadow_flagged_table_skips() {
 /// [`append_n_small`], one layer below the refusal but still through the same
 /// `do_update_table` commit tail — the trigger IS evaluated.
 ///
-/// NOT VACUOUS: `available_jobs == 0` is trivially satisfied by any seed that
-/// never reaches a trigger evaluation point, so this test carries a POSITIVE
-/// CONTROL — an ordinary table, `wh.plain`, seeded by the very same two calls
-/// (`land_n_small(2)` then `append_n_small(1)`) — and asserts it DOES enqueue.
-/// The control failing would mean `append_n_small` stopped reaching the trigger
-/// and the skip assertion had gone self-satisfying; the subject failing means
-/// the skip predicate regressed.
+/// The positive control (`wh.plain`, seeded by the identical two calls —
+/// `land_n_small(2)` then `append_n_small(1)`) stays, but its purpose inverts:
+/// it no longer guards vacuity of a `== 0` assertion on the subject. With both
+/// tables now asserted `== 1`, the control instead guards the REVERSE failure
+/// mode — a predicate bug broad enough to enqueue for every table regardless of
+/// identity — by pinning that the subject's own job doesn't silently absorb or
+/// duplicate the control's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn changelog_table_skips() {
+async fn changelog_table_now_eligible() {
     let fx = PgFixture::shared();
     let (cp, db) = fx.fresh_db().await;
     let wh = tempfile::tempdir().expect("wh");
@@ -546,23 +585,196 @@ async fn changelog_table_skips() {
     append_n_small(&catalog, &changelog, 1).await;
     append_n_small(&catalog, &plain, 1).await;
 
-    // Control first: if this is not 1 the mechanism never reached the trigger and
-    // the skip assertion below would be meaningless.
+    assert_eq!(
+        jobs_for(&pool, &changelog).await,
+        1,
+        "a changelog crossing the small-file threshold now enqueues"
+    );
     assert_eq!(
         jobs_for(&pool, &plain).await,
         1,
-        "positive control: the same append mechanism on an ordinary table DOES \
-         reach the trigger and enqueue"
-    );
-    assert_eq!(
-        jobs_for(&pool, &changelog).await,
-        0,
-        "a changelog_table_id target skips"
+        "positive control unchanged"
     );
     assert_eq!(
         available_jobs(&pool).await,
+        2,
+        "one job per table, queue-wide"
+    );
+}
+
+/// A CDC BASE table itself — not its changelog — must still skip, even past
+/// #480: it is still a row in `stream.stream_table` keyed by its OWN
+/// `table_id` (`s.table_id = $1`), which the predicate never stopped checking;
+/// only the `s.changelog_table_id = $1` disjunct (the changelog TARGET arm)
+/// was dropped. `stream_table_skips` (above) already pins this for a declared
+/// LOG stream; this test pins the same for a declared CDC base specifically,
+/// since a CDC base's `stream_table` row additionally carries a
+/// `changelog_table_id`, which is the exact column this task's predicate
+/// change touches.
+///
+/// Seeding can't use `land_n_small`/`append_n_small` the way the changelog
+/// tests do: those exist to route around `pg_refuse_stream_target`, which
+/// refuses a `land_parquet` addressed at a declared changelog TARGET, not at a
+/// CDC base itself. The base is a legal `land`/`land_cdc` target throughout —
+/// `land` is how a CDC base is written in production — so this test declares
+/// CDC at genesis through `land_cdc`'s own `cdc` param (precedent:
+/// `stream_cdc_bucket_parquet.rs`'s `one_identity_gets_the_same_bucket_*`
+/// case, which also lands straight onto a declared CDC base), then keeps
+/// landing through the ordinary `land` entry point. Both calls route through
+/// `land_parquet_stream` (never the batch `land_parquet` arm
+/// `pg_refuse_stream_target` guards), so the trigger IS evaluated on the
+/// base's own commit tail each time.
+///
+/// This is a regression pin, not a prover: it is GREEN BEFORE AND AFTER
+/// #480's predicate change, since the base's own `table_id` disjunct was
+/// never touched by that change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cdc_base_still_skips() {
+    let fx = PgFixture::shared();
+    let (_cp, db) = fx.fresh_db().await;
+    let wh = tempfile::tempdir().expect("wh");
+    let catalog = local_sql_catalog(fx.pg_dsn(&db), &wh.path().display().to_string())
+        .await
+        .with_compact_trigger(trigger_cfg());
+    let pool = fx.pool_for(&db).await;
+    let base = TableRef {
+        schema: "wh".into(),
+        name: "cdcbase".into(),
+    };
+    // Positive control: an ordinary table seeded past the same threshold, so a
+    // seeding regression (e.g. the base's lands silently failing to commit)
+    // cannot make the `== 0` assertion below self-satisfying.
+    let plain = TableRef {
+        schema: "wh".into(),
+        name: "plain".into(),
+    };
+
+    // Declare CDC AT GENESIS through `land_cdc`'s own `cdc` param — the base's
+    // FIRST write, before any data has landed. This is the one land call that
+    // carries the declaration; it also produces the base's first small file.
+    let (schema, batches) = cdc_body(0, 0);
+    land_cdc(
+        &pool,
+        &catalog,
+        &base,
+        &cdc_cols(),
+        schema,
+        batches,
+        small_limits(),
+        lineage(RunId(uuid::Uuid::new_v4()), &base),
+        None,
+        Some(CdcDecl {
+            buckets: 2,
+            bucket_key: "id".into(),
+            merge_engine: control_plane_core::MergeEngine::LastRow,
+        }),
+        &[],
+    )
+    .await
+    .expect("land_cdc genesis declare");
+
+    // Three more ordinary `land` calls: 1 (genesis) + 3 = 4 live small files,
+    // which EXCEEDS `trigger_cfg()`'s `min_small_files: 3`.
+    for id in 1..4 {
+        let (schema, batches) = cdc_body(id, id);
+        land(
+            &pool,
+            &catalog,
+            &base,
+            &cdc_cols(),
+            schema,
+            batches,
+            small_limits(),
+            lineage(RunId(uuid::Uuid::new_v4()), &base),
+            None,
+        )
+        .await
+        .expect("land");
+    }
+
+    land_n_small(&pool, &catalog, &plain, 3).await;
+
+    assert_eq!(
+        jobs_for(&pool, &plain).await,
         1,
-        "exactly one job queue-wide: the control table's"
+        "positive control: an ordinary table past the threshold DOES enqueue"
+    );
+    assert_eq!(
+        jobs_for(&pool, &base).await,
+        0,
+        "a CDC base's own stream_table row (table_id = $1) still skips it, \
+         independent of the dropped changelog_table_id disjunct"
+    );
+}
+
+/// Defensive pin, not a reachable state: no production write path sets
+/// `has_shadow` on a CDC changelog table today — a changelog's own
+/// consolidation/flush owns that data, and shadow-flagging exists for
+/// compaction's own rewrite-in-place bookkeeping on ordinary tables. This test
+/// is a regression pin on the `has_shadow` clause surviving the predicate
+/// split, NOT a prover that the predicate exercises `has_shadow`
+/// specifically for a changelog: it is GREEN BEFORE AND AFTER #480's change,
+/// and before the change it passes for the WRONG REASON — the old
+/// `s.changelog_table_id = $1` disjunct already matched the changelog, so
+/// `has_shadow` was never the deciding clause. The only proof this clause
+/// actually survives the split is deleting it by hand and watching BOTH this
+/// test and the untouched `shadow_flagged_table_skips` go red, which is how
+/// this test was verified (not re-checked by CI on every run).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shadow_flagged_changelog_still_skips() {
+    let fx = PgFixture::shared();
+    let (cp, db) = fx.fresh_db().await;
+    let wh = tempfile::tempdir().expect("wh");
+    let catalog = local_sql_catalog(fx.pg_dsn(&db), &wh.path().display().to_string())
+        .await
+        .with_compact_trigger(trigger_cfg());
+    let pool = fx.pool_for(&db).await;
+    let base = TableRef {
+        schema: "wh".into(),
+        name: "base".into(),
+    };
+    let changelog = TableRef {
+        schema: "wh".into(),
+        name: "base__changelog".into(),
+    };
+
+    let mut tx = pool.begin().await.expect("begin");
+    let at0 = next_snapshot(&mut tx, None).await.expect("next_snapshot");
+    let base_tid = ensure_table(&mut tx, &base.schema, &base.name, at0)
+        .await
+        .expect("ensure_table");
+    tx.commit().await.expect("commit");
+    cp.declare_cdc(base_tid, 1, "id", control_plane_core::MergeEngine::LastRow)
+        .await
+        .expect("declare_cdc");
+
+    land_n_small(&pool, &catalog, &changelog, 2).await;
+
+    let mut conn = pool.acquire().await.expect("acquire");
+    let changelog_tid = live_table_id(&mut conn, &changelog.schema, &changelog.name)
+        .await
+        .expect("live_table_id")
+        .expect("changelog has a live row");
+    drop(conn);
+    cp.set_changelog_table_id(base_tid, changelog_tid)
+        .await
+        .expect("set_changelog_table_id");
+
+    let mut conn = pool.acquire().await.expect("acquire");
+    set_has_shadow(&mut conn, changelog_tid)
+        .await
+        .expect("set_has_shadow");
+    drop(conn);
+
+    // The threshold-crossing write (2 -> 3 live small files) AFTER both the
+    // pointer and the shadow flag are set.
+    append_n_small(&catalog, &changelog, 1).await;
+
+    assert_eq!(
+        jobs_for(&pool, &changelog).await,
+        0,
+        "a shadow-flagged changelog still skips (defensive pin, not reachable \
+         through any production write path today — see doc comment)"
     );
 }
 
