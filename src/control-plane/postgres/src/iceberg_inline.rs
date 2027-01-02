@@ -507,6 +507,12 @@ pub(crate) async fn inline_append_decl(
     let (tid, created) = ensure_table_witnessed(conn, &table.schema, &table.name, at).await?;
     let pre_existing = !created;
 
+    // Refuse a CDC table's durable changelog as an inline target, IN this transaction and
+    // BEFORE any projection below — a refusal must leave the changelog's mirror with zero
+    // live columns and nothing written, not an unframed schema that wedges the base
+    // table's flush (#703).
+    crate::stream::pg_refuse_changelog_target(&mut *conn, tid, table).await?;
+
     // Read whether this table is ALREADY a declared log table before building the
     // mirror column list below, so a stream table's reserved framing columns can be
     // registered in the mirror from the moment it is declared (and on every append
@@ -1277,6 +1283,12 @@ pub async fn write_inline_delta(
                 format!("no mirror table for {}.{}", table.schema, table.name).into(),
             )
         })?;
+
+    // Refuse a CDC table's durable changelog as a typed-delta target, IN this transaction
+    // and BEFORE any projection below (`full_live_column_specs`, `ensure_inline_schema`,
+    // the advisory lock and the CAS) — same reasoning as `pg_stream_meta_for_typed_write`
+    // just below: the refusal must precede every projection step (#703).
+    crate::stream::pg_refuse_changelog_target(&mut tx, tid, table).await?;
 
     // The target's stream declaration — read BEFORE the inline DDL below, because a declared
     // LOG target is REFUSED outright (a typed UPDATE/DELETE would hand its offset-framed log

@@ -375,11 +375,59 @@ async fn pg_first_declare(
     validate_against_recorded(decl, n, requested_kind, &stored, table, Recorded::Race)?;
     if matches!(decl, StreamDecl::Cdc { .. }) {
         let clog = crate::iceberg_landing::changelog_table_ref(table);
-        let clog_tid =
-            crate::iceberg_mirror::ensure_table(&mut *conn, &clog.schema, &clog.name, at).await?;
+        let (clog_tid, created) =
+            crate::iceberg_mirror::ensure_table_witnessed(&mut *conn, &clog.schema, &clog.name, at)
+                .await?;
+        if !created {
+            pg_refuse_changelog_adoption(&mut *conn, clog_tid, &clog, at).await?;
+        }
         pg_set_changelog_table_id(&mut *conn, tid, clog_tid).await?;
     }
     Ok(stored.bucket_count)
+}
+
+/// Refuse a CDC declare whose computed changelog name (`<base>__changelog`) already names a
+/// table with real data — the adoption guard `pg_first_declare` is missing before #703.
+///
+/// `land_cdc` creates the changelog's Iceberg metadata with `ensure_iceberg_table(clog, …,
+/// true)` (create-if-absent), and the mirror-side resolve above is likewise create-if-absent
+/// (`ensure_table_witnessed`) — so without this guard, declaring a base table CDC would
+/// silently ADOPT whatever already sits under its changelog's name: a pre-existing user
+/// table's live columns, its committed Iceberg `data_file` rows, or its inline rows, all
+/// folded into the changelog role with no warning. A GENESIS changelog (the only case a
+/// normal declare reaches — `ensure_table_witnessed` just created the row) has none of the
+/// three, so it passes untouched.
+///
+/// One consequence this does NOT fix: dropping a CDC base and redeclaring it CDC again will
+/// find ITS OWN old changelog still sitting there (a drop does not cascade to the changelog)
+/// and refuse the redeclare. Cascading the drop is a follow-up (#726), not this guard's job —
+/// this guard only tells genuinely pre-existing data apart from a normal first declare.
+///
+/// `Validation`, never `Backend`/`Conflict`, naming `{clog.schema}.{clog.name}`.
+async fn pg_refuse_changelog_adoption(
+    conn: &mut sqlx::PgConnection,
+    clog_tid: i64,
+    clog: &TableRef,
+    at: SnapshotId,
+) -> Result<()> {
+    let live_cols = crate::iceberg_mirror::live_columns(&mut *conn, clog_tid, at).await?;
+    if !live_cols.is_empty() {
+        return Err(ControlPlaneError::Validation(format!(
+            "cannot declare a CDC table whose changelog name {}.{} already names a table \
+             with live columns (no silent adoption of a pre-existing table as a changelog)",
+            clog.schema, clog.name
+        )));
+    }
+    pg_refuse_declare_over_data(&mut *conn, clog_tid)
+        .await
+        .map_err(|err| match err {
+            ControlPlaneError::Validation(detail) => ControlPlaneError::Validation(format!(
+                "cannot declare a CDC table whose changelog name {}.{} already names a table \
+                 with data (no silent adoption of a pre-existing table as a changelog): {detail}",
+                clog.schema, clog.name
+            )),
+            other => other,
+        })
 }
 
 /// Allocate a contiguous run of `count` offsets for `(table_id, bucket)` on the
@@ -553,6 +601,45 @@ pub async fn pg_refuse_stream_target(
         return Err(ControlPlaneError::Validation(format!(
             "stream-table target refused: {}.{} is a declared stream/CDC table; \
              transform and multi-target write paths cannot stamp stream framing",
+            table.schema, table.name
+        )));
+    }
+    Ok(())
+}
+
+/// Refuse `table` if it IS a CDC table's durable changelog — the inline landing
+/// tier's sibling to [`pg_refuse_stream_target`]. This is deliberately NOT that
+/// function: `pg_refuse_stream_target`'s `table_id = $1 OR changelog_table_id =
+/// $1` predicate also refuses every declared stream/CDC BASE, which is wrong
+/// here — the inline tier's two writers legitimately append to a stream/CDC
+/// base table every write; only the changelog itself (`changelog_table_id = $1`,
+/// no `table_id = $1` arm) must be refused, because the inline tier cannot stamp
+/// CDC framing and an unframed append there wedges the base table's flush.
+///
+/// Takes an already-resolved `table_id` — both call sites have one in hand — so,
+/// unlike `pg_refuse_stream_target`, this does not itself look up
+/// `live_table_id`; a table with no live mirror row never reaches this function.
+/// Returns `ControlPlaneError::Validation` with the stable prefix
+/// `stream-table target refused:`. `AssertSqlSafe`: static query, sqlx regen
+/// unavailable in-env (initdb as root); convert to `query!` when regenerating
+/// locally.
+pub async fn pg_refuse_changelog_target(
+    conn: &mut sqlx::PgConnection,
+    table_id: i64,
+    table: &TableRef,
+) -> Result<()> {
+    let hit: Option<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(
+        "select table_id from stream.stream_table where changelog_table_id = $1 limit 1",
+    ))
+    .bind(table_id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(backend)?;
+    if hit.is_some() {
+        return Err(ControlPlaneError::Validation(format!(
+            "stream-table target refused: {}.{} is a CDC table's durable changelog; \
+             the inline tier cannot stamp CDC framing, and an unframed append there \
+             wedges the base table's flush",
             table.schema, table.name
         )));
     }
