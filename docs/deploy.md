@@ -304,9 +304,9 @@ silent.** These paths exist only in images at or after #694, so an operator who
 `helm upgrade`s to this chart while pinning `ingest.image.tag` /
 `queryApi.image.tag` to an older release gets two different failures from the
 same mistake. **ingest** has no fallback route, so `/livez` is a hard 404: the
-liveness probe fails, hits `failureThreshold: 3`, and every replica
-CrashLoopBackOffs — loud and immediate. **query-api** is the dangerous one:
-`ui.enabled` defaults to `true`, which sets `LOOM_UI_DIR`, and
+liveness probe fails, hits Kubernetes' default `failureThreshold` of 3, and
+every replica CrashLoopBackOffs — loud and immediate. **query-api** is the
+dangerous one: `ui.enabled` defaults to `true`, which sets `LOOM_UI_DIR`, and
 `web_static::with_static` then installs a `fallback_service` that answers **200
 with `index.html` for any unknown path**. Both probes therefore pass
 **vacuously** — the pod reports Ready with Postgres down and serves traffic it

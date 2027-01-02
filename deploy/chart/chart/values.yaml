@@ -14,9 +14,10 @@ fullnameOverride: ""
 # CHART/IMAGE SKEW: this chart's ingest + query-api probes are `httpGet` against
 # /livez and /readyz, which exist only in images at or after #694. Pinning either
 # image.tag below to a pre-#694 release fails ASYMMETRICALLY: ingest CrashLoops
-# (hard 404 -> liveness failureThreshold), while query-api passes VACUOUSLY and
-# reports Ready with Postgres down (with ui.enabled the SPA fallback answers 200
-# for any unknown path). See docs/deploy.md -> "Health probes".
+# (hard 404 -> Kubernetes' default liveness failureThreshold of 3), while
+# query-api passes VACUOUSLY and reports Ready with Postgres down (with
+# ui.enabled the SPA fallback answers 200 for any unknown path). See
+# docs/deploy.md -> "Health probes".
 ingest:
   image:
     repository: ghcr.io/weave-hand/loom-ingest

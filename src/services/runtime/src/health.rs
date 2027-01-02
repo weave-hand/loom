@@ -98,7 +98,7 @@ impl ReadyCheck for PgReadyCheck {
                 // file or directory"). /readyz is unauthenticated and may be
                 // externally routed, so the real error goes to the log only and
                 // the wire gets a fixed, content-free detail.
-                tracing::warn!(error = %e, "readyz: postgres check failed");
+                tracing::warn!(dependency = self.name(), error = %e, "readyz: postgres check failed");
                 Err("connection check failed".to_owned())
             }
         }

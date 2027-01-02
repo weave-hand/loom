@@ -185,13 +185,21 @@ async fn assert_queued_job_drains(cp: &impl Queue, pool: &sqlx::PgPool) {
 /// No `authorization` header on purpose: token-free reachability is half of what
 /// this asserts (a kubelet carries no credentials), so adding one would hide a
 /// regression that moved the probes inside `protect`'s gate.
+///
+/// The body is asserted too, not just the status: `query_api::serve` reads
+/// `LOOM_UI_DIR` from the real process environment, and when it is set
+/// `web_static::with_static` installs a `fallback_service` that answers 200
+/// with `index.html` for any unknown path. A status-only assertion would pass
+/// vacuously against that fallback; checking the exact `{"status": ...}` body
+/// (per `service_runtime::health`) catches that shape regardless of whether
+/// `LOOM_UI_DIR` happens to be set in the test environment.
 async fn assert_probes_are_ungated(
     client: &reqwest::Client,
     ingest: std::net::SocketAddr,
     qapi: std::net::SocketAddr,
 ) {
     for (name, addr) in [("ingest", ingest), ("query-api", qapi)] {
-        for path in ["/livez", "/readyz"] {
+        for (path, want_status) in [("/livez", "ok"), ("/readyz", "ready")] {
             let res = client
                 .get(format!("http://{addr}{path}"))
                 .send()
@@ -201,6 +209,14 @@ async fn assert_probes_are_ungated(
                 res.status(),
                 reqwest::StatusCode::OK,
                 "{name}{path} must answer 200 un-gated"
+            );
+            let body: serde_json::Value = res
+                .json()
+                .await
+                .unwrap_or_else(|e| panic!("{name}{path} body must be JSON: {e}"));
+            assert_eq!(
+                body["status"], want_status,
+                "{name}{path} body must be {{\"status\": \"{want_status}\"}}, got {body}"
             );
         }
     }

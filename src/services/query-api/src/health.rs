@@ -53,7 +53,7 @@ impl ReadyCheck for EngineReadyCheck {
                 // The tonic/transport error names the engine's socket path
                 // ("transport error: No such file or directory (os error 2)"),
                 // which must not reach the unauthenticated `/readyz` body.
-                tracing::warn!(error = %e, "readyz: engine handshake failed");
+                tracing::warn!(dependency = self.name(), error = %e, "readyz: engine handshake failed");
                 Err("handshake failed".to_owned())
             }
         }
