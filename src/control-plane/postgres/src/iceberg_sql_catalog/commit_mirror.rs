@@ -66,6 +66,61 @@ pub struct CommitExtras<'a> {
     /// `Reframing`**: it end-caps inline rows and re-projects those SAME rows into live
     /// Parquet at the SAME `(loom_bucket, loom_offset)`, so no MV can miss one.
     pub intent: EndCapIntent<'a>,
+    /// Pin of the table identity this write started against — see [`TableWitness`].
+    /// `None` (the `Default`) disables the check, preserving today's behavior exactly.
+    pub expect_table: Option<TableWitness>,
+}
+
+/// Pin of the table identity a write started against, carried UNCHANGED across every
+/// commit retry — including iceberg's own `Transaction::commit` loop, which rebases
+/// its `UuidMatch` onto a reloaded table and therefore cannot detect this itself.
+/// `None` (the `Default` of [`CommitExtras::expect_table`]) disables the check,
+/// preserving today's behavior exactly.
+#[derive(Clone, Copy, Debug)]
+pub struct TableWitness {
+    /// Iceberg metadata UUID of the FIRST-loaded table. Compared in `stage_commit`.
+    pub metadata_uuid: uuid::Uuid,
+    /// `iceberg_mirror.table.table_id` this write already staged state under (stream
+    /// offset allocation). Compared in the commit tail. `None` = not pre-resolved.
+    pub mirror_table_id: Option<i64>,
+}
+
+/// Stable marker prefix of the lost-identity refusal. MATCH ON THE MESSAGE, NOT THE
+/// VARIANT: this module wraps `ControlPlaneError` into `iceberg::Error` and `lib.rs`'s
+/// `backend` wraps it back, so only the `Display` string survives.
+pub const TABLE_IDENTITY_LOST_PREFIX: &str = "table identity lost:";
+
+/// Map a commit error out of the catalog: the lost-identity refusal becomes a typed
+/// `Conflict` (which ingest renders as a 400 with this message); everything else
+/// keeps today's `Backend` boxing, because the retry loops key on the iceberg kind.
+/// The `Conflict` message is normalized to START at [`TABLE_IDENTITY_LOST_PREFIX`] —
+/// `iceberg::Error`'s `Display` prefixes the message with its `ErrorKind` (e.g.
+/// `"PreconditionFailed => "`), and `ingest`'s HTTP layer echoes a `Conflict` message
+/// verbatim to the client, so that vendored-crate internal name must never ride along.
+pub fn commit_error(e: Error) -> control_plane_core::ControlPlaneError {
+    match e.to_string().split_once(TABLE_IDENTITY_LOST_PREFIX) {
+        Some((_, tail)) => control_plane_core::ControlPlaneError::Conflict(format!(
+            "{TABLE_IDENTITY_LOST_PREFIX}{tail}"
+        )),
+        None => crate::backend(e),
+    }
+}
+
+/// Build the terminal lost-identity refusal for `ident`, explaining `detail`.
+///
+/// Deliberately NOT `.with_retryable(true)`: every retry loop above this point
+/// (iceberg's own `Transaction::do_commit`, [`crate::iceberg_writer`]'s
+/// `commit_append_with_retry`, the stream path's caller-driven retry, and the queue
+/// worker's `RetryPolicy`) re-loads the table before re-staging, so a retry would
+/// simply rebase onto the recreated table and commit the very write this refuses.
+pub fn table_identity_lost_error(ident: &TableIdent, detail: &str) -> Error {
+    Error::new(
+        ErrorKind::PreconditionFailed,
+        format!(
+            "{TABLE_IDENTITY_LOST_PREFIX} {ident} was dropped or recreated during the \
+             write ({detail})"
+        ),
+    )
 }
 
 /// Mark inline rows `loom_row_id = ANY(row_ids)` of `iceberg_mirror.inline_<table_id>`
@@ -160,8 +215,11 @@ impl SqlCatalog {
     /// common short-tx path ([`Self::do_update_table`]), or in-tx on the accepted
     /// long-tx stream direct-write path ([`Self::do_update_table_in_tx`]).
     ///
-    /// Returns the mirror snapshot it allocated so callers can use it for further
-    /// in-tx work (e.g. end-capping inline rows at the same snapshot).
+    /// Returns `(at, tid)` — the mirror snapshot it allocated, so callers can use it for
+    /// further in-tx work (e.g. end-capping inline rows at the same snapshot), and the
+    /// `iceberg_mirror.table.table_id` its `ensure_table` resolved, so the caller can
+    /// compare it against a [`TableWitness`] taken before the write staged any state
+    /// under a table id of its own.
     #[expect(
         clippy::too_many_arguments,
         reason = "one cohesive commit-projection call: the tx + table identity + \
@@ -181,7 +239,7 @@ impl SqlCatalog {
         blanket_inline_cap: bool,
         intent: &EndCapIntent<'_>,
         reuse_snapshot: Option<SnapshotId>,
-    ) -> control_plane_core::Result<SnapshotId> {
+    ) -> control_plane_core::Result<(SnapshotId, i64)> {
         use crate::iceberg_mirror::{
             end_cap_live_data_files, ensure_table, next_snapshot, project_files,
             reconcile_and_project, stamp_schema_version,
@@ -241,7 +299,7 @@ impl SqlCatalog {
         if let Some(cfg) = &self.compact_trigger {
             crate::iceberg_compact::maybe_enqueue_compact(conn, &table, cfg).await?;
         }
-        Ok(at)
+        Ok((at, tid))
     }
 
     /// The real commit: pointer CAS + mirror projection (+ optional lineage and/or
@@ -267,7 +325,7 @@ impl SqlCatalog {
     ) -> Result<Table> {
         // STAGING first — all object-store I/O happens here, BEFORE begin(), so the
         // short tx opened below never awaits object storage.
-        let staged = self.stage_commit(commit).await?;
+        let staged = self.stage_commit(commit, extras.expect_table).await?;
 
         let mut tx = self.connection.begin().await.map_err(from_sqlx_error)?;
         match self
@@ -306,9 +364,29 @@ impl SqlCatalog {
     /// before `begin()` (common path) or in-tx (stream path) — is a read of durable
     /// state with no read-after-write hazard; the CAS in the tail still guards the
     /// pointer.
-    async fn stage_commit(&self, commit: TableCommit) -> Result<StagedCommit> {
+    async fn stage_commit(
+        &self,
+        commit: TableCommit,
+        expect: Option<TableWitness>,
+    ) -> Result<StagedCommit> {
         let table_ident = commit.identifier().clone();
         let current_table = self.load_table(&table_ident).await?;
+
+        // Identity check BEFORE `commit.apply` — so a write whose table was dropped and
+        // recreated under it writes NO staged metadata and touches no object storage
+        // beyond the load it already did. iceberg's own `UuidMatch` requirement cannot
+        // stand in for this: `Transaction::do_commit` reloads the table and rebases its
+        // base onto it before generating requirements, so the requirement is derived
+        // from the RECREATED table and passes.
+        if let Some(w) = expect
+            && w.metadata_uuid != current_table.metadata().uuid()
+        {
+            return Err(table_identity_lost_error(
+                &table_ident,
+                "metadata uuid changed",
+            ));
+        }
+
         let current_metadata_location = current_table.metadata_location_result()?.to_string();
 
         let staged_table = commit.apply(current_table)?;
@@ -358,7 +436,9 @@ impl SqlCatalog {
     ///
     /// On a lost CAS (`rows_affected() == 0`) returns a retryable
     /// `CatalogCommitConflicts` error WITHOUT touching `tx` — the caller decides
-    /// whether to roll back.
+    /// whether to roll back. Any OTHER error (e.g. the lost-table-identity refusal,
+    /// which fires after `write_mirror` has already projected rows) may leave staged
+    /// rows on `tx`; the caller must roll it back regardless of which error it sees.
     pub(crate) async fn do_update_table_in_tx(
         &self,
         tx: &mut sqlx::Transaction<'_, Postgres>,
@@ -366,7 +446,7 @@ impl SqlCatalog {
         extras: CommitExtras<'_>,
     ) -> Result<Table> {
         // Stream long-tx path: staging runs IN the caller's tx (accepted tradeoff).
-        let staged = self.stage_commit(commit).await?;
+        let staged = self.stage_commit(commit, extras.expect_table).await?;
         self.commit_mirror_in_tx(
             tx,
             staged.staged_table,
@@ -389,7 +469,10 @@ impl SqlCatalog {
     ///
     /// On a lost CAS (`rows_affected() == 0`) returns a retryable
     /// `CatalogCommitConflicts` error WITHOUT touching `tx` — the caller decides
-    /// whether to roll back.
+    /// whether to roll back. Any OTHER error (e.g. the lost-table-identity refusal
+    /// below, which fires AFTER `write_mirror` has already projected rows onto `tx`)
+    /// may leave staged rows on `tx`; the caller must roll it back regardless of
+    /// which error it sees.
     #[expect(
         clippy::too_many_arguments,
         reason = "one cohesive PG-only commit tail: the tx + the staged table and its two \
@@ -449,7 +532,7 @@ impl SqlCatalog {
         // `CommitExtras::end_cap`); non-overwrite commits never blanket-cap
         // regardless, so this only matters when `extras.overwrite` is set.
         let blanket_inline_cap = extras.overwrite && extras.end_cap.is_none();
-        let at = self
+        let (at, tid) = self
             .write_mirror(
                 &mut *tx,
                 &table_ident,
@@ -463,6 +546,29 @@ impl SqlCatalog {
             )
             .await
             .map_err(|e| Error::new(ErrorKind::Unexpected, e.to_string()))?;
+
+        // The mirror half of the identity witness: `write_mirror`'s `ensure_table`
+        // re-resolved the row BY NAME, so a mirror end-cap committed since the caller
+        // pinned its `mirror_table_id` (a drop that did NOT touch the Iceberg pointer —
+        // which is why `stage_commit`'s uuid compare cannot see it) hands this commit a
+        // DIFFERENT incarnation than the one the write already staged state under (the
+        // stream path's offset allocation).
+        //
+        // Unlike `stage_commit`'s compare, this one necessarily runs AFTER the
+        // projection: `tid` only exists once `ensure_table` has run, and the projection
+        // is keyed by it. That is safe because every caller rolls the commit tx back on
+        // a non-conflict error — `do_update_table`'s `Err(e) => { tx.rollback(); }` arm
+        // below, `iceberg_landing::land_parquet_stream`, and `iceberg_flush` — so the
+        // freshly-ensured mirror row and the files projected under it never persist.
+        if let Some(w) = extras.expect_table
+            && let Some(expected) = w.mirror_table_id
+            && expected != tid
+        {
+            return Err(table_identity_lost_error(
+                &table_ident,
+                "mirror table_id changed",
+            ));
+        }
 
         let table = TableRef {
             schema: table_ident.namespace().join("."),

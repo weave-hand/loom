@@ -28,7 +28,7 @@ use sqlx::{Postgres, Transaction as SqlxTransaction};
 
 use control_plane_core::LineageEvent;
 
-use crate::iceberg_sql_catalog::{CommitExtras, SqlCatalog};
+use crate::iceberg_sql_catalog::{CommitExtras, SqlCatalog, TableWitness};
 
 /// Bound on commit retries after a lost pointer CAS. A conflict at the cap
 /// propagates the original (still retryable-flagged) error so a higher layer
@@ -158,6 +158,7 @@ impl std::fmt::Debug for CommitExtrasCatalog<'_> {
             .field("end_cap", &self.extras.end_cap.is_some())
             .field("overwrite", &self.extras.overwrite)
             .field("jobs", &self.extras.jobs.len())
+            .field("expect_table", &self.extras.expect_table.is_some())
             .finish()
     }
 }
@@ -236,12 +237,27 @@ impl Catalog for CommitExtrasCatalog<'_> {
 /// inline end-cap) inside the one commit tx. Generalizes
 /// [`append_batches_with_lineage`]. Takes a concrete `&SqlCatalog` because the
 /// [`CommitExtrasCatalog`] decorator needs the inherent `do_update_table`.
+///
+/// Pins `table`'s identity as the commit's [`TableWitness`] unless the caller already
+/// carried one, so a write whose table is dropped and recreated under it is refused
+/// rather than projected under the NEW table (#701).
 pub async fn append_batches_with_extras(
     catalog: &SqlCatalog,
     table: &Table,
     batches: Vec<RecordBatch>,
     extras: CommitExtras<'_>,
 ) -> Result<Vec<WrittenFile>> {
+    // Pin the identity of the table THIS write was built against, without clobbering a
+    // caller's own pin (the stream path pins before it stages offset allocation).
+    let extras = CommitExtras {
+        expect_table: extras.expect_table.or_else(|| {
+            Some(TableWitness {
+                metadata_uuid: table.metadata().uuid(),
+                mirror_table_id: None,
+            })
+        }),
+        ..extras
+    };
     let data_files = write_parquet(table, batches).await?;
     let summaries: Vec<WrittenFile> = data_files
         .iter()
@@ -252,6 +268,13 @@ pub async fn append_batches_with_extras(
         })
         .collect();
 
+    // LOAD-BEARING: the decorator (and so the pinned witness inside `extras`) is built
+    // ONCE, here, BEFORE `commit_append_with_retry`. Every reload inside that loop —
+    // and inside iceberg's own `Transaction::do_commit` — re-presents this same pin, so
+    // a dropped-and-recreated table stays detectable across every attempt. An
+    // iceberg-requirement-based check cannot substitute: `do_commit` rebases its base
+    // onto the reloaded table BEFORE generating requirements, so its own `UuidMatch` is
+    // derived from the recreated table and passes.
     let wrapper = CommitExtrasCatalog {
         inner: catalog,
         extras,
@@ -306,6 +329,7 @@ impl std::fmt::Debug for TxCommitCatalog<'_, '_> {
             .field("reuse_snapshot", &self.extras.reuse_snapshot.is_some())
             .field("overwrite", &self.extras.overwrite)
             .field("jobs", &self.extras.jobs.len())
+            .field("expect_table", &self.extras.expect_table.is_some())
             .finish()
     }
 }
@@ -407,6 +431,20 @@ pub async fn append_batches_on_tx(
     extras: CommitExtras<'_>,
     tx: &mut SqlxTransaction<'_, Postgres>,
 ) -> Result<Vec<WrittenFile>> {
+    // Same identity pin as [`append_batches_with_extras`], and for the same reason: the
+    // caller's retry loop (`iceberg_landing::land_parquet`) re-loads and re-stages, so
+    // only a witness pinned outside it can tell a lost identity from a lost CAS. A
+    // caller that already pinned one (having resolved its mirror `table_id` before
+    // staging offsets) keeps it.
+    let extras = CommitExtras {
+        expect_table: extras.expect_table.or_else(|| {
+            Some(TableWitness {
+                metadata_uuid: table.metadata().uuid(),
+                mirror_table_id: None,
+            })
+        }),
+        ..extras
+    };
     let data_files = write_parquet(table, batches).await?;
     let summaries: Vec<WrittenFile> = data_files
         .iter()
