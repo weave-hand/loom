@@ -92,10 +92,11 @@ pub(crate) fn unauthorized() -> Response {
 /// deliver `{"error": <message>}` — these are admin-facing and hold no secrets,
 /// and leaving them bodyless forced callers to guess the cause (#364, e.g. a
 /// grant on an unknown type produced a bare `400`). Server errors stay bodyless:
-/// their detail is logged server-side, never leaked on the wire (cf. #140).
+/// their detail is logged server-side, never leaked on the wire (cf. #140, #599).
 pub fn error_response(e: &ControlPlaneError) -> Response {
     let status = status_for(e);
     if status.is_server_error() {
+        tracing::error!(error = %e, "control-plane fault");
         status.into_response()
     } else {
         (

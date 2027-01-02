@@ -468,7 +468,10 @@ transaction — a one-way `Uninitialized→Sealed` state machine with no in-app
 unseal — and the resulting admin is a normal identity holding the reserved
 `admin` role, not a standing ACL-bypass superuser: the `/admin/*` gate checks
 `Acl::has_role` fail-closed, and the admin reads data only via explicit
-self-grant.
+self-grant. A backend fault behind either fail-closed arm — the admin gate's
+403 when `has_role` errors, and `error_response`'s bodyless 500 for any other
+server-error `ControlPlaneError` — is now logged server-side via
+`tracing::error!`, with the statuses and body bytes unchanged (#599).
 
 The admin-gated HTTP surface closed its remaining coarse-only gaps (issue
 #363, PR #374). Fine-grained policy authoring — previously only reachable

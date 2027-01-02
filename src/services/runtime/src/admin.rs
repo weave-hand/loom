@@ -41,7 +41,8 @@ fn forbidden() -> Response {
 
 /// Gate `/admin/*`: allow only a verified subject holding the reserved `admin`
 /// role. Layered AFTER `require_auth` (which injects [`Subject`]); missing
-/// `Subject` → 401, a non-admin → 403, a lookup error → 403 (fail closed).
+/// `Subject` → 401, a non-admin → 403, a lookup error → 403 (fail closed, the
+/// fault logged server-side, #599).
 pub async fn require_admin(State(st): State<AdminState>, req: Request, next: Next) -> Response {
     let Some(Subject(sid)) = req.extensions().get::<Subject>().cloned() else {
         return unauthorized();
@@ -54,7 +55,10 @@ pub async fn require_admin(State(st): State<AdminState>, req: Request, next: Nex
     {
         Ok(true) => next.run(req).await,
         Ok(false) => forbidden(),
-        Err(_) => forbidden(),
+        Err(e) => {
+            tracing::error!(error = %e, "admin role lookup fault");
+            forbidden()
+        }
     }
 }
 
