@@ -77,6 +77,16 @@ priority, and delayed eligibility (`run_at`). Lifecycle is deliberately lean:
 `Retry { delay }` reschedules, `Abandon` retains a terminal `failed` row for
 inspection. There is no `max_attempts` column by design: retry is caller policy,
 and the `attempts` counter exists for observability and caller-computed backoff.
+Because the queue never declares a job terminal on its own, that responsibility
+falls entirely on the handler — a handler that retries a deterministic refusal
+occupies a slot at the capped backoff interval forever. `worker::handler::
+classify_wire_failure` is the single place the five queue-driven wire-job
+kinds (`flush`, `gc`, `sweep_orphans`, `build_vector_index`,
+`stream_consolidate`) make that call, keying off the returned
+`ControlPlaneError`'s class rather than its message (#704); the
+two outcomes are logged at different severities — an abandon is
+`tracing::error!` (operator-visible work-stoppage: whatever trigger enqueued
+the job stays armed, and nothing will retry it), a retry stays `tracing::warn!`.
 A `queue_concurrency_contract` (N workers racing over M jobs, each claimed
 exactly once) pins the SKIP LOCKED semantics on both adapters.
 

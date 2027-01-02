@@ -358,6 +358,23 @@ on the resolved table id): `true` for any declared log/CDC table (so a COW
 overwrite doesn't silently drop `loom_*` from the physical schema mid-life),
 `false` (byte-identical) for a plain batch table.
 
+### Recovering an abandoned flush
+
+An abandoned `flush_table` job (the physical-schema-disagrees refusal above,
+#704) does not clear `iceberg_mirror.inline_trigger.enqueued` — only a flush
+that actually runs does, via `reset_inline_trigger` — and `inline_append`'s
+byte-trigger enqueue only fires when that flag is already clear
+(`iceberg_inline.rs:791`), so the table stops auto-flushing until an operator
+intervenes. That is by design: the refusal means the physical Iceberg table
+and the mirror's column view have diverged, and silently re-enqueuing the
+same flush would either re-fail forever or write into a table whose schema
+the mirror can no longer account for. Recovery: find the `"job abandoned"`
+`error!` line (it carries the job `kind`, and for a flush the refusal message
+names the divergent `schema.table`), reconcile the physical Iceberg schema
+with the mirror's column view, then enqueue one `flush_table` job for that
+table by hand. A flush that now succeeds calls `reset_inline_trigger`, and
+normal byte-triggering resumes.
+
 ## Compaction: `consolidate_stream`
 
 A **new, distinct worker job kind** (`stream_consolidate`, separate from
@@ -952,6 +969,28 @@ from the continuous-query slice.
   non-coercible key) carry a stable `"mv enrich:"` message prefix → engine
   `failed_precondition` → worker **abandon**; transient wire/serving faults stay
   unprefixed → **retry** with backoff. Mirrors slice-4's `"mv delta:"` mechanism.
+- **Control-RPC error taxonomy.** A separate, *typed* contract governs the five
+  queue-driven `EngineControl` maintenance RPCs (`flush_table`, `gc_table`,
+  `sweep_orphans`, `build_vector_index`, `consolidate_stream`, #704):
+  `ControlPlaneError::Validation` crosses the wire as gRPC `invalid_argument`,
+  is decoded back to `Validation` by `GrpcQueueClient::maintenance_status`, and
+  the worker's `classify_wire_failure` **abandons**; `NotFound` likewise.
+  `Conflict` (a lost CAS) and every opaque `Backend` fault **retry** with
+  backoff. Unlike the bullet above, dispatch keys off `tonic::Code`, never the
+  refusal text — the stable `"physical schema disagrees:"` prefix on a flush
+  refusal is for the operator reading the abandon log, not for the worker's
+  decision. `consolidate_stream` only carries a class for faults
+  `engine-serving` raises as its own typed `EngineServingError` variants
+  (mapped by `serving_status`); every `ControlPlaneError` `consolidate_table`
+  encounters along the way is flattened by `to_serving`
+  (`engine-serving/src/serving.rs:83`) to `EngineServingError::Engine` →
+  `internal`, so a Validation/NotFound originating inside consolidation's own
+  Postgres reads does not survive as a class on this one RPC. **Carve-out:**
+  `Conflict → retry` is the rule for these five RPCs only — the MV commit
+  plane goes the other way: `commit_micro_batch`'s `Conflict` (a stale
+  watermark CAS) is abandoned by `worker/src/stream_mv.rs:256`, because there a
+  lost CAS means a newer run already covered the delta and retrying would only
+  race the same conflict again.
 - **Correctness contract.** Processing-time enrichment: each source event joins
   B's state *as of that micro-batch's execution* (Flink lookup-join / Fluss
   delta-join semantics), not an event-time temporal join — a B update enriches
