@@ -58,6 +58,7 @@ spec:
             - name: TMPDIR
               value: /tmp
             {{- include "loom.observabilityEnv" . | nindent 12 }}
+          {{- include "loom.startupProbe" (dict "path" "/healthz" "port" "admin" "failureThreshold" .Values.startupProbe.failureThreshold) | nindent 10 }}
           # Probed over the admin listener (see the `ports` comment above).
           # /readyz turns 200 once the job loop is running; /healthz is 200 for
           # as long as the process is up, so a wedged-and-restarting worker is
@@ -121,6 +122,7 @@ spec:
             {{- include "loom.dbEnv" . | nindent 12 }}
             {{- include "loom.migrateOnBootEnv" . | nindent 12 }}
             {{- include "loom.observabilityEnv" . | nindent 12 }}
+          {{- include "loom.startupProbe" (dict "path" "/healthz" "port" "engine-admin" "failureThreshold" .Values.startupProbe.failureThreshold) | nindent 10 }}
           # Probed over the admin listener, same as the query-api pod's sidecar.
           readinessProbe:
             httpGet:

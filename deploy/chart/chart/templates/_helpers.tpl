@@ -200,3 +200,39 @@ Render a service container image ref: digest-pinned when .digest is set
 {{- printf "%s:%s" .repository .tag -}}
 {{- end -}}
 {{- end -}}
+
+{{/*
+Render a startupProbe: httpGet against the SAME path/port as the container's own
+livenessProbe. The kubelet suspends liveness/readiness until this succeeds, so it
+gates the #715 restart-mid-migration window (migrations.mode=onBoot runs before
+any listener binds) without touching the steady-state liveness cadence. Takes a
+dict: path, port (the containerPort name), failureThreshold.
+
+timeoutSeconds matches the ingest/query-api liveness probes (3s) rather than
+taking the kubelet's 1s default: this probe is the gate deciding whether a
+genuinely-booting container is killed, so being stingier than the liveness probe
+it guards would be backwards — on a CPU-throttled node a /livez answering in >1s
+would time out every poll and the container would still be restarted. For the
+worker and the two engine sidecars it is deliberately MORE generous than their
+own liveness probes, which set no timeoutSeconds at all and take the kubelet's
+1s default; that costs nothing and keeps one number here instead of five.
+
+failureThreshold is validated here, not just by the API server at apply time: a
+value that is not a whole number >= 1 would otherwise render and pass
+`helm lint`, then be rejected at apply. Both halves of the guard are needed:
+the regex rejects what `int` silently coerces (`int "abc"` is 0, `int true` is
+1, `int 2.5` is 2 — and `true`/`2.5` would RENDER verbatim, since the value is
+emitted as-is below), and the `lt` rejects 0 itself.
+*/}}
+{{- define "loom.startupProbe" -}}
+{{- if or (not (regexMatch "^[0-9]+$" (printf "%v" .failureThreshold))) (lt (int .failureThreshold) 1) -}}
+{{- fail (printf "startupProbe.failureThreshold must be a whole number >= 1 (the boot budget is 5s x this), got %v" .failureThreshold) -}}
+{{- end -}}
+startupProbe:
+  httpGet:
+    path: {{ .path }}
+    port: {{ .port }}
+  periodSeconds: 5
+  timeoutSeconds: 3
+  failureThreshold: {{ .failureThreshold }}
+{{- end -}}

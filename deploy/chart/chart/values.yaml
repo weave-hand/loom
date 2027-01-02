@@ -14,11 +14,14 @@ fullnameOverride: ""
 # CHART/IMAGE SKEW: this chart's ingest + query-api probes are `httpGet` against
 # /livez and /readyz, which exist only in images at or after #694. Pinning either
 # image.tag below to a pre-#694 release fails ASYMMETRICALLY: ingest CrashLoops
-# (hard 404 -> Kubernetes' default liveness failureThreshold of 3), while
-# query-api on an image older than #710 passes VACUOUSLY and reports Ready with
-# Postgres down (those images' SPA fallback answered 200 for any unknown path);
-# images at or after #710 404 honestly instead. See docs/deploy.md -> "Health
-# probes".
+# (hard 404, retried for the whole startupProbe boot budget rather than
+# Kubernetes' default liveness failureThreshold of 3 — since #715 the
+# startupProbe fails first and suspends liveness while it does, so the first
+# restart lands at 5s x startupProbe.failureThreshold, ~5 minutes by default,
+# instead of ~55s), while query-api on an image older than #710 passes
+# VACUOUSLY and reports Ready with Postgres down (those images' SPA fallback
+# answered 200 for any unknown path); images at or after #710 404 honestly
+# instead. See docs/deploy.md -> "Health probes".
 ingest:
   image:
     repository: ghcr.io/weave-hand/loom-ingest
@@ -151,6 +154,26 @@ ui:
   dir: /usr/share/loom/ui
   apiBase: ""
 
+# --- Startup probe --------------------------------------------------------------
+# The kubelet suspends BOTH liveness and readiness checks on a container until
+# its startupProbe succeeds, so failureThreshold x 5s (periodSeconds, fixed in
+# loom.startupProbe) is the whole boot budget for a slow boot — e.g.
+# migrations.mode=onBoot running the control-plane migrations before any
+# listener binds (#715). Past this budget the kubelet kills the container
+# MID-MIGRATION again — the #715 failure recurring — so raise this rather than
+# relying on the restart. Must be >= 1; the chart fails the render otherwise.
+#
+# Two outer deadlines bound it, neither of them set here: the Deployments leave
+# progressDeadlineSeconds unset (Kubernetes default 600s), so a threshold much
+# above ~110 has `kubectl rollout status`/ArgoCD call the rollout Failed before
+# the budget is spent; and the default 60 x 5s = 300s is EXACTLY Helm's default
+# --wait timeout, so `helm upgrade --wait --atomic` can roll back mid-migration.
+# Raising this past ~110 means also setting progressDeadlineSeconds on the
+# Deployments and passing a longer `helm --wait --timeout`. See docs/deploy.md ->
+# "Startup probe".
+startupProbe:
+  failureThreshold: 60
+
 # --- Schema migrations ---------------------------------------------------------
 # How loom's control-plane schema (src/control-plane/postgres/migrations) is
 # applied to the managed Postgres. A fresh install must migrate before the
@@ -173,10 +196,12 @@ migrations:
 # references). The storage *class* is deliberately the deployer's choice — loom
 # does not pick one ("" = the cluster's default StorageClass).
 #
-# ingest writes and query-api reads the SAME data. With the default
-# ReadWriteOnce, query-api is co-scheduled onto ingest's node (see
-# templates/query-api.yaml) so both can mount the volume; for multi-node spread
-# supply an RWX storageClassName and override queryApi.affinity.
+# Every pod shares the SAME data: ingest writes it, the worker also writes it
+# (compaction and transform output — no mount is readOnly), and all of them read
+# it. With the default ReadWriteOnce, query-api AND the worker are co-scheduled
+# onto ingest's node (see templates/query-api.yaml and templates/worker.yaml) so
+# every pod can mount the volume; for multi-node spread supply an RWX
+# storageClassName and override queryApi.affinity / worker.affinity.
 objectStore:
   storageClassName: ""
   accessModes:
