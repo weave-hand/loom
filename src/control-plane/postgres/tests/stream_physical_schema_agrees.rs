@@ -24,13 +24,13 @@ use control_plane_postgres::iceberg_inline::{inline_append, write_inline_delta};
 use control_plane_postgres::iceberg_landing::{
     CdcDecl, InlineLimits, changelog_table_ref, framing_column_specs, land, land_cdc,
 };
-use control_plane_postgres::iceberg_mirror::{
-    ProjectedColumn, ensure_table, next_snapshot, project_columns,
-};
+use control_plane_postgres::iceberg_mirror::{ensure_table, next_snapshot};
 use control_plane_postgres::iceberg_sql_catalog::SqlCatalog;
 use loom_test_seed::create_iceberg_table;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-use stream_race_support::{body, columns, harness, iceberg_field_names, lineage, never_inline};
+use stream_race_support::{
+    body, columns, harness, iceberg_field_names, lineage, never_inline, poisoned_changelog_declare,
+};
 
 fn table_ref() -> TableRef {
     TableRef {
@@ -55,10 +55,23 @@ fn always_inline() -> InlineLimits {
 /// `changelog_table_id`, so the changelog exists and is addressable before the caller's own
 /// (distinct) write attempt against it. Returns the changelog's `TableRef`
 /// (`changelog_table_ref(table)`) since every caller addresses its write there.
+///
+/// `limits` is the caller's because the seeding land's TIER decides what state the
+/// changelog's MIRROR arrives in, and that is load-bearing for one caller. `land_cdc`
+/// creates the changelog's Iceberg metadata before it branches on the inline limit, and
+/// `reconcile_stream_mode`'s first-declare arm stamps `changelog_table_id` on either tier
+/// — so the changelog exists and is addressable either way. But only the `never_inline()`
+/// (bulk) seed also DUAL-WRITES the changelog (#731), committing its framed projection;
+/// an `always_inline()` seed leaves the changelog's mirror row present with ZERO live
+/// columns, which is #703's actual production shape (a CDC table declared inline-first,
+/// before its first flush) and the only state in which an unframed projection would be a
+/// SILENT clobber rather than a column drop `reconcile_and_project` rejects anyway. See
+/// [`a_small_inline_land_at_a_cdc_changelog_is_refused`], the one caller that needs it.
 async fn declare_cdc_changelog(
     pool: &sqlx::PgPool,
     catalog: &SqlCatalog,
     table: &TableRef,
+    limits: InlineLimits,
 ) -> TableRef {
     let (schema, batches) = body(3);
     land_cdc(
@@ -68,7 +81,7 @@ async fn declare_cdc_changelog(
         &columns(),
         schema,
         batches,
-        never_inline(),
+        limits,
         lineage(),
         None,
         Some(CdcDecl {
@@ -230,7 +243,7 @@ async fn a_batch_land_direct_at_a_cdc_changelog_table_is_refused() {
 
     // Establish the CDC declaration on the base table: this creates `s.t__changelog`
     // WITH framing and points `s.t`'s registry row at it via `changelog_table_id`.
-    let clog = declare_cdc_changelog(&pool, &catalog, &table).await;
+    let clog = declare_cdc_changelog(&pool, &catalog, &table, never_inline()).await;
 
     // A plain BATCH land addressed directly at the changelog table.
     let (schema, batches) = body(3);
@@ -358,6 +371,13 @@ async fn a_cdc_flush_into_an_unframed_changelog_is_refused() {
 /// with a bare, unframed projection). Must be refused with the registry's `stream-table
 /// target refused:` prefix, leaving the changelog's mirror with zero live columns and the
 /// base table's flush still working afterward.
+///
+/// Seeded with `always_inline()` deliberately: that is the production shape #703 is
+/// about — a CDC table declared inline-first, whose changelog mirror row exists with no
+/// columns yet because nothing has flushed. A `never_inline()` seed would dual-write the
+/// changelog (#731) and leave its mirror already framed, in which state the clobber this
+/// test guards is no longer silent (`reconcile_and_project` would see a column drop), so
+/// the zero-column baseline is what makes the assertion below falsifiable.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_small_inline_land_at_a_cdc_changelog_is_refused() {
     let fx = PgFixture::shared();
@@ -365,8 +385,10 @@ async fn a_small_inline_land_at_a_cdc_changelog_is_refused() {
     let table = table_ref();
 
     // Establish the CDC declaration on the base table: creates `s.t__changelog` WITH
-    // framing and stamps `changelog_table_id` on `s.t`'s registry row.
-    let clog = declare_cdc_changelog(&pool, &catalog, &table).await;
+    // framing and stamps `changelog_table_id` on `s.t`'s registry row. Seeded on the
+    // INLINE tier on purpose — see `declare_cdc_changelog` — so the changelog's mirror
+    // row arrives with zero live columns, #703's real shape.
+    let clog = declare_cdc_changelog(&pool, &catalog, &table, always_inline()).await;
 
     // A small (always-inline) land addressed directly at the changelog table.
     let (schema, batches) = body(3);
@@ -391,7 +413,12 @@ async fn a_small_inline_land_at_a_cdc_changelog_is_refused() {
     );
 
     // The refusal must leave the changelog's live mirror with ZERO columns — no unframed
-    // projection committed on the way to the refusal.
+    // projection committed on the way to the refusal. Zero is the baseline only because
+    // this test's `declare_cdc_changelog` seed is the INLINE one: a `never_inline()` seed
+    // dual-writes the changelog (#731) and leaves it already framed, in which state an
+    // unframed projection is a column DROP that `reconcile_and_project` rejects anyway.
+    // The empty mirror is the one state in which #703's clobber is SILENT, so it is the
+    // state this guard has to be proven against.
     let live_cols: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(
         "select count(*) from iceberg_mirror.column c join iceberg_mirror.table t \
          on t.table_id = c.table_id \
@@ -433,8 +460,10 @@ async fn a_small_inline_land_at_a_cdc_changelog_is_refused() {
     // A SECOND flush, after the first has populated the changelog's mirror with the real
     // framed column set. `refuse_unframed_changelog`'s name comparison short-circuits on
     // `clog_live.is_empty()`, which is exactly the state every OTHER CDC test leaves the
-    // changelog in after a single flush — so only a second flush against a now-populated
-    // changelog's mirror actually runs the comparison for real. Without this, a future
+    // changelog in after a single flush — so on the FLUSH path only a second flush against
+    // a now-populated changelog's mirror actually runs the comparison for real (the bulk
+    // land's pre-flight, `resolve_changelog_target`, is the other caller that reaches it
+    // non-empty). Without this, a future
     // reordering of the user-then-framing column order in either `full_columns` or the
     // changelog's committed projection would wedge every CDC table after its first flush,
     // and the whole suite would stay green.
@@ -454,8 +483,9 @@ async fn a_small_inline_land_at_a_cdc_changelog_is_refused() {
     assert!(
         second_flush_res.is_ok(),
         "a second flush, against the now-populated changelog mirror, must also succeed — \
-         this is the only path that exercises refuse_unframed_changelog's name comparison \
-         against a non-empty changelog; got {second_flush_res:?}"
+         this is one of two paths that exercise refuse_unframed_changelog's name \
+         comparison against a non-empty changelog (the other is the bulk land's \
+         pre-flight, resolve_changelog_target); got {second_flush_res:?}"
     );
 }
 
@@ -469,7 +499,7 @@ async fn a_direct_inline_append_at_a_cdc_changelog_is_refused() {
     let (_cp, _db, _wh, catalog, pool) = harness(fx).await;
     let table = table_ref();
 
-    let clog = declare_cdc_changelog(&pool, &catalog, &table).await;
+    let clog = declare_cdc_changelog(&pool, &catalog, &table, never_inline()).await;
 
     let (_schema, batches) = body(3);
     let res = inline_append(&pool, &clog, &columns(), &batches[0], lineage(), None, None).await;
@@ -498,7 +528,7 @@ async fn a_write_inline_delta_at_a_cdc_changelog_is_refused() {
     let (_cp, _db, _wh, catalog, pool) = harness(fx).await;
     let table = table_ref();
 
-    let clog = declare_cdc_changelog(&pool, &catalog, &table).await;
+    let clog = declare_cdc_changelog(&pool, &catalog, &table, never_inline()).await;
 
     let (_schema, batches) = body(3);
     let res = write_inline_delta(
@@ -680,41 +710,11 @@ async fn a_cdc_flush_with_an_unframed_changelog_mirror_is_refused_by_name() {
     let table = table_ref();
     let clog = changelog_table_ref(&table);
 
-    // Raw route: ensure_table both the base and the changelog's mirror rows in one tx, at
-    // the same snapshot, then commit before anything else happens.
-    let mut tx = pool.begin().await.expect("begin");
-    let at0 = next_snapshot(&mut tx, None).await.expect("next_snapshot");
-    let tid = ensure_table(&mut tx, &table.schema, &table.name, at0)
-        .await
-        .expect("ensure_table base");
-    let clog_tid = ensure_table(&mut tx, &clog.schema, &clog.name, at0)
-        .await
-        .expect("ensure_table changelog");
-
-    // Poison the changelog's mirror: ONE unframed column, planted at `at0` — before the
-    // base's inline rows exist, so it is live at whatever snapshot the flush reads as
-    // `current`.
-    project_columns(
-        &mut tx,
-        clog_tid,
-        at0,
-        &[ProjectedColumn {
-            order: 0,
-            name: "id".into(),
-            iceberg_type: "long".into(),
-            nullable: false,
-        }],
-    )
-    .await
-    .expect("project_columns: poison the changelog mirror");
-    tx.commit().await.expect("commit");
-
-    cp.declare_cdc(tid, 2, "id", MergeEngine::LastRow)
-        .await
-        .expect("declare_cdc");
-    cp.set_changelog_table_id(tid, clog_tid)
-        .await
-        .expect("set_changelog_table_id");
+    // Raw route: both mirror rows at one snapshot, the unframed `[id]` poison on the
+    // changelog's, and only then the CDC declaration — all of it committed before the
+    // base's inline rows exist, so the poison is live at whatever snapshot the flush
+    // reads as `current`. See `poisoned_changelog_declare` for why each ordering matters.
+    poisoned_changelog_declare(&pool, &cp, &table, 2).await;
 
     // Seed base inline rows AFTER the poison is committed, then flush.
     let (_schema, batches) = body(3);

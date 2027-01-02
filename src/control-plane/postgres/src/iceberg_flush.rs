@@ -262,7 +262,7 @@ async fn flush_locked_cdc(
     let full_columns = augment_with_framing(&columns, true);
     let clog_ref = changelog_table_ref(table);
 
-    refuse_unframed_changelog(pool, &clog_ref, &full_columns, current.id).await?;
+    refuse_unframed_changelog(pool, &clog_ref, &full_columns, current.id, "cdc flush").await?;
 
     let lineage = compaction_event(table, run_id);
     let end_cap = InlineEndCap {
@@ -402,11 +402,16 @@ async fn flush_locked_cdc(
 /// going unframed in the first place is the inline refusal (`stream-table target
 /// refused:`); this is only diagnosis for deployments that were already wedged before
 /// that guard existed.
-async fn refuse_unframed_changelog(
+///
+/// `context` prefixes the refusal message with the calling path (`"cdc flush"` here,
+/// `"bulk cdc land"` from `iceberg_landing::resolve_changelog_target`) — the text was
+/// hard-coded to the flush path before the bulk-land leg shared it.
+pub(crate) async fn refuse_unframed_changelog(
     pool: &PgPool,
     clog_ref: &TableRef,
     full_columns: &[ColumnSpec],
     at: SnapshotId,
+    context: &str,
 ) -> Result<()> {
     let mut conn = pool.acquire().await.map_err(backend)?;
     let clog_live = live_columns_for(&mut conn, clog_ref, at).await?;
@@ -416,7 +421,7 @@ async fn refuse_unframed_changelog(
         let want: Vec<&str> = full_columns.iter().map(|c| c.name.as_str()).collect();
         if got != want {
             return Err(ControlPlaneError::Validation(format!(
-                "cdc flush: changelog {}.{} has an already-unframed mirror schema that \
+                "{context}: changelog {}.{} has an already-unframed mirror schema that \
                  disagrees with the base's framed schema (#703) — the most likely cause is \
                  this deployment was wedged before loom's inline-write guards existed and \
                  needs manual repair (see docs/system-capabilities/stream.md); changelog \

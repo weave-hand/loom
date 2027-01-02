@@ -4,6 +4,8 @@
 //!   * a blocked `await_changelog` resolves PROMPTLY (well under its timeout)
 //!     when a CDC inline write commits — proving the pg_notify fires inside the
 //!     commit, not that the poll timer expired;
+//!   * the same holds for a BULK (direct-to-Parquet) CDC land, which stages its
+//!     changelog append and its notify on the land's own transaction (#731);
 //!   * with no write, `await_changelog` returns Ok at its timeout (poll fallback).
 //!
 //! loom_fixture_test (Postgres).
@@ -14,12 +16,14 @@ use std::time::Duration;
 use arrow_array::{Int64Array, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
 use control_plane_core::{
-    BucketOffsets, ColumnSpec, EventType, LineageEvent, RunId, StreamTables, TableRef,
+    BucketOffsets, ColumnSpec, EventType, LineageEvent, MergeEngine, RunId, StreamTables, TableRef,
 };
 use control_plane_postgres::fixture::PgFixture;
 use control_plane_postgres::iceberg_inline;
+use control_plane_postgres::iceberg_landing::{CdcDecl, land_cdc};
 use control_plane_postgres::iceberg_mirror::{ensure_table, next_snapshot};
 use control_plane_postgres::stream::{await_changelog, changelog_positions_latest};
+use loom_test_seed::{cold_limits, id_val_batch, id_val_columns, local_sql_catalog};
 
 fn table() -> TableRef {
     TableRef {
@@ -78,6 +82,21 @@ fn lin() -> LineageEvent {
     }
 }
 
+/// Spawn a task blocked in `await_changelog` with a generous 10s timeout, yielding
+/// how long it waited. The caller commits its write ~300ms later: anything under 5s
+/// proves the NOTIFY woke it, where a missed notify sleeps the full 10s.
+fn spawn_waiter(pool: &sqlx::PgPool, table: &TableRef) -> tokio::task::JoinHandle<Duration> {
+    let pool = pool.clone();
+    let table = table.clone();
+    tokio::spawn(async move {
+        let started = std::time::Instant::now();
+        await_changelog(&pool, &table, Duration::from_secs(10))
+            .await
+            .expect("await_changelog");
+        started.elapsed()
+    })
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn notify_fires_in_commit_and_latest_positions_track_peek() {
     let fx = PgFixture::shared();
@@ -107,17 +126,7 @@ async fn notify_fires_in_commit_and_latest_positions_track_peek() {
     // (b) A blocked waiter resolves promptly when a +I commits. The waiter's
     // timeout is 10s; the write lands ~immediately; anything under 5s proves the
     // NOTIFY path woke it (a missed notify would sleep the full 10s).
-    let waiter = {
-        let pool = pool.clone();
-        let table = table.clone();
-        tokio::spawn(async move {
-            let started = std::time::Instant::now();
-            await_changelog(&pool, &table, Duration::from_secs(10))
-                .await
-                .expect("await_changelog");
-            started.elapsed()
-        })
-    };
+    let waiter = spawn_waiter(&pool, &table);
     // Give the listener time to subscribe before the write commits.
     tokio::time::sleep(Duration::from_millis(300)).await;
     iceberg_inline::inline_append(
@@ -157,17 +166,7 @@ async fn notify_fires_in_commit_and_latest_positions_track_peek() {
     );
 
     // (d) A mutation (write_inline_delta -U/+U) also notifies. Same waiter shape.
-    let waiter = {
-        let pool = pool.clone();
-        let table = table.clone();
-        tokio::spawn(async move {
-            let started = std::time::Instant::now();
-            await_changelog(&pool, &table, Duration::from_secs(10))
-                .await
-                .expect("await_changelog");
-            started.elapsed()
-        })
-    };
+    let waiter = spawn_waiter(&pool, &table);
     tokio::time::sleep(Duration::from_millis(300)).await;
     let v = iceberg_inline::current_inline_version(&pool, &table, &[id_spec()], "id", &id_batch(1))
         .await
@@ -221,4 +220,75 @@ async fn notify_fires_in_commit_and_latest_positions_track_peek() {
             .is_none(),
         "a non-stream table has no feed positions"
     );
+}
+
+/// A BULK (direct-to-Parquet) CDC land wakes a blocked waiter too.
+///
+/// `land_parquet_stream` stages its changelog append and its `pg_notify_changelog`
+/// on the land's OWN transaction, so the wakeup is buffered until that commit and a
+/// rolled-back land stays silent. Before #731's dual-write the bulk path staged no
+/// changelog work and sent no notify at all: this waiter slept out the full 10s
+/// poll fallback, which is the latency half of `#fut-stream-bulk-append-notify`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn await_wakes_on_a_bulk_cdc_land() {
+    let fx = PgFixture::shared();
+    let (_cp, db) = fx.fresh_db().await;
+    let pool = fx.pool_for(&db).await;
+    let wh = tempfile::tempdir().expect("warehouse");
+    let catalog = local_sql_catalog(fx.pg_dsn(&db), &wh.path().display().to_string()).await;
+    let table = table();
+    let decl = || {
+        Some(CdcDecl {
+            buckets: 1,
+            bucket_key: "id".into(),
+            merge_engine: MergeEngine::LastRow,
+        })
+    };
+
+    // Seed: `cold_limits()` is `inline_byte_limit: 0`, so every land here is over
+    // the limit and takes the bulk path. This first one also declares the table CDC
+    // and commits the mirror row `await_changelog` resolves its tid from.
+    let (schema, batches) = id_val_batch(&[1], &[10]);
+    land_cdc(
+        &pool,
+        &catalog,
+        &table,
+        &id_val_columns(),
+        schema,
+        batches,
+        cold_limits(),
+        lin(),
+        None,
+        decl(),
+        &[],
+    )
+    .await
+    .expect("seed bulk land");
+
+    // Block the waiter FIRST, give the listener time to subscribe, then land.
+    let waiter = spawn_waiter(&pool, &table);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let (schema, batches) = id_val_batch(&[2], &[20]);
+    land_cdc(
+        &pool,
+        &catalog,
+        &table,
+        &id_val_columns(),
+        schema,
+        batches,
+        cold_limits(),
+        lin(),
+        None,
+        decl(),
+        &[],
+    )
+    .await
+    .expect("bulk land");
+
+    let woke_after = waiter.await.expect("join");
+    assert!(
+        woke_after < Duration::from_secs(5),
+        "the BULK cdc land's NOTIFY woke the waiter, not the 10s poll fallback: {woke_after:?}"
+    );
+    drop(wh);
 }

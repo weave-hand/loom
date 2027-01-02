@@ -2154,6 +2154,7 @@ loom_fixture_test(
     crate = "stream_subscribe_cdc_suite",
     srcs = [
         "tests/stream_subscribe_cdc_suite.rs",
+        "tests/bulk_cdc_changelog_feed.rs",
         "tests/changelog_rpc_wire.rs",
         "tests/stream_cdc_consolidate.rs",
         "tests/stream_cdc_declare.rs",

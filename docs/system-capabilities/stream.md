@@ -118,8 +118,9 @@ validated before any row is written:
   Parquet path derives that field-id-bearing arrow schema AND runs the check through one
   shared helper, `checked_arrow_schema` (`iceberg_landing.rs:759`), so a new load-then-write
   path cannot pick up the schema without also picking up the check — called from both
-  Parquet landing paths (`append_parquet_snapshot`, `land_parquet_stream`) and both of
-  `flush_locked_cdc`'s loaded tables (`iceberg_flush.rs:301-302` — the base and the
+  Parquet landing paths (`append_parquet_snapshot`, `land_parquet_stream`), from the
+  changelog the bulk land dual-writes (`resolve_changelog_target`, #731), and from both of
+  `flush_locked_cdc`'s loaded tables (the base and the
   `__changelog`: the changelog's name is *computed* (`changelog_table_ref`), not reserved,
   so its own create-if-absent adopts the same kind of bare/unframed leftover the base table
   can — a refused CDC declare is NOT such a source, since `land_cdc` hardcodes framing on
@@ -209,7 +210,7 @@ validated before any row is written:
   CDC again will find its OWN old changelog still present — a catalog drop of the base does
   not cascade to the changelog — and the redeclare is refused by this same guard. Cascading
   the drop is a follow-up (#726), not something this guard does.
-- **A changelog whose mirror is already unframed makes the CDC flush refuse by name
+- **A changelog whose mirror is already unframed makes the CDC write refuse by name
   (#703), with manual, not automatic, repair.** The inline and declare guards above close
   every *production* write path that could leave a CDC changelog's mirror schema unframed
   going forward, but a deployment that was poisoned by the inline door **before** those
@@ -217,10 +218,16 @@ validated before any row is written:
   list, missing `loom_change_kind`/`loom_bucket`/`loom_offset`. Left uncaught, the next flush's
   schema-evolution reconcile would fail opaquely — `schema evolution unsupported: new
   column "loom_change_kind" is not nullable`, naming neither the changelog nor the cause.
-  `flush_locked_cdc` (`iceberg_flush.rs`) now pre-flights this: it compares the changelog's
-  live mirror column names against the base-plus-framing list the flush is about to
-  project. An empty mirror (never written) or an already-matching one is untouched; a name
-  mismatch returns `Validation` naming the changelog and quoting both column lists. This is
+  `refuse_unframed_changelog` (`iceberg_flush.rs`) pre-flights this: it compares the
+  changelog's live mirror column names against the base-plus-framing list the write is
+  about to project. An empty mirror (never written) or an already-matching one is
+  untouched; a name mismatch returns `Validation` naming the changelog and quoting both
+  column lists. **Both changelog writers take it**, each before it reserves anything:
+  `flush_locked_cdc`, and — since #731 — the bulk direct-to-Parquet land, which runs it in
+  `resolve_changelog_target` *before* the attempt loop and so before any offset run is
+  reserved. The message therefore carries the calling path as a prefix (`cdc flush:` or
+  `bulk cdc land:`) instead of the hard-coded `cdc flush:` of its single-caller days — a
+  prefix that would have been a lie on the land path. This is
   **diagnosis, not prevention** — it cannot repair the wedge itself, because the right fix
   depends on data the flush can't infer (whether the existing unframed rows are worth
   keeping). Because the refusal is a deterministic `ControlPlaneError::Validation`, the
@@ -330,6 +337,47 @@ For each touched bucket, `pg_allocate_offset(&mut *tx, tid, bucket, count)`
 transaction** — offsets are assigned iff the write commits; a rollback frees
 the run. Ordering is guaranteed **per bucket only**, not globally.
 
+**Both landing tiers now reach the changelog, each by its own route (#731).** The
+two tiers agree on buckets and offsets (above), but they used to disagree on
+whether the event was ever *readable* as a change event, because the subscribe
+feed reads exactly two tiers (`changelog_feed_scan_at`, see **Subscribe / tail
+feed**): the changelog's Iceberg files ∪ the base table's live Postgres inline
+tail.
+
+- **Inline tier** — the land writes inline rows, which the feed reads directly as
+  its second tier, and `flush_locked_cdc` later moves them into the changelog's
+  files on one transaction (see **Dual Iceberg tables**). The event is inline
+  **XOR** in files at every instant.
+- **Bulk direct-to-Parquet tier** (a batch over `inline_byte_limit`) — the land
+  never enters inline storage, so it now **dual-writes** instead:
+  `land_parquet_stream` stages the *identical* stamped batch to
+  `<base>__changelog` on the **same transaction** as the base append
+  (`stage_stream_appends`, `postgres/src/iceberg_landing.rs`), so the changelog
+  file and the base file become live together or not at all. The changelog leg is
+  attempted only once the base leg has staged cleanly on that transaction, and a
+  lost CAS retries both legs together after reloading both handles
+  (`reload_handles`). Before this, a bulk-landed CDC row was base-table Parquet —
+  neither feed tier — so no poll would ever find it.
+
+A bulk land is `+I`-only (`stamp_framing` hardcodes the kind), so unlike the
+flush — which splits its captured rows via `filter_out_minus_u` — the two legs
+here write the **same** rows at the **same** `(loom_bucket, loom_offset)`: exactly
+what an inline land followed by a flush would have written. **Whether the
+changelog leg runs at all is decided by the committed registry, not by the call.**
+CDC-ness is read from `StreamMeta.kind` (via `resolve_changelog_target`), never
+from the call's own `StreamDecl`, because `reconcile_stream_mode`'s
+`(None, existing)` arm answers a re-land of an already-declared CDC table from the
+registry — such a call carries no CDC marker of its own, and keying off it would
+silently skip the changelog. Entry to `land_parquet_stream` proves a committed
+declaration (`claim_stream_mode` commits it first), so a *missing* registry row
+there is raised as an invariant violation rather than answered as "not CDC". A
+declared **log** table reaches the same code and owns no changelog sibling, so its
+changelog leg is simply absent — but it still gets the notify. Pinned by
+`//src/control-plane/postgres:stream-cdc-dual-land` (the storage layer: base and
+changelog hold the same rows) and
+`//src/services/query-api:stream-subscribe-cdc-suite` (the feed actually emits a
+bulk-landed CDC row).
+
 ## CDC event emission on the mutation path
 
 The identity-targeted inline-shadow mutation path (`run_mutate`/`run_insert`
@@ -427,6 +475,14 @@ flush is byte-identical to before (no partition step, no second table). The
 prior has_shadow suppression that kept a shadowed cow-inline-shadow table out
 of the byte-triggered flush enqueue is **lifted for CDC** — its dual-write
 flush is delta-aware and safe — while non-CDC identity tables keep it.
+
+**Flush is not the only writer of the changelog (#731).** A bulk
+direct-to-Parquet land — a batch over `inline_byte_limit`, which never enters
+inline storage and so can never be flushed — appends the same stamped rows to the
+changelog on its own landing transaction instead; see *Framing columns and bucket
+assignment* → **Both landing tiers now reach the changelog**. The two writers do
+not overlap: flush moves rows that went *through* inline storage, the bulk land
+writes rows that never did.
 
 **Overwrite preserves framing for a declared stream table.**
 `overwrite_parquet_snapshot`'s `include_framing` flag — previously hardcoded
@@ -618,7 +674,10 @@ newline-delimited JSON (NDJSON), one change event per line
   ∪ the base table's live inline tail. Because flush appends to the changelog
   **and** end-caps the same inline rows on one transaction (`flush_locked_cdc`),
   an event is inline **XOR** in files at any instant — so the union needs **no
-  dedup and no flush watermark** for correctness. The one invented primitive,
+  dedup and no flush watermark** for correctness. The bulk landing tier's own
+  changelog dual-write (#731) preserves that disjointness by a different route
+  rather than threatening it: those rows never enter inline storage at all, so
+  they are only ever in files. The one invented primitive,
   `changelog_feed_scan` (`src/services/engine-serving/src/feed.rs`), is that
   ordered, `LIMIT`-bounded union; `−U` before-images are included (the changelog
   contract is full events).
@@ -641,10 +700,15 @@ newline-delimited JSON (NDJSON), one change event per line
   change takes effect on the next reconnect. `?fields=` intersects the governed
   columns; `loom_*` framing surfaces only as the envelope `bucket`/`offset`/
   `change_kind`, never as a `fields` key.
-- **Freshness** rides a `pg_notify('loom_changelog:{base_tid}')` fired inside
-  the CDC inline-write commit (buffered until commit, like the queue's enqueue
+- **Freshness** rides a `pg_notify('loom_changelog:{base_tid}')` fired inside the
+  commit of **either** landing tier (buffered until commit, like the queue's enqueue
   notify), with a poll-fallback timer bounding a missed notify (`await_changelog`,
-  mirroring `await_jobs`).
+  mirroring `await_jobs`). Both tiers fire it, for log and CDC alike: the inline
+  write (`inline_append`/`write_inline_delta`) always did, and since #731 the bulk
+  direct-to-Parquet land does too — `stage_stream_appends`
+  (`postgres/src/iceberg_landing.rs`) calls `pg_notify_changelog` on the
+  transaction it staged the appends on, only once they staged cleanly, so a
+  rolled-back land stays silent.
 - **Transport-agnostic contract.** The `ChangeEvent` record and cursor live in
   `control-plane/core`; NDJSON is the HTTP framing. The feed is served on the
   production wire, not just in-process: three unary `EngineControl` RPCs —
@@ -1103,16 +1167,59 @@ from the continuous-query slice.
 - `#fut-stream-consumer-offsets` — the subscribe cursor is client-held and the
   server is stateless; a server-side `__consumer_offsets` checkpoint registry
   (and the durability-based flush watermark it enables) is deferred.
-- `#fut-stream-bulk-append-notify` — the subscribe wakeup `pg_notify` fires
-  only on the **inline** append path (both CDC and log); a direct-to-Parquet
-  bulk landing (a batch over `inline_byte_limit`) commits no notify. For a
-  **log** table a blocked `await_changelog` still catches those writes, just
-  on its poll-fallback timer rather than sub-second. For a **CDC** table the
-  rows are **permanently invisible** to the feed, not merely delayed: the feed
-  (`engine-serving/src/feed.rs:508-511`) reads exactly two tiers — the
-  changelog Iceberg files and the base table's inline tail — and a bulk-landed
-  CDC row is base-table Parquet, which is neither tier, so no poll ever finds
-  it. See #731, which tracks this CDC case specifically.
+- **`#fut-stream-bulk-append-notify` — closed by #731, both halves.** The anchor
+  is kept because other entries reference it. It used to record that the subscribe
+  wakeup `pg_notify` fired only on the **inline** append path, so a
+  direct-to-Parquet bulk landing (a batch over `inline_byte_limit`) committed no
+  notify — which cost a **log** table sub-second freshness (a blocked
+  `await_changelog` still caught the write, but on its poll-fallback timer) and
+  made a **CDC** table's bulk-landed rows **permanently invisible** to the feed,
+  not merely delayed, because the feed (`changelog_feed_scan_at`) reads exactly
+  two tiers and base-table Parquet is neither. Both halves are fixed on the same
+  commit: `land_parquet_stream` now dual-writes `<base>__changelog` on the base
+  append's own transaction and fires `pg_notify_changelog` on it before commit,
+  for log and CDC alike — see *Framing columns and bucket assignment* →
+  **Both landing tiers now reach the changelog**.
+  - **Already-landed bulk CDC rows are not backfilled.** CDC rows that were
+    bulk-landed before this fix stay absent from the changelog, and therefore from
+    the feed, permanently: nothing in the tree can replay them. Their base Parquet
+    carries the right `loom_change_kind`/`loom_bucket`/`loom_offset`, but there is
+    no path that reads a base file and projects it into the changelog — the feed's
+    union deliberately does **not** grow a third tier over the base's files, since
+    `consolidate_stream` rewrites the base. **Re-landing is not a backfill
+    either**: a re-land allocates a *fresh* offset run, so it appends the rows to
+    the base a **second** time and delivers them to the feed as `+I` at the new
+    offsets — never at the offsets the original land consumed, which stay holes in
+    the changelog's sequence forever. (The duplicated base copies carry identical
+    values, so the per-identity fold returns the same current-state row whichever
+    copy it ranks first under any merge engine; the wart is feed fidelity, not
+    current state.) Same shape as #700's unrepaired-data note below, except that
+    there re-landing *is* the remedy.
+  - **A bulk CDC land is now a producer of changelog files.** That has two honest
+    consequences the fix's own blast-radius argument omitted. First, compaction:
+    `write_mirror`'s commit tail evaluates the event-driven auto-trigger
+    (`maybe_enqueue_compact`) on **whatever table it just committed**, so the
+    changelog leg reaches it too — but the trigger's eligibility query skips any
+    table a `stream.stream_table` row points at via `changelog_table_id`, so no
+    `compact_table` job is enqueued for `<base>__changelog` today (pinned by
+    `changelog_table_skips` in `//src/control-plane/postgres:compact-trigger`,
+    which carries a positive control so the skip assertion cannot go
+    self-satisfying). What *does* change is the file population itself: bulk lands
+    now add one changelog file per land, growing
+    exactly the small-file set **#480** (changelog/stream small-file compaction, in
+    flight) exists to compact. Whoever lands #480 should read the two slices
+    together — bulk lands are a new changelog-file source that did not exist when
+    #480 was specced. Second, orphans: a lost CAS rolls the whole attempt back
+    after the Parquet is already written (every landing path writes Parquet
+    pre-tx), so a retry now orphans Parquet under the **changelog's** location as
+    well as the base's. That is the same orphan class the base leg already
+    produced, and **`gc_table` is not its reclaimer** — `gc_table` only reclaims
+    *mirror-referenced* end-capped bytes, and a rolled-back attempt projected no
+    mirror row at all. The reclaimer is `sweep_orphans`
+    (`postgres/src/orphan_sweep.rs`), which LISTs the whole warehouse and diffs it
+    against every mirror-referenced path, so it already covers the changelog's
+    location without being addressed at that table — no new reclamation gap, just
+    a second location that can accrue the same orphans.
 - `#iss-iceberg-create-outside-tx-framing` / `#iss-batch-land-routes-blind-to-concurrent-declare`
   — **both halves closed** (#623 by PR #679, #624 by this PR). The mirror-row race was
   already guarded; #623 closed the Iceberg-create race by committing the mode claim
@@ -1145,18 +1252,24 @@ from the continuous-query slice.
   that could fold to the wrong current row. The fix deleted that separate primitive and
   routed both landing tiers through one shared primitive, `assign_row_framing` /
   `assign_row_framing_with_meta`, whose per-row bucket math is the single `bucket_for_row`
-  both tiers reach, so the two tiers cannot drift apart again. The fix deliberately does
-  **not** do two things:
-  - **Already-landed round-robin CDC Parquet is not repaired.** Nothing in the tree can
-    detect or re-bucket rows that were mis-bucketed before this fix landed — compaction
-    skips stream tables, so it will not fix them either. **Re-landing the affected rows is
-    the remedy**: land them again (now through the shared, correctly-hashing primitive) so
-    their events collect into the right bucket.
-  - **Bulk CDC rows still never reach the changelog feed** — tracked separately as #731 (see
-    the amended `#fut-stream-bulk-append-notify` entry above), because `land_parquet_stream`
-    never calls `pg_notify_changelog`. The shared `assign_row_framing` primitive is shaped so
-    a future changelog dual-write for the bulk tier can be added once, in one place, without
-    forking the bucket-assignment logic again.
+  both tiers reach, so the two tiers cannot drift apart again. The fix deliberately did
+  **not** do two things; one of them has since been closed too:
+  - **Already-landed round-robin CDC Parquet is not repaired.** Still true. Nothing in the
+    tree can detect or re-bucket rows that were mis-bucketed before this fix landed —
+    compaction skips stream tables, so it will not fix them either. **Re-landing the
+    affected rows is the remedy**: land them again (now through the shared,
+    correctly-hashing primitive) so their events collect into the right bucket. Since #731
+    such a re-land *also* dual-writes those rows into the changelog, so it is the one way
+    a pre-#731 bulk-landed CDC row reaches the feed at all — at the re-land's fresh
+    offsets, not its original ones.
+  - **Bulk CDC rows reaching the changelog feed — closed by #731**, on the seam #700 left
+    for it. #700 shipped with `land_parquet_stream` writing only the base table and never
+    calling `pg_notify_changelog`, so a bulk-landed CDC row was in neither feed tier; the
+    shared `assign_row_framing` primitive was shaped so the changelog dual-write could be
+    added once, in one place, without forking the bucket-assignment logic again, and that
+    is exactly how it landed — see the `#fut-stream-bulk-append-notify` entry above and
+    *Framing columns and bucket assignment* → **Both landing tiers now reach the
+    changelog**. Rows bulk-landed *before* #731 are still not backfilled.
 - **#701 — closed.** `SqlCatalog::drop_table` still takes no lock against an in-flight
   land, and the landing commit still re-resolves its target by name, so a land that
   began before a drop would otherwise have its files projected under a later, possibly
