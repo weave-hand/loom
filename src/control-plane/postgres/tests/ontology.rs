@@ -7,6 +7,55 @@ async fn postgres_passes_ontology_contract() {
     control_plane_testkit::ontology_contract(&cp).await;
 }
 
+#[tokio::test]
+async fn postgres_passes_ontology_types_and_versioning_contract() {
+    let fixture = PgFixture::shared();
+    let cp = fixture.fresh_control_plane().await;
+    control_plane_testkit::ontology::types_and_versioning_contract(&cp).await;
+}
+
+#[tokio::test]
+async fn postgres_passes_ontology_constraints_and_derived_contract() {
+    let fixture = PgFixture::shared();
+    let cp = fixture.fresh_control_plane().await;
+    control_plane_testkit::ontology::constraints_and_derived_contract(&cp).await;
+}
+
+#[tokio::test]
+async fn postgres_passes_ontology_links_contract() {
+    let fixture = PgFixture::shared();
+    let cp = fixture.fresh_control_plane().await;
+    control_plane_testkit::ontology::links_contract(&cp).await;
+}
+
+#[tokio::test]
+async fn postgres_passes_ontology_actions_contract() {
+    let fixture = PgFixture::shared();
+    let cp = fixture.fresh_control_plane().await;
+    control_plane_testkit::ontology::actions_contract(&cp).await;
+}
+
+#[tokio::test]
+async fn postgres_passes_ontology_action_downstream_contract() {
+    let fixture = PgFixture::shared();
+    let cp = fixture.fresh_control_plane().await;
+    control_plane_testkit::ontology::action_downstream_contract(&cp).await;
+}
+
+#[tokio::test]
+async fn postgres_passes_ontology_vector_indexes_contract() {
+    let fixture = PgFixture::shared();
+    let cp = fixture.fresh_control_plane().await;
+    control_plane_testkit::ontology::vector_indexes_contract(&cp).await;
+}
+
+#[tokio::test]
+async fn postgres_passes_ontology_descriptions_contract() {
+    let fixture = PgFixture::shared();
+    let cp = fixture.fresh_control_plane().await;
+    control_plane_testkit::ontology::descriptions_contract(&cp).await;
+}
+
 /// RED pre-migration: a corrupt persisted cardinality token must surface as a
 /// loud Validation error from `links`, not silently coerce to One (the old
 /// `cardinality_from_str` fallback). Whitelisted change 1 of

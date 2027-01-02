@@ -140,7 +140,28 @@ than kept as per-file copies; `iceberg_land`/`runtime_land` stay local by
 design (flush-threshold tuning and real-runtime-connect divergence,
 respectively) (#595). The `#[traced_test]`/`logs_contain` error-path-logging
 standard — assert the logged fault content, not just the HTTP status — is now
-recorded in CLAUDE.md's Testing section.
+recorded in CLAUDE.md's Testing section. `testkit`'s three monolithic
+all-behaviors-in-one contracts (`acl_contract`, `ontology_contract`,
+`transforms_contract`) are decomposed into 23 named sub-contracts across three
+per-concern modules — `acl.rs` (`subjects_roles_grants`, `policies`,
+`deny_override`, `set_policy_validation`, `list_policies`, `inheritance`,
+`grants_and_roles_of`, `unassign`), `ontology.rs` (`types_and_versioning`,
+`constraints_and_derived`, `links`, `actions`, `action_downstream`,
+`vector_indexes`, `descriptions`), and `transforms.rs` (`def_crud`,
+`schedules`, `typed_and_cycle`, `runs`, `run_not_found`, `mv_watermark_gc`,
+`shared_output_guard`, `rebind_cycle`, plus the pre-existing
+`transform_run_commit_success`/`transform_data_trigger`) — each wired as its
+own `#[tokio::test]` in both the memory and postgres adapters, so a failure
+names one behavior instead of one 849-to-1171-line contract (`lib.rs` itself
+went 7169 → 3814 lines). The parent
+`*_contract` entry points are retained, unchanged in signature, as thin
+sequential callers of their sub-contracts, so every pre-existing call site
+still resolves (#594). The rule for future contributors: a new behavior goes
+in a sub-contract, and a new sub-contract needs a new test fn in *both*
+adapters — not a new BUCK target, because the postgres fixture holds its
+boot-throttle slot for the whole process lifetime (8 slots shared host-wide),
+so new test fns inside an existing target buy per-behavior failure
+attribution and libtest parallelism at zero slot cost.
 
 **Deterministic clock injection.** `service_runtime` exposes a `Clock` seam
 (`SystemClock` in production, an `Arc`-shared `TestClock` with `set`/`advance`
@@ -324,8 +345,6 @@ all held to the same route-set drift guards (#346).
   (the unit-level complement to the login e2e).
 - `#fut-sql-compile-snapshots` — insta snapshot testing for the SQL compiler's
   ~54 hand-maintained SQL literals.
-- `#fut-testkit-contract-split` — decompose testkit's monolithic 3293-line
-  contracts into named sub-contracts for failure attribution.
 - `#fut-coercion-taxonomy` — one shared value-coercion taxonomy across the seven
   per-direction dispatch functions.
 - `#fut-conformance-enum-consolidation` — consolidate the parallel
