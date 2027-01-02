@@ -11,8 +11,16 @@
 //! router it wraps — routes `.merge`d afterwards stay un-gated. So
 //! [`health_routes`] returns a plain `Router` that each service merges as a
 //! sibling of `login_routes`, and the probes need no bearer token. That is
-//! deliberate: a kubelet has no credentials, and the bodies carry no secrets
-//! (dependency names and connection-error text only).
+//! deliberate: a kubelet has no credentials.
+//!
+//! **Probe bodies are redacted.** Because `/readyz` is unauthenticated — and
+//! with `gateway.enabled=true` the chart's `gateway.matchPath: /` routes that
+//! prefix straight at the service port, so it is reachable from outside the
+//! cluster with no credentials — the wire detail a [`ReadyCheck`] returns must
+//! stay free of connection strings, credentials, hostnames and socket paths.
+//! The *full* error goes to the log (`tracing::warn!`), where an operator with
+//! cluster access can read it; the body carries only the dependency name and a
+//! fixed, content-free detail.
 //!
 //! **No `#[utoipa::path]`, absent from every `ApiDoc`.** These are
 //! infrastructure probes for the orchestrator, not part of loom's public API
@@ -51,6 +59,13 @@ pub trait ReadyCheck: Send + Sync {
     /// Stable dependency name reported in the 503 body.
     fn name(&self) -> &'static str;
     /// `Err(detail)` when the dependency is not usable.
+    ///
+    /// `detail` is echoed verbatim into the unauthenticated `/readyz` body, so
+    /// it MUST NOT carry connection strings, credentials, hostnames or socket
+    /// paths — return a fixed, content-free string and log the real error with
+    /// `tracing::warn!` instead. Redaction is the implementation's duty: it is
+    /// the only party that holds the secret, and the router cannot tell a safe
+    /// detail from an unsafe one.
     async fn check(&self) -> Result<(), String>;
 }
 
@@ -72,11 +87,21 @@ impl ReadyCheck for PgReadyCheck {
         // committed `.sqlx` offline cache, so this probe adds no cache entry to
         // keep fresh. `select 1` is `int4`, hence `i32`. Please do not "fix"
         // this into the compile-time macro.
-        sqlx::query_scalar::<_, i32>("select 1")
+        match sqlx::query_scalar::<_, i32>("select 1")
             .fetch_one(&self.pool)
             .await
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+        {
+            Ok(_) => Ok(()),
+            Err(e) => {
+                // The sqlx error can name the DB user, host or socket path
+                // ("password authentication failed for user \"loom\"", "No such
+                // file or directory"). /readyz is unauthenticated and may be
+                // externally routed, so the real error goes to the log only and
+                // the wire gets a fixed, content-free detail.
+                tracing::warn!(error = %e, "readyz: postgres check failed");
+                Err("connection check failed".to_owned())
+            }
+        }
     }
 }
 
