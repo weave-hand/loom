@@ -1171,16 +1171,8 @@ async fn land_parquet_stream(
             ));
         };
 
-        let meta = crate::stream::pg_stream_meta(&mut *tx, tid).await?;
-        let (buckets, offsets) = crate::iceberg_inline::assign_row_framing(
-            &mut tx,
-            tid,
-            bc,
-            meta.as_ref(),
-            columns,
-            &concat,
-        )
-        .await?;
+        let (buckets, offsets) =
+            crate::iceberg_inline::assign_row_framing(&mut tx, tid, bc, columns, &concat).await?;
 
         // Stamp framing + rewrap under the table's field-id schema (which carries the
         // framing fields), exactly like the batch path's `coerce_batch_to_ice`.
