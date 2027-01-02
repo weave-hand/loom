@@ -54,8 +54,8 @@ spec:
             - name: LOOM_ENGINE_SOCKET
               value: {{ .Values.engine.socketPath | quote }}
             {{- if .Values.ui.enabled }}
-            # Serve the image's wasm UI bundle as the SPA fallback (same origin
-            # as the API; real routes take precedence).
+            # Serve the image's wasm UI bundle as the router's static fallback
+            # (same origin as the API; real routes take precedence).
             - name: LOOM_UI_DIR
               value: {{ .Values.ui.dir | quote }}
             {{- end }}

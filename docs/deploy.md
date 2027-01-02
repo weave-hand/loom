@@ -29,8 +29,8 @@ CA certs. query-api is a pure wire client over the engine's Arrow Flight
 service, so it bundles no analytics engine and needs no extra runtime libs.
 Its image also carries the wasm UI bundle at `/usr/share/loom/ui`; the chart
 serves it from the query-api container by default (`ui.enabled`, `LOOM_UI_DIR`
-SPA fallback), and `ui.apiBase` mounts a config.js override for path-prefix or
-detached serving;
+as the router's static fallback), and `ui.apiBase` mounts a config.js override
+for path-prefix or detached serving;
 the **engine** ships as its own image and runs as a **sidecar container in the
 query-api pod**, sharing a Unix socket (`engine.socketPath` on an emptyDir,
 wired via `LOOM_ENGINE_SOCKET`). All containers run as
@@ -323,18 +323,17 @@ database user, host, or socket path) goes to the log at WARN, where an operator
 with cluster access can read it. Do not "improve" the probe by echoing the
 underlying error onto the wire.
 
-**Upgrading the chart ahead of the images is asymmetric — and one half is
-silent.** These paths exist only in images at or after #694, so an operator who
-`helm upgrade`s to this chart while pinning `ingest.image.tag` /
+**Upgrading the chart ahead of the images is asymmetric.** These probe paths
+exist only in images at or after #694, so an operator who `helm upgrade`s to
+this chart while pinning `ingest.image.tag` /
 `queryApi.image.tag` to an older release gets two different failures from the
 same mistake. **ingest** has no fallback route, so `/livez` is a hard 404: the
 liveness probe fails, hits Kubernetes' default `failureThreshold` of 3, and
-every replica CrashLoopBackOffs — loud and immediate. **query-api** is the
-dangerous one: `ui.enabled` defaults to `true`, which sets `LOOM_UI_DIR`, and
-`web_static::with_static` then installs a `fallback_service` that answers **200
-with `index.html` for any unknown path**. Both probes therefore pass
-**vacuously** — the pod reports Ready with Postgres down and serves traffic it
-cannot fulfil, with nothing in the events to suggest why. Upgrade the images and
+every replica CrashLoopBackOffs — loud and immediate. **query-api** images
+older than #710 were the dangerous half: `web_static::with_static` installed a
+`fallback_service` that answered **200 with `index.html` for any unknown
+path**, so a pre-#710 image's `/readyz` passed **vacuously** with Postgres
+down. Images at or after #710 404 honestly instead. Upgrade the images and
 the chart together, or pin neither.
 
 **Also new on upgrade: with `ui.enabled`, a Postgres blip now pulls the pod out

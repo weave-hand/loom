@@ -187,12 +187,14 @@ async fn assert_queued_job_drains(cp: &impl Queue, pool: &sqlx::PgPool) {
 /// regression that moved the probes inside `protect`'s gate.
 ///
 /// The body is asserted too, not just the status: `query_api::serve` reads
-/// `LOOM_UI_DIR` from the real process environment, and when it is set
-/// `web_static::with_static` installs a `fallback_service` that answers 200
-/// with `index.html` for any unknown path. A status-only assertion would pass
-/// vacuously against that fallback; checking the exact `{"status": ...}` body
-/// (per `service_runtime::health`) catches that shape regardless of whether
-/// `LOOM_UI_DIR` happens to be set in the test environment.
+/// `LOOM_UI_DIR` from the real process environment, and before #710
+/// `web_static::with_static` installed a `fallback_service` that answered 200
+/// with `index.html` for any unknown path — a status-only assertion would have
+/// passed vacuously against that fallback. That fallback is gone and an
+/// unmatched path now 404s honestly, so checking the exact `{"status": ...}`
+/// body (per `service_runtime::health`) now guards against it being
+/// reintroduced, regardless of whether `LOOM_UI_DIR` happens to be set in the
+/// test environment.
 async fn assert_probes_are_ungated(
     client: &reqwest::Client,
     ingest: std::net::SocketAddr,

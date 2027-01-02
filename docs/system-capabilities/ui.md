@@ -290,12 +290,14 @@ location lives in the **URL fragment**:
 `#/catalog?sort=updated&dir=desc&project=analytics`. `Workspace` derives its
 location from the route rather than owning it.
 
-**Why the fragment and not a path.** query-api's `with_static`
-(`src/services/query-api/src/web_static.rs`) *does* attach a `ServeDir`/`ServeFile`
-SPA fallback, so path routes would survive a reload when query-api serves the
-bundle. They would not under `buck2 run //src/ui:serve` (a bare `python3 -m
-http.server`), nor on an arbitrary static host in the detached/CORS topology that the
-same runtime-`config.js` design supports. The fragment never reaches a server, so the
+**Why the fragment and not a path.** No server in any of loom's topologies
+rewrites an unknown path to `index.html` — not query-api's `ServeDir`
+(`src/services/query-api/src/web_static.rs`), not `buck2 run //src/ui:serve`'s
+bare `python3 -m http.server`, and not an arbitrary static host in the
+detached/CORS topology that the same runtime-`config.js` design supports. Even
+if one did, `index.html` loads `./config.js` and `./app.js` by relative URL, so
+a fallback served at a nested path like `/catalog/main.orders` would fetch
+`/catalog/config.js` and fail to boot. The fragment never reaches a server, so the
 URL grammar is independent of how the bundle is served — and the whole change stayed
 inside `src/ui/`, with no serving-path or deploy coupling.
 
